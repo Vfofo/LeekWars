@@ -1,0 +1,77 @@
+/**
+ * Fighter: snapshot of one entity, refreshed once per turn so that the
+ * planner only reads fields (a native getter costs 5 to 15 ops each call).
+ */
+class Fighter {
+	id
+	cell
+	life
+	mp
+	shieldAbs
+	shieldRel
+
+	constructor(id) { this.id = id }
+
+	refresh() {
+		var id = this.id
+		this.cell = getCell(id)
+		this.life = getLife(id)
+		this.mp = getMP(id)
+		this.shieldAbs = getAbsoluteShield(id)
+		this.shieldRel = getRelativeShield(id)
+	}
+
+	/** Life is re-read after an attack: an attack can kill the target. */
+	alive() {
+		this.life = getLife(this.id)
+		return this.life > 0
+	}
+}
+
+/** The entity running the AI: adds TP and the multipliers used by Item.damageOn. */
+class Me extends Fighter {
+	tp
+	totalLife
+	weapon
+	strMult
+	magMult
+	wisMult
+	resMult
+
+	constructor(id) { super(id) }
+
+	refresh() {
+		super.refresh()
+		var id = this.id
+		this.tp = getTP(id)
+		this.totalLife = getTotalLife(id)
+		this.weapon = getWeapon(id)
+		var power = 1 + getPower(id) / 100
+		this.strMult = (1 + getStrength(id) / 100) * power
+		this.magMult = (1 + getMagic(id) / 100) * power
+		this.wisMult = (1 + getWisdom(id) / 100) * power
+		this.resMult = (1 + getResistance(id) / 100) * power
+	}
+
+	/** Extra TP needed before `item` can be used (weapon swap costs 1 TP). */
+	swapCost(item) { return item.isWeapon && item.id != this.weapon ? 1 : 0 }
+
+	/** Fire `item` on entity `targetId`, equipping it first if needed. */
+	fire(item, targetId) {
+		if (item.isWeapon && item.id != this.weapon) {
+			setWeapon(item.id)
+			this.weapon = item.id
+		}
+		var r = item.use(targetId)
+		this.tp = getTP(this.id)
+		return r
+	}
+
+	moveTo(cell) {
+		if (cell != this.cell) {
+			moveTowardCell(cell)
+			this.cell = getCell(this.id)
+			this.mp = getMP(this.id)
+		}
+	}
+}

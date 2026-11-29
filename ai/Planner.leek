@@ -1,0 +1,154 @@
+/**
+ * Planner: picks where to stand and what to fire this turn.
+ *
+ * For every reachable cell and every enemy it finds the set of offensive
+ * items that can hit (one shared lineOfSight per cell/enemy pair), then the
+ * best way to spend the TP on that set. Many cells share the same set, so the
+ * TP split is cached by a bitmask of the usable items.
+ */
+class Combo {
+	damage
+	actions          // items in firing order (repeated for multiple uses)
+
+	constructor(damage) {
+		this.damage = damage
+		this.actions = []
+	}
+}
+
+class Plan {
+	cell
+	target           // Fighter
+	combo            // Combo
+	score
+
+	constructor(cell, target, combo, score) {
+		this.cell = cell
+		this.target = target
+		this.combo = combo
+		this.score = score
+	}
+}
+
+class Planner {
+	me
+	items            // offensive items
+	maxRange = 0
+
+	constructor(me, items) {
+		this.me = me
+		this.items = items
+		for (var it in items) if (it.maxRange > this.maxRange) this.maxRange = it.maxRange
+	}
+
+	/** Best plan over `cells` (BFS order, Grid.DIST valid) and `enemies`, or null. */
+	best(enemies, cells) {
+		var best = null
+		for (var t in enemies) {
+			var order = this.rank(t)
+			if (count(order) == 0) continue
+			var tc = t.cell
+			var cache = [:]
+			for (var c in cells) {
+				if (Grid.dist(c, tc) > this.maxRange) continue
+				var key = 0
+				var los = -1      // -1 unknown, then 0 / 1
+				for (var it in order) {
+					if (!it.inShape(c, tc)) continue
+					if (it.los) {
+						if (los == -1) los = lineOfSight(c, tc) ? 1 : 0
+						if (los == 0) continue
+					}
+					key = key | (1 << it.index)
+				}
+				if (key == 0) continue
+				var combo
+				if (mapContainsKey(cache, key)) combo = cache[key]
+				else {
+					// Cache miss only: rebuild the usable list from the key bits
+					var usable = []
+					for (var it in order) if ((key & (1 << it.index)) != 0) push(usable, it)
+					combo = this.combo(usable)
+					cache[key] = combo
+				}
+				var dealt = combo.damage < t.life ? combo.damage : t.life + 500   // kill bonus
+				var score = dealt - Grid.DIST[c] * 0.5                           // keep MP to flee
+				if (best == null || score > best.score) best = new Plan(c, t, combo, score)
+			}
+		}
+		return best
+	}
+
+	/**
+	 * Ready offensive items with their damage on `t` stored in it.value,
+	 * sorted by damage per TP (insertion sort: the arrays are tiny).
+	 */
+	rank(t) {
+		var me = this.me
+		var order = []
+		for (var it in this.items) {
+			if (!it.ready() || it.cost > me.tp) continue
+			it.value = it.damageOn(me, t)
+			if (it.value <= 0) continue
+			it.ratio = it.value / it.cost
+			var i = count(order)
+			push(order, it)
+			while (i > 0 && order[i - 1].ratio < it.ratio) {
+				order[i] = order[i - 1]
+				i--
+			}
+			order[i] = it
+		}
+		return order
+	}
+
+	/**
+	 * Best TP split on `usable` (sorted by ratio). One weapon (or none) is
+	 * chosen and used k times, chips fill the rest greedily; every k is tried
+	 * because a good chip can be worth more than the last weapon shot.
+	 */
+	combo(usable) {
+		var me = this.me
+		var tp = me.tp
+		var bestDmg = this.fillChips(usable, tp, null)
+		var bestW = null
+		var bestK = 0
+		for (var w in usable) {
+			if (!w.isWeapon) continue
+			var tp0 = tp - me.swapCost(w)
+			var k = floor(tp0 / w.cost)
+			if (k > w.uses) k = w.uses
+			while (k > 0) {
+				var d = k * w.value + this.fillChips(usable, tp0 - k * w.cost, null)
+				if (d > bestDmg) {
+					bestDmg = d
+					bestW = w
+					bestK = k
+				}
+				k--
+			}
+		}
+		var combo = new Combo(bestDmg)
+		var rest = tp
+		if (bestW != null) {
+			rest -= me.swapCost(bestW) + bestK * bestW.cost
+			for (var i = 0; i < bestK; i++) push(combo.actions, bestW)
+		}
+		this.fillChips(usable, rest, combo.actions)
+		return combo
+	}
+
+	/** Greedy chip fill with `tp`; pushes the chips into `actions` when given. */
+	fillChips(usable, tp, actions) {
+		var dmg = 0
+		for (var ch in usable) {
+			if (ch.isWeapon || ch.cost > tp) continue
+			var n = floor(tp / ch.cost)
+			if (n > ch.uses) n = ch.uses
+			tp -= n * ch.cost
+			dmg += n * ch.value
+			if (actions != null) for (var i = 0; i < n; i++) push(actions, ch)
+		}
+		return dmg
+	}
+}

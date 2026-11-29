@@ -1,0 +1,16 @@
+/**
+ * Entry point. Create one AI per file in the LeekWars editor, all in the
+ * same folder, named exactly like the files without ".leek", and assign
+ * "Main" to the leek. LeekScript version: 4.
+ */
+include("Grid")
+include("Item")
+include("Fighter")
+include("Planner")
+include("Brain")
+
+// Globals keep their value between turns: the Brain (and the map cache in
+// Grid's static fields) is built on the first turn only.
+global brain = null
+if (brain == null) brain = new Brain()
+brain.play()

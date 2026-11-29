@@ -1,0 +1,172 @@
+/**
+ * Brain: one instance per fight (kept in a global), runs one turn per call.
+ *
+ * Turn flow:
+ *   1. snapshot me, my chips and the alive entities
+ *   2. if badly hurt, heal/shield first
+ *   3. plan the best (cell, attacks) and execute it, then spend leftover TP
+ *   4. heal/shield with what remains
+ *   5. flee with the remaining MP (or walk toward the enemy if nothing was possible)
+ */
+class Brain {
+	me
+	planner
+	items = []       // every weapon and chip
+	offensive = []
+	support = []
+	chips = []
+	fighters = [:]   // entity id -> Fighter, created once and refreshed each turn
+
+	constructor() {
+		Grid.init()
+		this.me = new Me(getEntity())
+		for (var w in getWeapons()) this.add(new Weapon(w))
+		for (var c in getChips()) this.add(new Chip(c))
+		this.planner = new Planner(this.me, this.offensive)
+	}
+
+	add(item) {
+		item.index = count(this.items)
+		push(this.items, item)
+		if (item.isOffensive()) push(this.offensive, item)
+		if (item.isSupport()) push(this.support, item)
+		if (!item.isWeapon) push(this.chips, item)
+	}
+
+	play() {
+		var me = this.me
+		me.refresh()
+		for (var ch in this.chips) ch.refresh()
+		var enemies = this.snapshot()
+		if (count(enemies) == 0) return
+
+		var hurt = me.life * 3 < me.totalLife
+		if (hurt) this.care(enemies)
+
+		var plan = this.planner.best(enemies, Grid.reachable(me.cell, me.mp))
+		if (plan != null) {
+			me.moveTo(plan.cell)
+			this.execute(plan)
+			this.mopUp(enemies)
+		}
+		if (!hurt) this.care(enemies)
+		if (plan != null) this.flee(enemies)
+		else this.approach(enemies)
+	}
+
+	/** Refresh alive enemies and mark every other entity's cell as blocked. */
+	snapshot() {
+		var enemies = []
+		var blocked = []
+		for (var id in getAliveEnemies()) {
+			var f = this.fighter(id)
+			f.refresh()
+			push(enemies, f)
+			push(blocked, f.cell)
+		}
+		var myId = this.me.id
+		for (var id in getAliveAllies()) if (id != myId) push(blocked, getCell(id))
+		Grid.setBlocked(blocked)
+		return enemies
+	}
+
+	fighter(id) {
+		if (!mapContainsKey(this.fighters, id)) this.fighters[id] = new Fighter(id)
+		return this.fighters[id]
+	}
+
+	execute(plan) {
+		var me = this.me
+		var t = plan.target
+		for (var it in plan.combo.actions) {
+			if (!t.alive() || me.tp < it.cost + me.swapCost(it)) break
+			me.fire(it, t.id)
+		}
+	}
+
+	/** Spend the TP the plan did not use (kill happened early, estimate was off...). */
+	mopUp(enemies) {
+		var me = this.me
+		var fired = true
+		while (fired) {
+			fired = false
+			for (var e in enemies) {
+				if (!e.alive()) continue
+				for (var it in this.offensive) {
+					if (it.ready() && me.tp >= it.cost + me.swapCost(it)
+						&& it.canHit(me.cell, e.cell) && me.fire(it, e.id) >= 0) {
+						fired = true
+						break
+					}
+				}
+				if (fired) break
+			}
+		}
+	}
+
+	/** Heal when the heal will not be wasted, shield when an enemy is close. */
+	care(enemies) {
+		var me = this.me
+		var threat = false
+		for (var e in enemies) if (Grid.dist(me.cell, e.cell) <= e.mp + 10) threat = true
+		for (var it in this.support) {
+			if (!it.ready() || me.tp < it.cost || !it.canHit(me.cell, me.cell)) continue
+			var useful = it.heal > 0 ? me.totalLife - me.life >= it.heal * me.wisMult * 0.7 : threat
+			if (useful && me.fire(it, me.id) >= 0) me.life = getLife(me.id)
+		}
+	}
+
+	/** Best cell for the remaining MP: far from the enemies' reach, ideally out of sight. */
+	flee(enemies) {
+		var me = this.me
+		if (me.mp <= 0) return
+		var targets = []
+		for (var e in enemies) if (e.life > 0) push(targets, e)
+		if (count(targets) == 0) return
+		var bestCell = me.cell
+		var bestScore = -1000
+		for (var c in Grid.reachable(me.cell, me.mp)) {
+			var margin = 1000
+			var nearest = null
+			for (var e in targets) {
+				var m = Grid.dist(c, e.cell) - e.mp
+				if (m < margin) {
+					margin = m
+					nearest = e
+				}
+			}
+			// LOS is only worth its 31 ops if hiding could change the winner
+			var score = margin
+			if (margin + 3 > bestScore && !lineOfSight(c, nearest.cell)) score += 3
+			if (score > bestScore) {
+				bestScore = score
+				bestCell = c
+			}
+		}
+		me.moveTo(bestCell)
+	}
+
+	/** Nothing to hit this turn: get as close as possible to the nearest enemy. */
+	approach(enemies) {
+		var me = this.me
+		if (me.mp <= 0) return
+		var target = null
+		var best = 1000
+		for (var e in enemies) {
+			var d = Grid.dist(me.cell, e.cell)
+			if (d < best) {
+				best = d
+				target = e
+			}
+		}
+		var bestCell = me.cell
+		for (var c in Grid.reachable(me.cell, me.mp)) {
+			var d = Grid.dist(c, target.cell)
+			if (d < best) {
+				best = d
+				bestCell = c
+			}
+		}
+		me.moveTo(bestCell)
+	}
+}
