@@ -38,7 +38,7 @@ class Brain {
 		me.refresh()
 		for (var ch in this.chips) ch.refresh()
 		var enemies = this.snapshot()
-		if (count(enemies) == 0) return
+		if (count(enemies) == 0) return null
 
 		var hurt = me.life * 3 < me.totalLife
 		if (hurt) this.care(enemies)
@@ -119,10 +119,10 @@ class Brain {
 	/** Best cell for the remaining MP: far from the enemies' reach, ideally out of sight. */
 	flee(enemies) {
 		var me = this.me
-		if (me.mp <= 0) return
+		if (me.mp <= 0) return null
 		var targets = []
 		for (var e in enemies) if (e.life > 0) push(targets, e)
-		if (count(targets) == 0) return
+		if (count(targets) == 0) return null
 		var bestCell = me.cell
 		var bestScore = -1000
 		for (var c in Grid.reachable(me.cell, me.mp)) {
@@ -149,7 +149,7 @@ class Brain {
 	/** Nothing to hit this turn: get as close as possible to the nearest enemy. */
 	approach(enemies) {
 		var me = this.me
-		if (me.mp <= 0) return
+		if (me.mp <= 0) return null
 		var target = null
 		var best = 1000
 		for (var e in enemies) {

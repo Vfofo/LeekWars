@@ -17,3 +17,14 @@ A LeekScript v4 AI for [Leek Wars](https://leekwars.com), written from scratch (
 
 Create one AI per file in the same editor folder, named like the file without `.leek`
 (`Main`, `Grid`, `Item`, `Fighter`, `Planner`, `Brain`), LeekScript version 4, and give `Main` to the leek.
+
+## Local testing
+
+With a `generator.jar` built from [leek-wars-generator](https://github.com/leek-wars/leek-wars-generator)
+(Java 25, Gradle 9.2.1, leekscript submodule and `libs/fetch-isolate.sh` done):
+
+```
+sh test/run.sh "C:/Dev/LeekWars/Sources for Claude/leek-wars-generator" [seed]
+```
+
+It compiles the AI (`[]` = no error) and runs one 1v1 fight against `test/Basic.leek`.

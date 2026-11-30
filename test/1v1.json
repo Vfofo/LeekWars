@@ -1,0 +1,95 @@
+{
+	"farmers": [
+		{
+			"id": 1,
+			"name": "A",
+			"country": "fr"
+		},
+		{
+			"id": 2,
+			"name": "B",
+			"country": "fr"
+		}
+	],
+	"teams": [
+		{
+			"id": 1,
+			"name": "Claude"
+		},
+		{
+			"id": 2,
+			"name": "Basic"
+		}
+	],
+	"entities": [
+		[
+			{
+				"id": 1,
+				"ai": "AI_DIR/Main.leek",
+				"name": "Claude",
+				"type": 1,
+				"farmer": 1,
+				"team": 1,
+				"level": 100,
+				"life": 1500,
+				"strength": 200,
+				"wisdom": 100,
+				"resistance": 50,
+				"agility": 50,
+				"cores": 10,
+				"ram": 10,
+				"tp": 12,
+				"mp": 4,
+				"weapons": [
+					37,
+					38
+				],
+				"chips": [
+					18,
+					6,
+					3,
+					20
+				]
+			}
+		],
+		[
+			{
+				"id": 2,
+				"ai": "AI_DIR/Basic.leek",
+				"name": "Basic",
+				"type": 1,
+				"farmer": 2,
+				"team": 2,
+				"level": 100,
+				"life": 1500,
+				"strength": 200,
+				"wisdom": 100,
+				"resistance": 50,
+				"agility": 50,
+				"cores": 10,
+				"ram": 10,
+				"tp": 12,
+				"mp": 4,
+				"weapons": [
+					37,
+					38
+				],
+				"chips": [
+					18,
+					6,
+					3,
+					20
+				]
+			}
+		]
+	],
+	"map": {
+		"width": 18,
+		"height": 18,
+		"type": 1,
+		"obstacles": []
+	},
+	"random_seed": "SEED",
+	"max_turns": 64,
+	"max_operations_per_entity": 20000000
+}
