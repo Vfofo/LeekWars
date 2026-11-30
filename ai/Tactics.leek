@@ -1,0 +1,96 @@
+/**
+ * Tactics: how a fighter spends its TP on a target, for me as well as for an enemy.
+ *
+ * rank() prices every ready offensive item against one target; best() then finds the best
+ * TP split over a set of items: one weapon (or none) used k times, chips filling the rest by
+ * damage per TP. Every k is tried because a good chip can beat the last weapon shot.
+ */
+class Combo {
+	damage
+	actions          // items in firing order (repeated for multiple uses)
+
+	constructor(damage) {
+		this.damage = damage
+		this.actions = []
+	}
+}
+
+class Tactics {
+	/**
+	 * Ready offensive items of `att`, with their damage on `target` stored in it.value,
+	 * sorted by damage per TP (insertion sort: the arrays are tiny).
+	 */
+	static rank(att, target) {
+		var order = []
+		for (var it in att.offensive) {
+			if (!it.ready() || it.cost > att.tp) continue
+			it.value = it.damageOn(att, target)
+			if (it.value <= 0) continue
+			it.ratio = it.value / it.cost
+			var i = count(order)
+			push(order, it)
+			while (i > 0 && order[i - 1].ratio < it.ratio) {
+				order[i] = order[i - 1]
+				i--
+			}
+			order[i] = it
+		}
+		return order
+	}
+
+	/** Items of `order` whose bit is set in `mask` (order kept). */
+	static subset(order, mask) {
+		var out = []
+		for (var it in order) if ((mask & (1 << it.index)) != 0) push(out, it)
+		return out
+	}
+
+	/** Best use of `tp` TP over `usable` (sorted by ratio) for `att`. */
+	static best(usable, att, tp) {
+		var bestDmg = Tactics.fillChips(usable, tp, null)
+		var bestW = null
+		var bestK = 0
+		for (var w in usable) {
+			if (!w.isWeapon) continue
+			var tp0 = tp - att.swapCost(w)
+			var k = floor(tp0 / w.cost)
+			if (k > w.uses) k = w.uses
+			while (k > 0) {
+				var d = k * w.value + Tactics.fillChips(usable, tp0 - k * w.cost, null)
+				if (d > bestDmg) {
+					bestDmg = d
+					bestW = w
+					bestK = k
+				}
+				k--
+			}
+		}
+		var combo = new Combo(bestDmg)
+		var rest = tp
+		if (bestW != null) {
+			rest -= att.swapCost(bestW) + bestK * bestW.cost
+			for (var i = 0; i < bestK; i++) push(combo.actions, bestW)
+		}
+		Tactics.fillChips(usable, rest, combo.actions)
+		return combo
+	}
+
+	/** Greedy chip fill with `tp`; pushes the chips into `actions` when given. */
+	static fillChips(usable, tp, actions) {
+		var dmg = 0
+		for (var ch in usable) {
+			if (ch.isWeapon || ch.cost > tp) continue
+			var n = floor(tp / ch.cost)
+			if (n > ch.uses) n = ch.uses
+			tp -= n * ch.cost
+			dmg += n * ch.value
+			if (actions != null) for (var i = 0; i < n; i++) push(actions, ch)
+		}
+		return dmg
+	}
+
+	/** Damage `att` deals to `target` in one turn when in range of everything (its pace). */
+	static pace(att, target) {
+		return Tactics.best(Tactics.rank(att, target), att, att.tp).damage
+	}
+}
