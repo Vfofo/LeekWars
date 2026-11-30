@@ -24,7 +24,10 @@ With a `generator.jar` built from [leek-wars-generator](https://github.com/leek-
 (Java 25, Gradle 9.2.1, leekscript submodule and `libs/fetch-isolate.sh` done):
 
 ```
-sh test/run.sh "C:/Dev/LeekWars/Sources for Claude/leek-wars-generator" [seed]
+sh test/run.sh "C:/Dev/LeekWars/Sources for Claude/leek-wars-generator" [opponent] [fights]
 ```
 
-It compiles the AI (`[]` = no error) and runs one 1v1 fight against `test/Basic.leek`.
+It compiles both AIs (`[]` = no error) and runs `fights` 1v1 fights (default 5) against `test/<opponent>.leek`
+(default `Expert`, also `Basic`), then prints each fight's winner, turns, life left, damage, operations and items used.
+Both leeks share the level, stats and equipment in `test/1v1.json`. `test/Expert.leek` is an Expert-style
+opponent written for these tests: the site's Expert bot is server-side and not public.

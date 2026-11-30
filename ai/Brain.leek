@@ -3,7 +3,7 @@
  *
  * Turn flow:
  *   1. snapshot me, my chips and the alive entities
- *   2. if badly hurt, heal/shield first
+ *   2. if badly hurt, heal/shield first; when the fight is engaged, cast TP and strength buffs
  *   3. plan the best (cell, attacks) and execute it, then spend leftover TP
  *   4. heal/shield with what remains
  *   5. flee with the remaining MP (or walk toward the enemy if nothing was possible)
@@ -14,6 +14,7 @@ class Brain {
 	items = []       // every weapon and chip
 	offensive = []
 	support = []
+	buffs = []
 	chips = []
 	fighters = [:]   // entity id -> Fighter, created once and refreshed each turn
 
@@ -30,6 +31,7 @@ class Brain {
 		push(this.items, item)
 		if (item.isOffensive()) push(this.offensive, item)
 		if (item.isSupport()) push(this.support, item)
+		if (item.isBuff()) push(this.buffs, item)
 		if (!item.isWeapon) push(this.chips, item)
 	}
 
@@ -42,6 +44,7 @@ class Brain {
 
 		var hurt = me.life * 3 < me.totalLife
 		if (hurt) this.care(enemies)
+		this.boost(enemies)
 
 		var plan = this.planner.best(enemies, Grid.reachable(me.cell, me.mp))
 		if (plan != null) {
@@ -104,6 +107,26 @@ class Brain {
 		}
 	}
 
+	/**
+	 * Buffs, only when an enemy can be hit this turn or can hit me next turn. TP buffs first
+	 * (they pay for themselves), strength only if enough TP is left to attack with it.
+	 */
+	boost(enemies) {
+		var me = this.me
+		var engaged = false
+		for (var e in enemies) if (e.margin(me.cell) <= me.mp + this.planner.maxRange) engaged = true
+		if (!engaged) return null
+		var cast = false
+		for (var pass = 0; pass < 2; pass++) {
+			for (var it in this.buffs) {
+				var useful = pass == 0 ? it.buffTp > 0 : it.buffStr > 0 && me.tp - it.cost >= 6
+				if (useful && it.ready() && me.tp >= it.cost && it.canHit(me.cell, me.cell)
+					&& me.fire(it, me.id) >= 0) cast = true
+			}
+		}
+		if (cast) me.refresh()
+	}
+
 	/** Heal when the heal will not be wasted, shield when an enemy is close. */
 	care(enemies) {
 		var me = this.me
@@ -129,7 +152,7 @@ class Brain {
 			var margin = 1000
 			var nearest = null
 			for (var e in targets) {
-				var m = Grid.dist(c, e.cell) - e.mp
+				var m = e.margin(c)
 				if (m < margin) {
 					margin = m
 					nearest = e

@@ -1,0 +1,137 @@
+/**
+ * Expert-style test opponent (LeekScript 4).
+ * The site's real Expert bot is server-side and not public: this one covers its listed specs
+ * (advanced strategy, teleportation, jump, blocking) with native calls, without caring about
+ * operation cost. Used only by test/run.sh, never as our fighter.
+ */
+global turnItems = null
+// Functions only see globals: these are re-assigned every turn
+global me
+global enemy
+global damageItems
+me = getEntity()
+enemy = getNearestEnemy()
+if (enemy == null) return null
+
+// Item list, read once
+if (turnItems == null) {
+	turnItems = []
+	for (var w in getWeapons()) push(turnItems, [w, true])
+	for (var c in getChips()) push(turnItems, [c, false])
+}
+
+function effectsOf(item) { return item[1] ? getWeaponEffects(item[0]) : getChipEffects(item[0]) }
+function costOf(item) { return item[1] ? getWeaponCost(item[0]) : getChipCost(item[0]) }
+function readyOf(item) { return item[1] || getCooldown(item[0]) == 0 }
+function sumType(item, types) {
+	var s = 0
+	for (var e in effectsOf(item)) if (inArray(types, e[0])) s += (e[1] + e[2]) / 2 * (e[3] > 1 ? e[3] : 1)
+	return s
+}
+function useOn(item, target) {
+	if (item[1]) {
+		if (getWeapon() != item[0]) setWeapon(item[0])
+		return useWeapon(target)
+	}
+	return useChip(item[0], target)
+}
+function selfCast(types) {
+	for (var it in turnItems) {
+		if (!it[1] && readyOf(it) && getTP() >= costOf(it) && sumType(it, types) > 0) useChip(it[0], me)
+	}
+}
+
+var dist = getCellDistance(getCell(), getCell(enemy))
+var threat = dist <= getMP(enemy) + 12
+
+// 1. Buffs and shields when the fight is close (advanced strategy: buff before the burst)
+if (threat) {
+	selfCast([EFFECT_RAW_BUFF_STRENGTH, EFFECT_RAW_BUFF_TP, EFFECT_RAW_BUFF_MP, EFFECT_BUFF_STRENGTH])
+	if (dist <= getMP(enemy) + 8) selfCast([EFFECT_ABSOLUTE_SHIELD, EFFECT_RELATIVE_SHIELD])
+}
+// 2. Heal under 60 %
+if (getLife() < getTotalLife() * 0.6) selfCast([EFFECT_HEAL])
+
+// 3. Best damage item and the closest cell to use it
+damageItems = []
+for (var it in turnItems) {
+	var d = sumType(it, [EFFECT_DAMAGE, EFFECT_POISON])
+	if (d > 0) push(damageItems, [d / costOf(it), it])
+}
+arraySort(damageItems, function(a, b) { return b[0] > a[0] ? 1 : (b[0] < a[0] ? -1 : 0) })
+
+function attackFromHere() {
+	var fired = true
+	while (fired && getLife(enemy) > 0) {
+		fired = false
+		for (var di in damageItems) {
+			var it = di[1]
+			if (!readyOf(it) || getTP() < costOf(it) + (it[1] && getWeapon() != it[0] ? 1 : 0)) continue
+			var ok = it[1] ? canUseWeapon(it[0], enemy) : canUseChip(it[0], enemy)
+			if (ok && useOn(it, enemy) > 0) { fired = true; break }
+		}
+	}
+}
+
+// Move first to where the best-ratio item can be used (closest such cell), then fire everything
+for (var di in damageItems) {
+	var it = di[1]
+	if (!readyOf(it) || getTP() < costOf(it)) continue
+	var cells = it[1] ? getCellsToUseWeapon(it[0], enemy) : getCellsToUseChip(it[0], enemy)
+	var best = null
+	var bestLen = 999
+	for (var c in cells) {
+		var l = getPathLength(getCell(), c)
+		if (l != null && l < bestLen) { bestLen = l; best = c }
+	}
+	if (best != null && bestLen <= getMP()) {
+		moveTowardCell(best)
+		break
+	}
+}
+attackFromHere()
+
+// 4. Jump (teleport) toward the enemy when still out of reach
+if (getLife(enemy) > 0 && getCellDistance(getCell(), getCell(enemy)) > 7) {
+	for (var it in turnItems) {
+		if (!it[1] && readyOf(it) && getTP() >= costOf(it)) {
+			var isTp = false
+			for (var e in getChipEffects(it[0])) if (e[0] == EFFECT_TELEPORT) isTp = true
+			if (!isTp) continue
+			var target = null
+			var bd = 999
+			var r = getChipMaxRange(it[0])
+			var cx = getCellX(getCell())
+			var cy = getCellY(getCell())
+			for (var dx = -r; dx <= r; dx++) for (var dy = -r; dy <= r; dy++) {
+				var cell = getCellFromXY(cx + dx, cy + dy)
+				if (cell == null || !isEmptyCell(cell) || !canUseChipOnCell(it[0], cell)) continue
+				var dd = getCellDistance(cell, getCell(enemy))
+				if (dd < bd) { bd = dd; target = cell }
+			}
+			if (target != null) useChipOnCell(it[0], target)
+		}
+	}
+	attackFromHere()
+}
+
+// 5. Approach if nothing hit, else hide: farthest reachable cell out of the enemy's sight (blocking/hide)
+if (getMP() > 0) {
+	if (getLife(enemy) > 0 && getCellDistance(getCell(), getCell(enemy)) > 9) moveToward(enemy)
+	else {
+		var best = getCell()
+		var bestScore = -999
+		var x0 = getCellX(getCell())
+		var y0 = getCellY(getCell())
+		var mp = getMP()
+		for (var dx = -mp; dx <= mp; dx++) for (var dy = -mp; dy <= mp; dy++) {
+			var cell = getCellFromXY(x0 + dx, y0 + dy)
+			if (cell == null || (cell != getCell() && !isEmptyCell(cell))) continue
+			var l = getPathLength(getCell(), cell)
+			if (l == null || l > mp) continue
+			var s = getCellDistance(cell, getCell(enemy)) + (lineOfSight(cell, getCell(enemy)) ? 0 : 6)
+			if (s > bestScore) { bestScore = s; best = cell }
+		}
+		moveTowardCell(best)
+	}
+}

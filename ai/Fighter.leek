@@ -9,8 +9,16 @@ class Fighter {
 	mp
 	shieldAbs
 	shieldRel
+	range = 0        // longest range of its weapons and chips, read once
 
-	constructor(id) { this.id = id }
+	constructor(id) {
+		this.id = id
+		for (var w in getWeapons(id)) if (getWeaponMaxRange(w) > this.range) this.range = getWeaponMaxRange(w)
+		for (var c in getChips(id)) if (getChipMaxRange(c) > this.range) this.range = getChipMaxRange(c)
+	}
+
+	/** Cells between `cell` and what this fighter can hit next turn (<= 0: in its reach). */
+	margin(cell) { return Grid.dist(cell, this.cell) - this.mp - this.range }
 
 	refresh() {
 		var id = this.id
