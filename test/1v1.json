@@ -18,7 +18,7 @@
 		},
 		{
 			"id": 2,
-			"name": "Basic"
+			"name": "Opponent"
 		}
 	],
 	"entities": [
@@ -30,55 +30,75 @@
 				"type": 1,
 				"farmer": 1,
 				"team": 1,
-				"level": 100,
-				"life": 1500,
-				"strength": 200,
-				"wisdom": 100,
-				"resistance": 50,
-				"agility": 50,
+				"level": 150,
+				"life": 2200,
+				"strength": 350,
+				"wisdom": 150,
+				"resistance": 100,
+				"agility": 100,
+				"frequency": 100,
 				"cores": 10,
 				"ram": 10,
-				"tp": 12,
-				"mp": 4,
+				"tp": 14,
+				"mp": 5,
 				"weapons": [
-					37,
-					38
+					45,
+					40,
+					43
 				],
 				"chips": [
-					18,
 					6,
+					18,
+					5,
+					30,
+					4,
 					3,
-					20
+					20,
+					21,
+					8,
+					15,
+					14,
+					144
 				]
 			}
 		],
 		[
 			{
 				"id": 2,
-				"ai": "AI_DIR/Basic.leek",
-				"name": "Basic",
+				"ai": "AI_DIR/OPPONENT.leek",
+				"name": "OPPONENT",
 				"type": 1,
 				"farmer": 2,
 				"team": 2,
-				"level": 100,
-				"life": 1500,
-				"strength": 200,
-				"wisdom": 100,
-				"resistance": 50,
-				"agility": 50,
+				"level": 150,
+				"life": 2200,
+				"strength": 350,
+				"wisdom": 150,
+				"resistance": 100,
+				"agility": 100,
+				"frequency": 100,
 				"cores": 10,
 				"ram": 10,
-				"tp": 12,
-				"mp": 4,
+				"tp": 14,
+				"mp": 5,
 				"weapons": [
-					37,
-					38
+					45,
+					40,
+					43
 				],
 				"chips": [
-					18,
 					6,
+					18,
+					5,
+					30,
+					4,
 					3,
-					20
+					20,
+					21,
+					8,
+					15,
+					14,
+					144
 				]
 			}
 		]
