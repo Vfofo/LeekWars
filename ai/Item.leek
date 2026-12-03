@@ -26,6 +26,8 @@ class Item {
 	buffStr = 0     // strength gained (raw or relative buff)
 	buffTp = 0      // TP gained
 	buffTurns = 1   // how many turns the buffs last
+	shackleTp = 0   // TP taken from the target (before the caster's magic)
+	teleport = false
 
 	// Per-turn planner scratch: damage of one use on the current target, and damage per TP
 	value = 0
@@ -50,6 +52,8 @@ class Item {
 			else if (type == EFFECT_RELATIVE_SHIELD) this.shieldRel += avg
 			else if (type == EFFECT_RAW_BUFF_STRENGTH || type == EFFECT_BUFF_STRENGTH) this.buffStr += avg
 			else if (type == EFFECT_RAW_BUFF_TP || type == EFFECT_BUFF_TP) this.buffTp += avg
+			else if (type == EFFECT_SHACKLE_TP) this.shackleTp += avg
+			else if (type == EFFECT_TELEPORT) { this.teleport = true; continue }
 			else continue
 			if (type != EFFECT_DAMAGE && type != EFFECT_POISON && turns > this.buffTurns) this.buffTurns = turns
 		}
@@ -67,6 +71,7 @@ class Item {
 	isOffensive() { return this.damage > 0 || this.poison > 0 }
 	isSupport() { return this.heal > 0 || this.shieldAbs > 0 || this.shieldRel > 0 }
 	isBuff() { return this.buffStr > 0 || this.buffTp > 0 }
+	isDebuff() { return this.shackleTp > 0 }
 
 	/** Usable on the owner's next action turn (cooldown). Overridden by Chip. */
 	ready() { return true }
@@ -76,6 +81,9 @@ class Item {
 
 	/** Fire on an entity. Overridden by Weapon and Chip. */
 	use(entity) { return USE_FAILED }
+
+	/** Fire on a cell (teleport). Overridden by Chip. */
+	useOn(cell) { return USE_FAILED }
 
 	/**
 	 * Recoded canUseWeaponOnCell/canUseChipOnCell for an arbitrary origin
@@ -140,6 +148,12 @@ class Chip extends Item {
 
 	use(entity) {
 		var r = useChip(this.id, entity)
+		if (r > 0 && this.cooldown != 0) this.readyCache = false
+		return r
+	}
+
+	useOn(cell) {
+		var r = useChipOnCell(this.id, cell)
 		if (r > 0 && this.cooldown != 0) this.readyCache = false
 		return r
 	}

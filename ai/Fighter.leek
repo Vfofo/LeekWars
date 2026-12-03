@@ -9,6 +9,8 @@ class Fighter {
 	offensive = []
 	support = []
 	buffs = []
+	debuffs = []     // items that weaken an enemy (TP shackles)
+	jump = null      // teleport item, if any
 	maxRange = 0     // longest range of its offensive items
 
 	cell
@@ -37,6 +39,8 @@ class Fighter {
 			}
 			if (it.isSupport()) push(this.support, it)
 			if (it.isBuff()) push(this.buffs, it)
+			if (it.isDebuff()) push(this.debuffs, it)
+			if (it.teleport) this.jump = it
 		}
 	}
 
@@ -87,6 +91,14 @@ class Me extends Fighter {
 			this.weapon = item.id
 		}
 		var r = item.use(targetId)
+		this.tp = getTP(this.id)
+		return r
+	}
+
+	/** Teleport onto `cell` with `item`. */
+	jumpTo(item, cell) {
+		var r = item.useOn(cell)
+		this.cell = getCell(this.id)
 		this.tp = getTP(this.id)
 		return r
 	}

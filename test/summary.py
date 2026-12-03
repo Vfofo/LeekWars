@@ -36,6 +36,8 @@ for path in files:
             life[a[1]] -= a[2]
             if a[1] != current:
                 dealt[current] += a[2]
+            elif t == 110 and len(names) == 2:  # poison ticks on the victim's turn: credit the other leek
+                dealt[next(i for i in names if i != a[1])] += a[2]
         elif t == 103:
             life[a[1]] += a[2]
     winner = {0: "Claude", 1: "Opponent", -1: "draw"}[d["winner"]]
