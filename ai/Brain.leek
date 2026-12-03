@@ -4,8 +4,9 @@
  * Every turn is chosen by simulating the next exchange: my actions, then the enemies' answer
  * (Threat: their own items, stats, reach and LOS). The situation that follows is judged as a
  * race, turns being whole and mine coming first after their answer:
- *     mine  = turns I need to kill them all  (sum of ceil(life / my pace on it), plus one turn
- *             to walk back if my end cell is out of my next-turn reach of every enemy)
+ *     mine  = turns I need to kill them all: per enemy, the fewer of ceil(life / pace of the items
+ *             my next turn reaches it with from my end cell) and 1 + ceil(life / my full pace)
+ *             (one turn spent walking in, then everything in range)
  *     his   = turns they need to kill me     (ceil(my life / their total pace))
  * A turn is better when  his - mine  is higher (I win the race when it is >= 0), then when
  * mine is lower (the turn limit draws a fight nobody finishes), then on the continuous balance
@@ -53,6 +54,8 @@ class Brain {
 	dist             // cell -> MP needed to reach it
 	myPace           // per enemy: damage I deal it in one turn
 	hisPace          // per enemy: damage it deals me in one turn
+	ranked           // per enemy: my offensive items ranked on it (Tactics.rank)
+	reachPace        // (cell, enemy) key -> my pace on that enemy next turn from that cell
 
 	constructor() {
 		Grid.init()
@@ -151,6 +154,8 @@ class Brain {
 		for (var p in this.myPace) if (p > pace) pace = p
 		var ranked = []
 		for (var e in this.enemies) push(ranked, Tactics.rank(me, e))
+		this.ranked = ranked
+		this.reachPace = [:]
 
 		for (var a in this.cells) {
 			var left = me.mp - this.dist[a]
@@ -158,18 +163,19 @@ class Brain {
 			for (var i = 0; i < count(this.enemies); i++) {
 				var t = this.enemies[i]
 				var usable = this.usable(ranked[i], a, t.cell)
+				var top = 0         // TP of the dearest usable item: below it, more TP may buy more
+				for (var it in usable) if (it.cost + me.swapCost(it) > top) top = it.cost + me.swapCost(it)
 				for (var k = 0; k <= me.tp; k++) {
 					var combo = Tactics.best(usable, me, k)
-					if (combo.damage == 0 && k > 0) {
-						if (count(usable) == 0) break
-						continue        // nothing affordable yet with k TP
+					var used = this.cost(combo.actions)
+					if (used < k) {     // this combo was already scored with `used` TP
+						if (k >= top) break
+						continue
 					}
 					var kill = combo.damage >= t.life
 					var end = kill ? this.safest(a, left, i) : stay
-					var used = this.cost(combo.actions)
 					var turn = this.evaluate(a, i, combo.actions, min(combo.damage, t.life), end, me.tp - used, pace)
 					if (turn.better(best)) best = turn
-					if (used < k) break    // more TP buys nothing more here
 				}
 			}
 		}
@@ -225,6 +231,8 @@ class Brain {
 				if (mapContainsKey(used, it.index) || !it.ready() || it.cost > tp || !it.canHit(cell, cell)) continue
 				var parts = this.careParts(it, loss, hits, healed)
 				var gain = parts[0] + parts[1]
+				// A once-per-fight item waits until all of it counts, unless I would not survive
+				if (it.once && gain < it.heal * me.wisMult && me.life + healed > loss) continue
 				if (gain / it.cost > bestGain) {
 					bestGain = gain / it.cost
 					bestIt = it
@@ -244,21 +252,37 @@ class Brain {
 		var balance = this.hisPace[i] * dealt - pace * lost
 		// The race after the exchange (the turn limit caps a pace of 0)
 		var mine = 0
-		var walk = 1
 		var theirs = 0
 		for (var j = 0; j < count(this.enemies); j++) {
-			var e = this.enemies[j]
-			var life = e.life - (j == i ? dealt : 0)
+			var life = this.enemies[j].life - (j == i ? dealt : 0)
 			if (life > 0) {
-				if (Grid.dist(end[0], e.cell) <= me.mpMax + me.maxRange) walk = 0
-				mine += this.myPace[j] > 0 ? ceil(life / this.myPace[j]) : MAX_TURNS
+				var full = this.myPace[j]
+				var near = this.paceFrom(end[0], j)
+				var turns = full > 0 ? 1 + ceil(life / full) : MAX_TURNS
+				if (near > 0 && ceil(life / near) < turns) turns = ceil(life / near)
+				mine += turns
 				theirs += this.hisPace[j]
 			}
 		}
-		if (mine > 0) mine += walk
 		var myLife = min(me.totalLife, me.life + healed) - loss
 		var his = myLife <= 0 ? 0 : (theirs > 0 ? ceil(myLife / theirs) : MAX_TURNS)
 		return new Turn(cell, this.enemies[i], attacks, cares, end[0], his - mine, mine, balance)
+	}
+
+	/**
+	 * My pace on enemy `j` next turn when I start from `cell`, with only the items whose range
+	 * my MP brings onto it (LOS ignored). Cached for the turn.
+	 */
+	paceFrom(cell, j) {
+		var key = cell * 64 + j
+		if (mapContainsKey(this.reachPace, key)) return this.reachPace[key]
+		var me = this.me
+		var gap = Grid.dist(cell, this.enemies[j].cell) - me.mpMax
+		var near = []
+		for (var it in this.ranked[j]) if (it.maxRange >= gap) push(near, it)
+		var pace = count(near) == count(this.ranked[j]) ? this.myPace[j] : Tactics.best(near, me, me.tp).damage
+		this.reachPace[key] = pace
+		return pace
 	}
 
 	/** Life one support item saves: [healed (not above max life), damage its shields absorb]. */

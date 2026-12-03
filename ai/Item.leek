@@ -15,6 +15,7 @@ class Item {
 	los
 	uses            // max uses per turn (large number when unlimited)
 	isWeapon = false
+	once = false    // usable once per fight (chip cooldown -1)
 
 	// Average effect values (before caster stats), summed over the effects
 	damage = 0
@@ -123,7 +124,8 @@ class Chip extends Item {
 			getChipLaunchType(id), chipNeedLos(id), getChipMaxUses(id), getChipEffects(id))
 		this.owner = owner
 		this.cooldown = getChipCooldown(id)
-		if (this.cooldown > 0) this.uses = 1
+		if (this.cooldown != 0) this.uses = 1
+		this.once = this.cooldown < 0
 	}
 
 	/**
@@ -138,7 +140,7 @@ class Chip extends Item {
 
 	use(entity) {
 		var r = useChip(this.id, entity)
-		if (r > 0 && this.cooldown > 0) this.readyCache = false
+		if (r > 0 && this.cooldown != 0) this.readyCache = false
 		return r
 	}
 }
