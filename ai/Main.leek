@@ -6,7 +6,8 @@
 include("Grid")
 include("Item")
 include("Fighter")
-include("Planner")
+include("Tactics")
+include("Threat")
 include("Brain")
 
 // Globals keep their value between turns: the Brain (and the map cache in

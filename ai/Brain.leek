@@ -1,76 +1,127 @@
 /**
- * Brain: one instance per fight (kept in a global), runs one turn per call.
+ * Brain: one instance per fight (kept in a global), plays one turn per call.
  *
- * Turn flow:
- *   1. snapshot me, my chips and the alive entities
- *   2. if badly hurt, heal/shield first; when the fight is engaged, cast TP and strength buffs
- *   3. plan the best (cell, attacks) and execute it, then spend leftover TP
- *   4. heal/shield with what remains
- *   5. flee with the remaining MP (or walk toward the enemy if nothing was possible)
+ * Every turn is chosen by simulating the next exchange: my actions, then the enemies' answer
+ * (Threat: their own items, stats, reach and LOS). The situation that follows is judged as a
+ * race, turns being whole and mine coming first after their answer:
+ *     mine  = turns I need to kill them all: per enemy, the fewer of ceil(life / pace of the items
+ *             my next turn reaches it with from my end cell) and 1 + ceil(life / my full pace)
+ *             (one turn spent walking in, then everything in range)
+ *     his   = turns they need to kill me     (ceil(my life / their total pace))
+ * A turn is better when  his - mine  is higher (I win the race when it is >= 0), then when
+ * mine is lower (the turn limit draws a fight nobody finishes), then on the continuous balance
+ *     his pace * damage dealt - my pace * life lost.
+ * Candidates: every cell I reach by walking, or by walking then jumping (teleport chip), to act
+ * from x every target x every TP split between attacks and heals/shields/shackles, each
+ * followed by the safest cell the remaining MP reaches, or by a jump to the safest cell around.
  */
+class Turn {
+	cell             // where I act
+	target           // Fighter or null
+	attacks          // items fired on the target
+	cares            // items cast on myself (shackles: on the target)
+	end              // cell where the turn ends
+	race             // his - mine (see Brain)
+	mine             // turns I need to kill them all afterwards
+	balance          // his pace * damage dealt - my pace * life lost
+	via = -1         // cell I walk to before jumping onto `cell` (-1: I walk to `cell`)
+	escape = -1      // cell I jump to after acting (-1: none)
+
+	constructor(cell, target, attacks, cares, end, race, mine, balance) {
+		this.cell = cell
+		this.target = target
+		this.attacks = attacks
+		this.cares = cares
+		this.end = end
+		this.race = race
+		this.mine = mine
+		this.balance = balance
+	}
+
+	better(o) {
+		if (o == null) return true
+		if (this.race != o.race) return this.race > o.race
+		if (this.mine != o.mine) return this.mine < o.mine
+		return this.balance > o.balance
+	}
+}
+
 class Brain {
 	me
-	planner
-	items = []       // every weapon and chip
-	offensive = []
-	support = []
-	buffs = []
-	chips = []
 	fighters = [:]   // entity id -> Fighter, created once and refreshed each turn
+
+	// Per-turn state
+	enemies
+	threats          // Threat per enemy, same order as enemies
+	cells            // cells I can reach this turn
+	dist             // cell -> MP needed to reach it
+	myPace           // per enemy: damage I deal it in one turn
+	hisPace          // per enemy: damage it deals me in one turn
+	ranked           // per enemy: my offensive items ranked on it (Tactics.rank)
+	reachPace        // (cell, enemy) key -> my pace on that enemy next turn from that cell
+
+	// Calibration: the threat model assumes each enemy spends all its TP on me; what it really
+	// deals is learnt as `scale` = damage taken / damage predicted, over the whole fight
+	scale = 1
+	taken = 0
+	predicted = 0
+	lastLife = -1     // my life when my last turn ended
+	lastPred = 0      // raw damage predicted on my last end cell
 
 	constructor() {
 		Grid.init()
 		this.me = new Me(getEntity())
-		for (var w in getWeapons()) this.add(new Weapon(w))
-		for (var c in getChips()) this.add(new Chip(c))
-		this.planner = new Planner(this.me, this.offensive)
-	}
-
-	add(item) {
-		item.index = count(this.items)
-		push(this.items, item)
-		if (item.isOffensive()) push(this.offensive, item)
-		if (item.isSupport()) push(this.support, item)
-		if (item.isBuff()) push(this.buffs, item)
-		if (!item.isWeapon) push(this.chips, item)
 	}
 
 	play() {
 		var me = this.me
 		me.refresh()
-		for (var ch in this.chips) ch.refresh()
-		var enemies = this.snapshot()
-		if (count(enemies) == 0) return null
-
-		var hurt = me.life * 3 < me.totalLife
-		if (hurt) this.care(enemies)
-		this.boost(enemies)
-
-		var plan = this.planner.best(enemies, Grid.reachable(me.cell, me.mp))
-		if (plan != null) {
-			me.moveTo(plan.cell)
-			this.execute(plan)
-			this.mopUp(enemies)
+		if (this.lastLife >= 0 && this.lastPred > 0) {
+			if (this.predicted == 0) {   // prior: the first prediction counts as one exact turn
+				this.taken = this.lastPred
+				this.predicted = this.lastPred
+			}
+			this.taken += max(0, this.lastLife - me.life)
+			this.predicted += this.lastPred
+			this.scale = this.taken / this.predicted
 		}
-		if (!hurt) this.care(enemies)
-		if (plan != null) this.flee(enemies)
-		else this.approach(enemies)
+		this.snapshot()
+		if (count(this.enemies) == 0) return null
+		var turn = this.plan()
+		while (count(turn.attacks) > 0 && this.boost(turn)) turn = this.plan()
+		this.execute(turn)
 	}
 
-	/** Refresh alive enemies and mark every other entity's cell as blocked. */
+	/** Refresh alive enemies, block every other entity's cell, model what each enemy can do. */
 	snapshot() {
-		var enemies = []
+		var me = this.me
+		this.enemies = []
 		var blocked = []
 		for (var id in getAliveEnemies()) {
 			var f = this.fighter(id)
 			f.refresh()
-			push(enemies, f)
+			push(this.enemies, f)
 			push(blocked, f.cell)
 		}
-		var myId = this.me.id
-		for (var id in getAliveAllies()) if (id != myId) push(blocked, getCell(id))
+		for (var id in getAliveAllies()) if (id != me.id) push(blocked, getCell(id))
 		Grid.setBlocked(blocked)
-		return enemies
+		this.measure()
+		this.threats = []
+		for (var e in this.enemies) push(this.threats, new Threat(e, me))
+	}
+
+	/** My reachable cells and their MP cost (Threat runs its own searches afterwards), and the paces. */
+	measure() {
+		var me = this.me
+		this.cells = Grid.reachable(me.cell, me.mp)
+		this.dist = [:]
+		for (var c in this.cells) this.dist[c] = Grid.DIST[c]
+		this.myPace = []
+		this.hisPace = []
+		for (var e in this.enemies) {
+			push(this.myPace, Tactics.pace(me, e))
+			push(this.hisPace, Tactics.pace(e, me) * this.scale)
+		}
 	}
 
 	fighter(id) {
@@ -78,24 +129,328 @@ class Brain {
 		return this.fighters[id]
 	}
 
-	execute(plan) {
-		var me = this.me
-		var t = plan.target
-		for (var it in plan.combo.actions) {
-			if (!t.alive() || me.tp < it.cost + me.swapCost(it)) break
-			me.fire(it, t.id)
+	/** Damage all enemies but `except` (index, -1 for none) land on me at `cell`, and their hit count. */
+	incoming(cell, except) {
+		var dmg = 0
+		var hits = 0
+		for (var i = 0; i < count(this.threats); i++) {
+			if (i == except) continue
+			var c = this.threats[i].at(cell)
+			dmg += c.damage
+			hits += count(c.actions)
 		}
+		return [dmg * this.scale, hits]
 	}
 
-	/** Spend the TP the plan did not use (kill happened early, estimate was off...). */
-	mopUp(enemies) {
+	/** Safest of `cells`: [cell, damage, hits]. */
+	safest(cells, except) {
+		var best = null
+		for (var c in cells) {
+			var inc = this.incoming(c, except)
+			if (best == null || inc[0] < best[1] || (inc[0] == best[1] && this.closer(c, best[0]))) {
+				best = [c, inc[0], inc[1]]
+			}
+		}
+		return best
+	}
+
+	/** Tie-break between equally safe cells: the one nearer to the enemies keeps my attacks possible. */
+	closer(a, b) {
+		var da = 0
+		var db = 0
+		for (var e in this.enemies) {
+			da += Grid.dist(a, e.cell)
+			db += Grid.dist(b, e.cell)
+		}
+		return da < db
+	}
+
+	/** Best Turn over every cell, target and TP split. */
+	plan() {
+		var me = this.me
+		var best = null
+		var pace = 1      // my damage per turn; never 0, or losing life would cost nothing
+		for (var p in this.myPace) if (p > pace) pace = p
+		var ranked = []
+		for (var e in this.enemies) push(ranked, Tactics.rank(me, e))
+		this.ranked = ranked
+		this.reachPace = [:]
+		var jump = me.jump
+		var canJump = jump != null && jump.ready() && jump.cost <= me.tp
+		var hops = [:]    // cell only a jump reaches -> cell I jump from (the one leaving most MP)
+
+		for (var a in this.cells) {
+			var left = me.mp - this.dist[a]
+			var ends = []
+			for (var c in this.cells) if (Grid.dist(a, c) <= left) push(ends, c)
+			best = this.act(a, ends, me.tp, -1, pace, best)
+			if (canJump) {
+				for (var d in Grid.within(a, jump.minRange, jump.maxRange)) {
+					if (mapContainsKey(this.dist, d)) continue
+					if (!mapContainsKey(hops, d) || this.dist[hops[d]] > this.dist[a]) hops[d] = a
+				}
+			}
+		}
+		for (var d : var from in hops) {
+			best = this.act(d, Grid.reachable(d, me.mp - this.dist[from]), me.tp - jump.cost, from, pace, best)
+		}
+		return best
+	}
+
+	/**
+	 * Best of `best` and every Turn acting from `a` with `tp` TP, then ending on one of `ends`
+	 * or, when I walked there (`via` -1), jumping away.
+	 */
+	act(a, ends, tp, via, pace, best) {
+		var me = this.me
+		var jump = me.jump
+		var stay = this.safest(ends, -1)
+		var hop = null
+		if (via == -1 && jump != null && jump.ready() && jump.cost <= tp) {
+			hop = this.safest(Grid.within(a, jump.minRange, jump.maxRange), -1)
+		}
+		for (var i = 0; i < count(this.enemies); i++) {
+			var t = this.enemies[i]
+			var usable = this.usable(this.ranked[i], a, t.cell)
+			var top = 0         // TP of the dearest usable item: below it, more TP may buy more
+			for (var it in usable) if (it.cost + me.swapCost(it) > top) top = it.cost + me.swapCost(it)
+			for (var k = 0; k <= tp; k++) {
+				var combo = Tactics.best(usable, me, k)
+				var used = this.cost(combo.actions)
+				if (used < k) {     // this combo was already scored with `used` TP
+					if (k >= top) break
+					continue
+				}
+				var dealt = min(combo.damage, t.life)
+				var end = combo.damage >= t.life ? this.safest(ends, i) : stay
+				var turn = this.evaluate(a, i, combo.actions, dealt, end, tp - used, pace)
+				turn.via = via
+				if (turn.better(best)) best = turn
+				if (hop != null && used + jump.cost <= tp) {
+					turn = this.evaluate(a, i, combo.actions, dealt, hop, tp - used - jump.cost, pace)
+					turn.via = via
+					turn.escape = hop[0]
+					if (turn.better(best)) best = turn
+				}
+			}
+		}
+		return best
+	}
+
+	/** Items of `order` that can hit `target` from `from` (one shared LOS check). */
+	usable(order, from, target) {
+		var out = []
+		var los = -1
+		for (var it in order) {
+			if (!it.inShape(from, target)) continue
+			if (it.los) {
+				if (los == -1) los = lineOfSight(from, target) ? 1 : 0
+				if (los == 0) continue
+			}
+			push(out, it)
+		}
+		return out
+	}
+
+	/** TP spent by `actions`, weapon swaps included. */
+	cost(actions) {
+		var tp = 0
+		var weapon = this.me.weapon
+		for (var it in actions) {
+			tp += it.cost
+			if (it.isWeapon && it.id != weapon) {
+				tp++
+				weapon = it.id
+			}
+		}
+		return tp
+	}
+
+	/**
+	 * Score of acting from `cell`: damage dealt, then heals/shields bought with `tp` left, then
+	 * the enemies' answer at `end` ([cell, damage, hits]).
+	 */
+	evaluate(cell, i, attacks, dealt, end, tp, pace) {
+		var me = this.me
+		var e = this.enemies[i]
+		var loss = end[1]
+		var hits = end[2]
+		var base = this.threats[i].at(end[0]).damage * this.scale    // the target's share of `loss`
+		var removed = 0   // TP my shackles take from the target
+		var healed = 0
+		var cares = []
+		var used = [:]
+		var picked = true
+		while (picked) {
+			picked = false
+			var bestIt = null
+			var bestGain = 0
+			for (var it in me.support) {
+				if (mapContainsKey(used, it.index) || !it.ready() || it.cost > tp || !it.canHit(cell, cell)) continue
+				var parts = this.careParts(it, loss, hits, healed)
+				var gain = parts[0] + parts[1]
+				// A once-per-fight item waits until all of it counts, unless I would not survive
+				if (it.once && gain < it.heal * me.wisMult && me.life + healed > loss) continue
+				if (gain / it.cost > bestGain) {
+					bestGain = gain / it.cost
+					bestIt = it
+				}
+			}
+			for (var it in me.debuffs) {
+				if (mapContainsKey(used, it.index) || !it.ready() || it.cost > tp || !it.canHit(cell, e.cell)) continue
+				var gain = this.shackled(it, base, e.tp, removed)
+				if (gain / it.cost > bestGain) {
+					bestGain = gain / it.cost
+					bestIt = it
+				}
+			}
+			if (bestIt != null) {
+				used[bestIt.index] = true
+				push(cares, bestIt)
+				tp -= bestIt.cost
+				if (bestIt.isDebuff()) {
+					var cut = this.shackled(bestIt, base, e.tp, removed)
+					removed += min(bestIt.shackleTp * me.magMult, e.tp - removed)
+					loss -= min(cut, loss)
+				} else {
+					var parts = this.careParts(bestIt, loss, hits, healed)
+					healed += parts[0]
+					loss -= parts[1]
+				}
+				picked = true
+			}
+		}
+		var lost = loss - healed
+		var balance = this.hisPace[i] * dealt - pace * lost
+		// The race after the exchange (the turn limit caps a pace of 0)
+		var mine = 0
+		var theirs = 0
+		for (var j = 0; j < count(this.enemies); j++) {
+			var life = this.enemies[j].life - (j == i ? dealt : 0)
+			if (life > 0) {
+				var full = this.myPace[j]
+				var near = this.paceFrom(end[0], j)
+				var turns = full > 0 ? 1 + ceil(life / full) : MAX_TURNS
+				if (near > 0 && ceil(life / near) < turns) turns = ceil(life / near)
+				mine += turns
+				theirs += this.hisPace[j]
+			}
+		}
+		var myLife = min(me.totalLife, me.life + healed) - loss
+		var his = myLife <= 0 ? 0 : (theirs > 0 ? ceil(myLife / theirs) : MAX_TURNS)
+		return new Turn(cell, this.enemies[i], attacks, cares, end[0], his - mine, mine, balance)
+	}
+
+	/**
+	 * My pace on enemy `j` next turn when I start from `cell`, with only the items whose range
+	 * my MP brings onto it (LOS ignored). Cached for the turn.
+	 */
+	paceFrom(cell, j) {
+		var key = cell * 64 + j
+		if (mapContainsKey(this.reachPace, key)) return this.reachPace[key]
+		var me = this.me
+		var gap = Grid.dist(cell, this.enemies[j].cell) - me.mpMax
+		if (me.jump != null && me.jump.ready()) gap -= me.jump.maxRange
+		var near = []
+		for (var it in this.ranked[j]) if (it.maxRange >= gap) push(near, it)
+		var pace = count(near) == count(this.ranked[j]) ? this.myPace[j] : Tactics.best(near, me, me.tp).damage
+		this.reachPace[key] = pace
+		return pace
+	}
+
+	/** Damage a TP shackle saves: the target's damage `base` shrinks with its TP. */
+	shackled(it, base, tp, removed) {
+		if (tp <= removed) return 0
+		return base * min(it.shackleTp * this.me.magMult, tp - removed) / tp
+	}
+
+	/** Life one support item saves: [healed (not above max life), damage its shields absorb]. */
+	careParts(it, loss, hits, healed) {
+		var me = this.me
+		var heal = min(it.heal * me.wisMult, me.totalLife - me.life - healed)
+		var absorbed = it.shieldAbs * me.resMult * hits + loss * it.shieldRel * me.resMult / 100
+		return [heal > 0 ? heal : 0, min(absorbed, loss)]
+	}
+
+	/**
+	 * Cast a buff when the simulation says it pays off over its duration: the TP it costs now
+	 * against the extra damage it gives on this turn's target. Returns true if one was cast.
+	 */
+	boost(turn) {
+		var me = this.me
+		var t = turn.target
+		var base = Tactics.pace(me, t)
+		for (var it in me.buffs) {
+			if (!it.ready() || it.cost > me.tp || !it.canHit(me.cell, me.cell)) continue
+			var tp = me.tp
+			var mult = me.strMult
+			// Strength counts at once; TP is assumed to come from the next turn on
+			me.strMult = mult * (1 + (me.strength + it.buffStr * me.sciMult) / 100) / (1 + me.strength / 100)
+			me.tp = tp - it.cost
+			var now = Tactics.pace(me, t)
+			me.tp = tp + it.buffTp * me.sciMult
+			var later = Tactics.pace(me, t)
+			me.tp = tp
+			me.strMult = mult
+			var gain = now - base + (it.buffTurns - 1) * (later - base)
+			if (gain > 0 && me.fire(it, me.id) >= 0) {
+				me.refresh()
+				this.measure()
+				return true
+			}
+		}
+		return false
+	}
+
+	execute(turn) {
+		var me = this.me
+		if (turn.via == -1) me.moveTo(turn.cell)
+		else {
+			me.moveTo(turn.via)
+			me.jumpTo(me.jump, turn.cell)
+		}
+		var t = turn.target
+		if (t != null) {
+			for (var it in turn.attacks) {
+				if (!t.alive() || me.tp < it.cost + me.swapCost(it)) break
+				me.fire(it, t.id)
+			}
+		}
+		for (var it in turn.cares) {
+			if (me.tp < it.cost) continue
+			if (!it.isDebuff()) me.fire(it, me.id)
+			else if (t != null && t.alive()) me.fire(it, t.id)
+		}
+		if (turn.escape != -1 && me.tp >= me.jump.cost) me.jumpTo(me.jump, turn.escape)
+		this.mopUp()
+		if (me.mp > 0) {
+			var dead = -1
+			for (var i = 0; i < count(this.enemies); i++) if (!this.enemies[i].alive()) dead = i
+			var mp = me.mp
+			var best = null
+			var bestDmg = 0
+			for (var c in Grid.reachable(me.cell, mp)) {
+				var dmg = this.incoming(c, dead)[0]
+				if (best == null || dmg < bestDmg || (dmg == bestDmg && this.closer(c, best))) {
+					best = c
+					bestDmg = dmg
+				}
+			}
+			me.moveTo(best)
+		}
+		this.lastLife = getLife(me.id)
+		this.lastPred = this.incoming(me.cell, -1)[0] / this.scale
+	}
+
+	/** Spend TP the plan did not use (early kill, estimate off) on whatever can still be hit. */
+	mopUp() {
 		var me = this.me
 		var fired = true
 		while (fired) {
 			fired = false
-			for (var e in enemies) {
+			for (var e in this.enemies) {
 				if (!e.alive()) continue
-				for (var it in this.offensive) {
+				for (var it in me.offensive) {
 					if (it.ready() && me.tp >= it.cost + me.swapCost(it)
 						&& it.canHit(me.cell, e.cell) && me.fire(it, e.id) >= 0) {
 						fired = true
@@ -105,91 +460,5 @@ class Brain {
 				if (fired) break
 			}
 		}
-	}
-
-	/**
-	 * Buffs, only when an enemy can be hit this turn or can hit me next turn. TP buffs first
-	 * (they pay for themselves), strength only if enough TP is left to attack with it.
-	 */
-	boost(enemies) {
-		var me = this.me
-		var engaged = false
-		for (var e in enemies) if (e.margin(me.cell) <= me.mp + this.planner.maxRange) engaged = true
-		if (!engaged) return null
-		var cast = false
-		for (var pass = 0; pass < 2; pass++) {
-			for (var it in this.buffs) {
-				var useful = pass == 0 ? it.buffTp > 0 : it.buffStr > 0 && me.tp - it.cost >= 6
-				if (useful && it.ready() && me.tp >= it.cost && it.canHit(me.cell, me.cell)
-					&& me.fire(it, me.id) >= 0) cast = true
-			}
-		}
-		if (cast) me.refresh()
-	}
-
-	/** Heal when the heal will not be wasted, shield when an enemy is close. */
-	care(enemies) {
-		var me = this.me
-		var threat = false
-		for (var e in enemies) if (Grid.dist(me.cell, e.cell) <= e.mp + 10) threat = true
-		for (var it in this.support) {
-			if (!it.ready() || me.tp < it.cost || !it.canHit(me.cell, me.cell)) continue
-			var useful = it.heal > 0 ? me.totalLife - me.life >= it.heal * me.wisMult * 0.7 : threat
-			if (useful && me.fire(it, me.id) >= 0) me.life = getLife(me.id)
-		}
-	}
-
-	/** Best cell for the remaining MP: far from the enemies' reach, ideally out of sight. */
-	flee(enemies) {
-		var me = this.me
-		if (me.mp <= 0) return null
-		var targets = []
-		for (var e in enemies) if (e.life > 0) push(targets, e)
-		if (count(targets) == 0) return null
-		var bestCell = me.cell
-		var bestScore = -1000
-		for (var c in Grid.reachable(me.cell, me.mp)) {
-			var margin = 1000
-			var nearest = null
-			for (var e in targets) {
-				var m = e.margin(c)
-				if (m < margin) {
-					margin = m
-					nearest = e
-				}
-			}
-			// LOS is only worth its 31 ops if hiding could change the winner
-			var score = margin
-			if (margin + 3 > bestScore && !lineOfSight(c, nearest.cell)) score += 3
-			if (score > bestScore) {
-				bestScore = score
-				bestCell = c
-			}
-		}
-		me.moveTo(bestCell)
-	}
-
-	/** Nothing to hit this turn: get as close as possible to the nearest enemy. */
-	approach(enemies) {
-		var me = this.me
-		if (me.mp <= 0) return null
-		var target = null
-		var best = 1000
-		for (var e in enemies) {
-			var d = Grid.dist(me.cell, e.cell)
-			if (d < best) {
-				best = d
-				target = e
-			}
-		}
-		var bestCell = me.cell
-		for (var c in Grid.reachable(me.cell, me.mp)) {
-			var d = Grid.dist(c, target.cell)
-			if (d < best) {
-				best = d
-				bestCell = c
-			}
-		}
-		me.moveTo(bestCell)
 	}
 }

@@ -13,6 +13,8 @@ class Grid {
 	static Y = []        // Y[cell]  -> y coordinate
 	static NEXT = []     // NEXT[cell] -> array of walkable neighbour cells
 	static SIZE = 0      // number of cells on the map
+	static WALL = []     // WALL[cell] -> obstacle
+	static AT = [:]      // key(x, y) -> cell
 
 	// Stamped scratch arrays: a cell is "visited"/"blocked" when its value
 	// equals the current stamp. Bumping the stamp clears them in O(1),
@@ -39,9 +41,10 @@ class Grid {
 		fill(Grid.BLOCK, -1, c)
 		fill(Grid.DIST, 0, c)
 
-		var wall = []
+		var wall = Grid.WALL
 		fill(wall, false, c)
 		for (var o in getObstacles()) wall[o] = true
+		for (var cell = 0; cell < c; cell++) Grid.AT[Grid.key(Grid.X[cell], Grid.Y[cell])] = cell
 
 		for (var cell = 0; cell < c; cell++) {
 			var next = []
@@ -59,6 +62,30 @@ class Grid {
 
 	static addIfWalkable(next, n, wall) {
 		if (n != null && !wall[n]) push(next, n)
+	}
+
+	static key(x, y) { return (x + 64) * 128 + y + 64 }
+
+	/**
+	 * Free cells (no obstacle, not blocked) at distance minR..maxR of `from`, for items that
+	 * target a cell such as a teleport.
+	 */
+	static within(from, minR, maxR) {
+		var out = []
+		var fx = Grid.X[from]
+		var fy = Grid.Y[from]
+		var b = Grid.blockStamp
+		for (var dx = -maxR; dx <= maxR; dx++) {
+			var r = maxR - abs(dx)
+			for (var dy = -r; dy <= r; dy++) {
+				if (abs(dx) + abs(dy) < minR) continue
+				var k = Grid.key(fx + dx, fy + dy)
+				if (!mapContainsKey(Grid.AT, k)) continue
+				var c = Grid.AT[k]
+				if (!Grid.WALL[c] && Grid.BLOCK[c] != b) push(out, c)
+			}
+		}
+		return out
 	}
 
 	/** Manhattan distance, recoded (getCellDistance = 15 ops). */
