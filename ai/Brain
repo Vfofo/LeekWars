@@ -23,6 +23,11 @@
  * safest cell its route leaves reachable. A set is skipped when one already simulated costs no
  * more TP and leaves at least as many MP (it was worth more: it was listed first).
  */
+include("Grid")
+include("Fighter")
+include("Tactics")
+include("Threat")
+include("Route")
 
 /** An item that can be fired on an enemy this turn, from the cells of its fire-cell group. */
 class Action {

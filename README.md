@@ -17,7 +17,7 @@ A LeekScript v4 AI for [Leek Wars](https://leekwars.com), written from scratch (
 
 ## Install in Leek Wars
 
-Create one AI per file in the same editor folder, named exactly like the file
+Create one AI per file in the same editor folder, named exactly like the file (each file includes what it uses, so every one compiles on its own)
 (`Main`, `Grid`, `Item`, `Fighter`, `Tactics`, `Threat`, `Route`, `Brain`), LeekScript version 4, and give `Main` to the leek.
 
 ## Local testing
