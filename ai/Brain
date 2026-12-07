@@ -1,18 +1,19 @@
 /**
  * Brain: one instance per fight (kept in a global), plays one turn per call.
  *
- * Every turn is chosen by simulating the next exchange: my actions, then the enemies' answer
- * (Threat: their own items, stats, reach and line of sight). The situation that follows is
- * judged as a race, turns being whole and mine coming first after their answer:
- *     myTurnsToWin    = turns I need to kill them all: per enemy, the fewer of
- *                       ceil(life / damage of the items my next turn reaches it with from my end
- *                       cell) and 1 + ceil(life / my full damage per turn) (one turn spent
- *                       walking in, then everything in range)
- *     theirTurnsToWin = turns they need to kill me: ceil(my life / their total damage per turn)
- * A turn is better when raceMargin = theirTurnsToWin - myTurnsToWin is higher (I win the race
- * when it is >= 0), then when myTurnsToWin is lower (the turn limit draws a fight nobody
- * finishes), then on the continuous damageBalance
- *     sum(enemy damage per turn * damage dealt to it) - my damage per turn * life lost.
+ * Every turn is chosen by simulating the situation at the start of my next turn: my actions,
+ * then the enemies' answer (Threat: their own items, stats, reach and line of sight), each item
+ * counted for one turn only (one tick of poison or heal over time, direct damage once), since
+ * nobody knows who will reach whom after that. The situation is judged by
+ *     lifeRatio = my life then / the enemies' total life then
+ *     my life then  = my life + life steal on my hits + heals I cast + my heals over time
+ *                     - poison on me - their attack on my end cell (after my shields and
+ *                     shackles) - damage returned by their damage return
+ *     their life then = their life - my direct damage - poison ticking on them (already there
+ *                     and new) + their heals over time + their life steal on their attack
+ * With unchanged damage per turn on both sides, this ratio is how much longer I last than
+ * them, so the turn with the highest one is the best (a kill wins outright, my death loses).
+ * Equal ratios are split by the damage I can deal next turn from my end cell.
  *
  * Candidates are action sets, not cells: an Action is an item fired on an enemy, used any number
  * of times its uses and my TP allow. Sets are listed best first by what they would be worth if
@@ -27,19 +28,28 @@
 class Action {
 	item
 	enemyIndex
-	upperBoundValue      // damage, plus the damage a TP shackle can prevent at most
 	fireCellGroupIndex   // Route group of the cells it can be fired from
-	damage               // damage of one use
-	tpRemoved            // TP one use takes from the enemy (after my magic)
+	directDamage         // direct damage of one use, after the enemy's shields
+	rawDirectDamage      // before the enemy's shields (damage return)
+	poisonDamage         // one tick of its poison
+	tpRemoved            // TP it takes from the enemy (after my magic)
+	firstUseValue        // upper bound of what the first use is worth: damage plus prevented damage
+	nextUseValue         // what each further use adds (a non-stackable effect is replaced, not added)
 
-	constructor(item, enemyIndex, upperBoundValue, fireCellGroupIndex, damage, tpRemoved) {
+	constructor(item, enemyIndex, fireCellGroupIndex, directDamage, rawDirectDamage, poisonDamage, tpRemoved, preventedDamage) {
 		this.item = item
 		this.enemyIndex = enemyIndex
-		this.upperBoundValue = upperBoundValue
 		this.fireCellGroupIndex = fireCellGroupIndex
-		this.damage = damage
+		this.directDamage = directDamage
+		this.rawDirectDamage = rawDirectDamage
+		this.poisonDamage = poisonDamage
 		this.tpRemoved = tpRemoved
+		this.firstUseValue = directDamage + poisonDamage + preventedDamage
+		this.nextUseValue = item.isStackable ? this.firstUseValue : directDamage
 	}
+
+	/** Uses whose effects count, out of `uses`: one for a non-stackable effect. */
+	effectUses(uses) { return this.item.isStackable ? uses : min(uses, 1) }
 }
 
 /** A set of uses of possible actions. */
@@ -63,30 +73,29 @@ class Turn {
 	endCell
 	mainTarget           // enemy taking the most damage, or null
 	selfCareItems        // heals and shields cast on myself with the TP left
-	raceMargin           // theirTurnsToWin - myTurnsToWin (see Brain)
-	myTurnsToWin
-	damageBalance
+	lifeRatio            // my life / the enemies' life at the start of my next turn (see Brain)
+	myNextTurnDamage     // tie-break: damage I can deal next turn from endCell
 
-	constructor(actionSet, jumpUsed, endCell, mainTarget, selfCareItems, raceMargin, myTurnsToWin, damageBalance) {
+	constructor(actionSet, jumpUsed, endCell, mainTarget, selfCareItems, lifeRatio, myNextTurnDamage) {
 		this.actionSet = actionSet
 		this.jumpUsed = jumpUsed
 		this.endCell = endCell
 		this.mainTarget = mainTarget
 		this.selfCareItems = selfCareItems
-		this.raceMargin = raceMargin
-		this.myTurnsToWin = myTurnsToWin
-		this.damageBalance = damageBalance
+		this.lifeRatio = lifeRatio
+		this.myNextTurnDamage = myNextTurnDamage
 	}
 
 	isBetterThan(other) {
 		if (other == null) return true
-		if (this.raceMargin != other.raceMargin) return this.raceMargin > other.raceMargin
-		if (this.myTurnsToWin != other.myTurnsToWin) return this.myTurnsToWin < other.myTurnsToWin
-		return this.damageBalance > other.damageBalance
+		if (this.lifeRatio != other.lifeRatio) return this.lifeRatio > other.lifeRatio
+		return this.myNextTurnDamage > other.myNextTurnDamage
 	}
 }
 
 class Brain {
+	static OUTRIGHT = 1000000000     // life ratio bonus of a kill (malus of my death), above any real ratio
+
 	me
 	fighterById = [:]                // entity id -> Fighter, created once and refreshed each turn
 
@@ -194,8 +203,6 @@ class Brain {
 	/** Best Turn over every action set my TP buys and my MP (and jump) can route. */
 	planBestTurn() {
 		var me = this.me
-		var myBestDamagePerTurn = 1      // never 0, or losing life would cost nothing
-		for (var damage in this.myDamagePerTurnOnEnemy) if (damage > myBestDamagePerTurn) myBestDamagePerTurn = damage
 		this.myRankedItemsOnEnemy = []
 		for (var enemy in this.enemies) push(this.myRankedItemsOnEnemy, Tactics.rankOffensiveItems(me, enemy))
 		this.myNextTurnDamageCache = [:]
@@ -227,7 +234,7 @@ class Brain {
 				}
 				if (dominated) continue
 				push(simulatedVariants, [tpSpent, mpLeft])
-				var turn = this.simulateTurn(actionSet, jumpUsed, endCells, me.tp - tpSpent, myBestDamagePerTurn)
+				var turn = this.simulateTurn(actionSet, jumpUsed, endCells, me.tp - tpSpent)
 				if (turn.isBetterThan(bestTurn)) bestTurn = turn
 			}
 		}
@@ -250,12 +257,12 @@ class Brain {
 			var hasLineOfSightFrom = [:]     // cell -> line of sight to the enemy, shared by its items
 			for (var item in me.items) {
 				if (!item.isReady() || item.cost > me.tp || (!item.isOffensive() && !item.isShackle())) continue
-				var damage = item.isOffensive() ? item.expectedDamage(me, enemy) : 0
+				var directDamage = item.directDamage(me, enemy)
+				var poisonDamage = item.poisonDamage(me)
 				var tpRemoved = enemy.tp > 0 ? min(item.tpShackle * me.magicMultiplier, enemy.tp) : 0
 				// A shackle is worth, at most, the share of its damage the enemy loses with its TP
 				var preventedDamage = tpRemoved > 0 ? this.enemyDamagePerTurnOnMe[enemyIndex] * tpRemoved / enemy.tp : 0
-				var upperBoundValue = damage + preventedDamage
-				if (upperBoundValue <= 0) continue
+				if (directDamage + poisonDamage + preventedDamage <= 0) continue
 				var fireCells = [:]
 				var hasFireCell = false
 				for (var cell : var reachable in reachableCells) {
@@ -268,8 +275,8 @@ class Brain {
 					hasFireCell = true
 				}
 				if (hasFireCell) {
-					push(this.possibleActions, new Action(item, enemyIndex, upperBoundValue,
-						route.addFireCellGroup(fireCells), damage, tpRemoved))
+					push(this.possibleActions, new Action(item, enemyIndex, route.addFireCellGroup(fireCells),
+						directDamage, item.rawDirectDamage(me), poisonDamage, tpRemoved, preventedDamage))
 				}
 			}
 		}
@@ -290,8 +297,10 @@ class Brain {
 		var item = action.item
 		var usesAlready = mapContainsKey(usesPerItem, item.index) ? usesPerItem[item.index] : 0
 		var swapCost = item.isWeapon && item.id != me.equippedWeaponId && usesAlready == 0 ? 1 : 0
+		// A non-stackable item without direct damage gains nothing from a second use
+		var maxUses = action.directDamage <= 0 && !item.isStackable ? 1 : item.maxUsesPerTurn
 		var uses = 0
-		while (usesAlready + uses < item.maxUsesPerTurn) {
+		while (usesAlready + uses < maxUses) {
 			uses++
 			var newTpCost = tpCost + swapCost + uses * item.cost
 			if (newTpCost > me.tp) break
@@ -299,58 +308,86 @@ class Brain {
 			for (var actionUse in actionUses) push(newActionUses, actionUse)
 			push(newActionUses, [actionIndex, uses])
 			usesPerItem[item.index] = usesAlready + uses
-			this.enumerateActionSets(actionIndex + 1, upperBoundValue + uses * action.upperBoundValue, newTpCost,
+			var usesValue = action.firstUseValue + (uses - 1) * action.nextUseValue
+			this.enumerateActionSets(actionIndex + 1, upperBoundValue + usesValue, newTpCost,
 				fireCellGroupMask | (1 << action.fireCellGroupIndex), newActionUses, usesPerItem, actionSets)
 		}
 		usesPerItem[item.index] = usesAlready
 	}
 
 	/**
-	 * Simulate an action set routed with or without the jump: damage dealt and TP taken per
-	 * enemy, the safest of `endCells` against the enemies still alive, heals and shields bought
-	 * with `tpLeft`, then the race.
+	 * Simulate an action set routed with or without the jump, up to the start of my next turn
+	 * (see Brain): the enemies' life after my hits and their poison tick, the safest of
+	 * `endCells` against the enemies still able to act, heals and shields bought with `tpLeft`,
+	 * then the life ratio.
 	 */
-	simulateTurn(actionSet, jumpUsed, endCells, tpLeft, myBestDamagePerTurn) {
+	simulateTurn(actionSet, jumpUsed, endCells, tpLeft) {
 		var me = this.me
 		var enemyCount = count(this.enemies)
-		var damageDealt = []
+		var directDealt = []
+		var rawDirectDealt = []
+		var newPoison = []
 		var tpRemoved = []
-		fill(damageDealt, 0, enemyCount)
+		var recastItemIds = []           // per enemy: map item id -> true for the non-stackable items cast again
+		fill(directDealt, 0, enemyCount)
+		fill(rawDirectDealt, 0, enemyCount)
+		fill(newPoison, 0, enemyCount)
 		fill(tpRemoved, 0, enemyCount)
+		for (var enemyIndex = 0; enemyIndex < enemyCount; enemyIndex++) push(recastItemIds, [:])
 		for (var actionUse in actionSet.actionUses) {
 			var action = this.possibleActions[actionUse[0]]
-			damageDealt[action.enemyIndex] += actionUse[1] * action.damage
-			tpRemoved[action.enemyIndex] += actionUse[1] * action.tpRemoved
+			var uses = actionUse[1]
+			var enemyIndex = action.enemyIndex
+			directDealt[enemyIndex] += uses * action.directDamage
+			rawDirectDealt[enemyIndex] += uses * action.rawDirectDamage
+			newPoison[enemyIndex] += action.effectUses(uses) * action.poisonDamage
+			tpRemoved[enemyIndex] += action.effectUses(uses) * action.tpRemoved
+			if (!action.item.isStackable) recastItemIds[enemyIndex][action.item.id] = true
 		}
+		// The enemies after my hits and the poison ticking at the start of their turn
+		var enemyLifeAfter = []
 		var mainTarget = null
 		var mostDamage = 0
+		var myLifeSteal = 0
+		var damageReturned = 0
 		for (var enemyIndex = 0; enemyIndex < enemyCount; enemyIndex++) {
 			var enemy = this.enemies[enemyIndex]
-			if (damageDealt[enemyIndex] > enemy.life) damageDealt[enemyIndex] = enemy.life
+			if (directDealt[enemyIndex] > enemy.life) directDealt[enemyIndex] = enemy.life
 			if (tpRemoved[enemyIndex] > enemy.tp) tpRemoved[enemyIndex] = enemy.tp
-			if (damageDealt[enemyIndex] > mostDamage) {
-				mostDamage = damageDealt[enemyIndex]
+			myLifeSteal += directDealt[enemyIndex] * me.wisdom / 1000
+			damageReturned += rawDirectDealt[enemyIndex] * enemy.damageReturnPercent / 100
+			var poisonTick = enemy.poisonNextTurn(recastItemIds[enemyIndex]) + newPoison[enemyIndex]
+			push(enemyLifeAfter, enemy.life - directDealt[enemyIndex] - poisonTick)
+			if (directDealt[enemyIndex] + poisonTick > mostDamage) {
+				mostDamage = directDealt[enemyIndex] + poisonTick
 				mainTarget = enemy
 			}
 		}
-		// The enemies' answer on the safest end cell
+		// Their answer on the safest end cell (an enemy killed by then does not act)
 		var endCell = -1
 		var lifeLost = 0
 		var hitsTaken = 0
+		var damageByEnemy = []
 		for (var cell : var entry in endCells) {
 			var damage = 0
 			var hits = 0
+			var cellDamageByEnemy = []
 			for (var enemyIndex = 0; enemyIndex < enemyCount; enemyIndex++) {
 				var enemy = this.enemies[enemyIndex]
-				if (damageDealt[enemyIndex] >= enemy.life) continue
-				var combo = this.threatOfEnemy[enemyIndex].comboAgainstMeAt(cell)
-				damage += combo.damage * (enemy.tp > 0 ? 1 - tpRemoved[enemyIndex] / enemy.tp : 1)
-				hits += count(combo.itemsInFiringOrder)
+				var enemyDamage = 0
+				if (enemyLifeAfter[enemyIndex] > 0) {
+					var combo = this.threatOfEnemy[enemyIndex].comboAgainstMeAt(cell)
+					enemyDamage = combo.damage * (enemy.tp > 0 ? 1 - tpRemoved[enemyIndex] / enemy.tp : 1)
+					hits += count(combo.itemsInFiringOrder)
+				}
+				push(cellDamageByEnemy, enemyDamage)
+				damage += enemyDamage
 			}
 			if (endCell == -1 || damage < lifeLost || (damage == lifeLost && this.isCloserToEnemies(cell, endCell))) {
 				endCell = cell
 				lifeLost = damage
 				hitsTaken = hits
+				damageByEnemy = cellDamageByEnemy
 			}
 		}
 		lifeLost *= this.threatCalibration
@@ -384,28 +421,23 @@ class Brain {
 				picked = true
 			}
 		}
-		var damageBalance = -myBestDamagePerTurn * (lifeLost - lifeHealed)
-		// The race after the exchange (the turn limit caps a damage per turn of 0)
-		var myTurnsToWin = 0
-		var enemiesDamagePerTurn = 0
+		// The situation at the start of my next turn
+		var myLifeThen = min(me.totalLife, me.life + myLifeSteal + lifeHealed + me.healOverTimeNextTurn)
+			- me.poisonNextTurn([:]) - lifeLost - damageReturned
+		var enemiesLifeThen = 0
+		var myNextTurnDamage = 0
 		for (var enemyIndex = 0; enemyIndex < enemyCount; enemyIndex++) {
-			damageBalance += this.enemyDamagePerTurnOnMe[enemyIndex] * damageDealt[enemyIndex]
-			var enemyLife = this.enemies[enemyIndex].life - damageDealt[enemyIndex]
-			if (enemyLife > 0) {
-				var fullDamage = this.myDamagePerTurnOnEnemy[enemyIndex]
-				var damageFromEndCell = this.myNextTurnDamageFrom(endCell, enemyIndex)
-				var turnsToKill = fullDamage > 0 ? 1 + ceil(enemyLife / fullDamage) : MAX_TURNS
-				if (damageFromEndCell > 0 && ceil(enemyLife / damageFromEndCell) < turnsToKill) {
-					turnsToKill = ceil(enemyLife / damageFromEndCell)
-				}
-				myTurnsToWin += turnsToKill
-				enemiesDamagePerTurn += this.enemyDamagePerTurnOnMe[enemyIndex]
-			}
+			if (enemyLifeAfter[enemyIndex] <= 0) continue
+			var enemy = this.enemies[enemyIndex]
+			var enemyLifeSteal = damageByEnemy[enemyIndex] * this.threatCalibration * enemy.wisdom / 1000
+			enemiesLifeThen += min(enemy.totalLife, enemyLifeAfter[enemyIndex] + enemy.healOverTimeNextTurn + enemyLifeSteal)
+			myNextTurnDamage += this.myNextTurnDamageFrom(endCell, enemyIndex)
 		}
-		var myLifeAfter = min(me.totalLife, me.life + lifeHealed) - lifeLost
-		var theirTurnsToWin = myLifeAfter <= 0 ? 0 : (enemiesDamagePerTurn > 0 ? ceil(myLifeAfter / enemiesDamagePerTurn) : MAX_TURNS)
-		return new Turn(actionSet, jumpUsed, endCell, mainTarget, selfCareItems,
-			theirTurnsToWin - myTurnsToWin, myTurnsToWin, damageBalance)
+		var lifeRatio
+		if (enemiesLifeThen <= 0) lifeRatio = Brain.OUTRIGHT + myLifeThen          // all killed: win
+		else if (myLifeThen <= 0) lifeRatio = -Brain.OUTRIGHT - enemiesLifeThen    // I die: lose
+		else lifeRatio = myLifeThen / enemiesLifeThen
+		return new Turn(actionSet, jumpUsed, endCell, mainTarget, selfCareItems, lifeRatio, myNextTurnDamage)
 	}
 
 	/**
