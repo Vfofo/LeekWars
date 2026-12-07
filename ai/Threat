@@ -1,0 +1,58 @@
+/**
+ * Threat: what one enemy can do to me on its next turn, depending on where I stand.
+ *
+ * The enemy is modelled with its own items, stats, full TP and MP: it can walk to any cell it
+ * reaches and fire every item that can hit my cell from one of them (it may move between
+ * shots). Results are cached by my cell and by the set of items that can hit.
+ */
+class Threat {
+	enemy
+	rankedItems              // its ready offensive items ranked against me
+	allItemsMask = 0         // bit mask of all of them
+	enemyReachableCells      // cells it can reach next turn
+	entitiesIgnoredByLineOfSight  // the enemy itself
+	comboByMyCell = [:]      // my cell -> Combo
+	comboByItemMask = [:]    // mask of the items that can hit -> Combo
+
+	constructor(enemy, me) {
+		this.enemy = enemy
+		this.rankedItems = Tactics.rankOffensiveItems(enemy, me)
+		for (var item in this.rankedItems) this.allItemsMask = this.allItemsMask | (1 << item.index)
+		this.enemyReachableCells = Grid.cellsReachableWithin(enemy.cell, enemy.mp)
+		this.entitiesIgnoredByLineOfSight = [enemy.id]
+	}
+
+	/** Best Combo the enemy can land on me if I end my turn on `myCell`. */
+	comboAgainstMeAt(myCell) {
+		if (mapContainsKey(this.comboByMyCell, myCell)) return this.comboByMyCell[myCell]
+		var enemy = this.enemy
+		var usableItemsMask = 0
+		if (this.allItemsMask != 0 && Grid.distance(myCell, enemy.cell) <= enemy.mp + enemy.longestOffensiveRange) {
+			var longestRange = enemy.longestOffensiveRange
+			for (var fromCell in this.enemyReachableCells) {
+				if (Grid.distance(fromCell, myCell) > longestRange) continue
+				var lineOfSightState = -1      // -1 unknown, 0 blocked, 1 clear: computed once per origin cell
+				for (var item in this.rankedItems) {
+					var itemBit = 1 << item.index
+					if ((usableItemsMask & itemBit) != 0 || !item.isInRangeAndShape(fromCell, myCell)) continue
+					if (item.needsLineOfSight) {
+						if (lineOfSightState == -1) {
+							lineOfSightState = lineOfSight(fromCell, myCell, this.entitiesIgnoredByLineOfSight) ? 1 : 0
+						}
+						if (lineOfSightState == 0) continue
+					}
+					usableItemsMask = usableItemsMask | itemBit
+				}
+				if (usableItemsMask == this.allItemsMask) break
+			}
+		}
+		var combo
+		if (mapContainsKey(this.comboByItemMask, usableItemsMask)) combo = this.comboByItemMask[usableItemsMask]
+		else {
+			combo = Tactics.bestCombo(Tactics.itemsInMask(this.rankedItems, usableItemsMask), enemy, enemy.tp)
+			this.comboByItemMask[usableItemsMask] = combo
+		}
+		this.comboByMyCell[myCell] = combo
+		return combo
+	}
+}

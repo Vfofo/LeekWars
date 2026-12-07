@@ -1,0 +1,160 @@
+/**
+ * Route: the fewest MP needed to fire a set of actions this turn, in any order.
+ *
+ * A fire-cell group is the set of cells from which one action (an item on one entity) can be
+ * fired. For a set of groups (bit mask), fireCellsAfter(groupMask, jumpUsed) holds every cell
+ * where the last of them can be fired, with the fewest MP spent to get there after firing them
+ * all, having used the jump chip on the way (jumpUsed 1) or not (0). A set is solved from its
+ * subsets (subset dynamic programming): firing group g last means walking, from where the
+ * others were fired, to a cell of g, possibly jumping once on the way (the chip's own range,
+ * no MP, no line of sight). Walks are exact searches on the map with the entities' cells
+ * blocked (multi-source breadth-first search by MP buckets).
+ *
+ * Everything is cached for the turn, so action sets share the routes of their subsets.
+ */
+class RouteEntry {
+	mpSpent
+	previousFireCell     // cell of the previous step the walk started from (-1 at the start)
+	lastGroupIndex       // group fired on this cell (-1 in a cellsReachableAfter map)
+	jumpFromCell         // jump made during that walk, -1 when none
+	jumpToCell
+
+	constructor(mpSpent, previousFireCell, lastGroupIndex, jumpFromCell, jumpToCell) {
+		this.mpSpent = mpSpent
+		this.previousFireCell = previousFireCell
+		this.lastGroupIndex = lastGroupIndex
+		this.jumpFromCell = jumpFromCell
+		this.jumpToCell = jumpToCell
+	}
+}
+
+/** One step of a route: walk (jumping first if jumpFromCell != -1) to fireCell, fire the group. */
+class FiringStep {
+	groupIndex
+	fireCell
+	jumpFromCell
+	jumpToCell
+
+	constructor(groupIndex, fireCell, jumpFromCell, jumpToCell) {
+		this.groupIndex = groupIndex
+		this.fireCell = fireCell
+		this.jumpFromCell = jumpFromCell
+		this.jumpToCell = jumpToCell
+	}
+}
+
+class Route {
+	startCell
+	movementPoints
+	jumpChip                     // teleport Item usable this turn, or null
+	fireCellGroups = []          // group index -> map cell -> true
+	fireCellsCache = [:]         // groupMask * 2 + jumpUsed -> map cell -> RouteEntry
+	reachableCellsCache = [:]    // groupMask * 2 + jumpUsed -> map cell -> RouteEntry
+
+	constructor(startCell, movementPoints, jumpChip) {
+		this.startCell = startCell
+		this.movementPoints = movementPoints
+		this.jumpChip = jumpChip
+		this.fireCellsCache[0] = [startCell: new RouteEntry(0, -1, -1, -1, -1)]
+		this.fireCellsCache[1] = [:]
+	}
+
+	/** Register a fire-cell group (map cell -> true) and return its index (its bit is 1 << index). */
+	addFireCellGroup(cells) {
+		push(this.fireCellGroups, cells)
+		return count(this.fireCellGroups) - 1
+	}
+
+	/** Cells where the last group of `groupMask` is fired (see class comment). */
+	fireCellsAfter(groupMask, jumpUsed) {
+		var cacheKey = groupMask * 2 + jumpUsed
+		if (mapContainsKey(this.fireCellsCache, cacheKey)) return this.fireCellsCache[cacheKey]
+		var fireCells = [:]
+		for (var groupIndex = 0; groupIndex < count(this.fireCellGroups); groupIndex++) {
+			var groupBit = 1 << groupIndex
+			if ((groupMask & groupBit) == 0) continue
+			var reachableBefore = this.cellsReachableAfter(groupMask ^ groupBit, jumpUsed)
+			for (var cell : var inGroup in this.fireCellGroups[groupIndex]) {
+				if (!mapContainsKey(reachableBefore, cell)) continue
+				var walk = reachableBefore[cell]
+				if (!mapContainsKey(fireCells, cell) || fireCells[cell].mpSpent > walk.mpSpent) {
+					fireCells[cell] = new RouteEntry(walk.mpSpent, walk.previousFireCell, groupIndex, walk.jumpFromCell, walk.jumpToCell)
+				}
+			}
+		}
+		this.fireCellsCache[cacheKey] = fireCells
+		return fireCells
+	}
+
+	/**
+	 * Every cell reachable once `groupMask` is fired; with jumpUsed 1, the jump is used by then
+	 * or on the way.
+	 */
+	cellsReachableAfter(groupMask, jumpUsed) {
+		var cacheKey = groupMask * 2 + jumpUsed
+		if (mapContainsKey(this.reachableCellsCache, cacheKey)) return this.reachableCellsCache[cacheKey]
+		var startEntries = [:]
+		for (var cell : var fireEntry in this.fireCellsAfter(groupMask, jumpUsed)) {
+			startEntries[cell] = new RouteEntry(fireEntry.mpSpent, cell, -1, -1, -1)
+		}
+		if (jumpUsed == 1 && this.jumpChip != null) {
+			var jumpChip = this.jumpChip
+			for (var cell : var walk in this.cellsReachableAfter(groupMask, 0)) {
+				for (var landingCell in Grid.freeCellsWithinRange(cell, jumpChip.minRange, jumpChip.maxRange)) {
+					if (!mapContainsKey(startEntries, landingCell) || startEntries[landingCell].mpSpent > walk.mpSpent) {
+						startEntries[landingCell] = new RouteEntry(walk.mpSpent, walk.previousFireCell, -1, cell, landingCell)
+					}
+				}
+			}
+		}
+		var reachableCells = this.expandByWalking(startEntries)
+		this.reachableCellsCache[cacheKey] = reachableCells
+		return reachableCells
+	}
+
+	/**
+	 * Multi-source breadth-first search: every cell within my MP of the start entries, each
+	 * inheriting the entry of its nearest start.
+	 */
+	expandByWalking(startEntries) {
+		var movementPoints = this.movementPoints
+		var reached = [:]
+		var cellsByMpSpent = []
+		for (var mpSpent = 0; mpSpent <= movementPoints; mpSpent++) push(cellsByMpSpent, [])
+		for (var cell : var entry in startEntries) {
+			reached[cell] = entry
+			push(cellsByMpSpent[entry.mpSpent], cell)
+		}
+		var walkableNeighbours = Grid.WALKABLE_NEIGHBOURS
+		var blockedStamp = Grid.BLOCKED_STAMP
+		var blockStamp = Grid.currentBlockStamp
+		for (var mpSpent = 0; mpSpent < movementPoints; mpSpent++) {
+			for (var cell in cellsByMpSpent[mpSpent]) {
+				var entry = reached[cell]
+				if (entry.mpSpent != mpSpent) continue      // reached more cheaply since it was queued
+				for (var neighbour in walkableNeighbours[cell]) {
+					if (blockedStamp[neighbour] == blockStamp
+						|| (mapContainsKey(reached, neighbour) && reached[neighbour].mpSpent <= mpSpent + 1)) continue
+					reached[neighbour] = new RouteEntry(mpSpent + 1, entry.previousFireCell, -1, entry.jumpFromCell, entry.jumpToCell)
+					push(cellsByMpSpent[mpSpent + 1], neighbour)
+				}
+			}
+		}
+		return reached
+	}
+
+	/** FiringSteps of `groupMask`, in order, ending on `lastFireCell` of fireCellsAfter(groupMask, jumpUsed). */
+	firingSteps(groupMask, jumpUsed, lastFireCell) {
+		var steps = []
+		var fireCell = lastFireCell
+		while (groupMask != 0) {
+			var entry = this.fireCellsAfter(groupMask, jumpUsed)[fireCell]
+			push(steps, new FiringStep(entry.lastGroupIndex, fireCell, entry.jumpFromCell, entry.jumpToCell))
+			if (entry.jumpFromCell != -1) jumpUsed = 0
+			groupMask = groupMask ^ (1 << entry.lastGroupIndex)
+			fireCell = entry.previousFireCell
+		}
+		reverse(steps)
+		return steps
+	}
+}

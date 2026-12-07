@@ -1,0 +1,114 @@
+/**
+ * Fighter: any entity of the fight (me, an enemy, an ally), with its own items and a per-turn
+ * snapshot of its stats, so that simulations read fields instead of native getters
+ * (5 to 15 ops each call). The same model is used to plan my turn and to predict theirs.
+ */
+class Fighter {
+	id
+	items                        // its weapons and chips (Item.allItemsOf), read once
+	offensiveItems = []
+	supportItems = []            // heals and shields
+	buffItems = []
+	shackleItems = []            // items that take TP from an enemy
+	jumpChip = null              // teleport item, if any
+	longestOffensiveRange = 0
+
+	// Snapshot (see refreshSnapshot)
+	cell
+	life
+	totalLife
+	tp                           // TP / MP it will have when it acts
+	mp
+	mpAtTurnStart
+	equippedWeaponId
+	absoluteShield
+	relativeShield
+	strength
+	strengthMultiplier
+	magicMultiplier
+	wisdomMultiplier
+	resistanceMultiplier
+	scienceMultiplier
+
+	constructor(id) {
+		this.id = id
+		this.items = Item.allItemsOf(id)
+		for (var item in this.items) {
+			if (item.isOffensive()) {
+				push(this.offensiveItems, item)
+				if (item.maxRange > this.longestOffensiveRange) this.longestOffensiveRange = item.maxRange
+			}
+			if (item.isSupport()) push(this.supportItems, item)
+			if (item.isBuff()) push(this.buffItems, item)
+			if (item.isShackle()) push(this.shackleItems, item)
+			if (item.isTeleport) this.jumpChip = item
+		}
+	}
+
+	/**
+	 * Snapshot for this turn. Another entity is modelled as it will be on its next turn:
+	 * full TP / MP and cooldowns one turn lower.
+	 */
+	refreshSnapshot() {
+		var id = this.id
+		var modelNextTurn = id != getEntity()
+		this.cell = getCell(id)
+		this.life = getLife(id)
+		this.totalLife = getTotalLife(id)
+		this.tp = modelNextTurn ? getTotalTP(id) : getTP(id)
+		this.mpAtTurnStart = getTotalMP(id)
+		this.mp = modelNextTurn ? this.mpAtTurnStart : getMP(id)
+		this.equippedWeaponId = getWeapon(id)
+		this.absoluteShield = getAbsoluteShield(id)
+		this.relativeShield = getRelativeShield(id)
+		var powerMultiplier = 1 + getPower(id) / 100
+		this.strength = getStrength(id)
+		this.strengthMultiplier = (1 + this.strength / 100) * powerMultiplier
+		this.magicMultiplier = (1 + getMagic(id) / 100) * powerMultiplier
+		this.wisdomMultiplier = (1 + getWisdom(id) / 100) * powerMultiplier
+		this.resistanceMultiplier = (1 + getResistance(id) / 100) * powerMultiplier
+		this.scienceMultiplier = 1 + getScience(id) / 100
+		for (var item in this.items) item.refreshCooldown(modelNextTurn)
+	}
+
+	/** Life is re-read: an attack can kill the target. */
+	isAlive() {
+		this.life = getLife(this.id)
+		return this.life > 0
+	}
+
+	/** Extra TP needed before `item` can be used (equipping a weapon costs 1 TP). */
+	weaponSwapCost(item) { return item.isWeapon && item.id != this.equippedWeaponId ? 1 : 0 }
+}
+
+/** The entity running the AI: adds firing and moving. */
+class Me extends Fighter {
+	constructor(id) { super(id) }
+
+	/** Use `item` on entity `targetId`, equipping it first if it is another weapon. */
+	useItemOn(item, targetId) {
+		if (item.isWeapon && item.id != this.equippedWeaponId) {
+			setWeapon(item.id)
+			this.equippedWeaponId = item.id
+		}
+		var result = item.useOnEntity(targetId)
+		this.tp = getTP(this.id)
+		return result
+	}
+
+	/** Teleport onto `cell` with the teleport chip `item`. */
+	jumpTo(item, cell) {
+		var result = item.useOnCell(cell)
+		this.cell = getCell(this.id)
+		this.tp = getTP(this.id)
+		return result
+	}
+
+	moveTo(cell) {
+		if (cell != this.cell) {
+			moveTowardCell(cell)
+			this.cell = getCell(this.id)
+			this.mp = getMP(this.id)
+		}
+	}
+}

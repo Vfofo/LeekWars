@@ -1,0 +1,97 @@
+/**
+ * Tactics: how a fighter spends its TP on a target, for me as well as for an enemy.
+ *
+ * rankOffensiveItems() prices every ready offensive item against one target; bestCombo() then
+ * finds the best TP split over a set of items: one weapon (or none) used several times, chips
+ * filling the rest by damage per TP. Every weapon use count is tried because a good chip can
+ * beat the last weapon shot.
+ */
+class Combo {
+	damage
+	itemsInFiringOrder = []      // repeated for multiple uses
+
+	constructor(damage) {
+		this.damage = damage
+	}
+}
+
+class Tactics {
+	/**
+	 * Ready offensive items of `attacker`, with their damage on `target` stored in
+	 * item.damagePerUse, sorted by damage per TP (insertion sort: the arrays are tiny).
+	 */
+	static rankOffensiveItems(attacker, target) {
+		var rankedItems = []
+		for (var item in attacker.offensiveItems) {
+			if (!item.isReady() || item.cost > attacker.tp) continue
+			item.damagePerUse = item.expectedDamage(attacker, target)
+			if (item.damagePerUse <= 0) continue
+			item.damagePerTp = item.damagePerUse / item.cost
+			var position = count(rankedItems)
+			push(rankedItems, item)
+			while (position > 0 && rankedItems[position - 1].damagePerTp < item.damagePerTp) {
+				rankedItems[position] = rankedItems[position - 1]
+				position--
+			}
+			rankedItems[position] = item
+		}
+		return rankedItems
+	}
+
+	/** Items of `rankedItems` whose bit is set in `itemMask` (order kept). */
+	static itemsInMask(rankedItems, itemMask) {
+		var selectedItems = []
+		for (var item in rankedItems) if ((itemMask & (1 << item.index)) != 0) push(selectedItems, item)
+		return selectedItems
+	}
+
+	/** Best use of `tp` TP over `usableItems` (sorted by damage per TP) for `attacker`. */
+	static bestCombo(usableItems, attacker, tp) {
+		var bestDamage = Tactics.fillWithChips(usableItems, tp, null)
+		var bestWeapon = null
+		var bestWeaponUses = 0
+		for (var weapon in usableItems) {
+			if (!weapon.isWeapon) continue
+			var tpAfterSwap = tp - attacker.weaponSwapCost(weapon)
+			var weaponUses = floor(tpAfterSwap / weapon.cost)
+			if (weaponUses > weapon.maxUsesPerTurn) weaponUses = weapon.maxUsesPerTurn
+			while (weaponUses > 0) {
+				var damage = weaponUses * weapon.damagePerUse
+					+ Tactics.fillWithChips(usableItems, tpAfterSwap - weaponUses * weapon.cost, null)
+				if (damage > bestDamage) {
+					bestDamage = damage
+					bestWeapon = weapon
+					bestWeaponUses = weaponUses
+				}
+				weaponUses--
+			}
+		}
+		var combo = new Combo(bestDamage)
+		var tpLeft = tp
+		if (bestWeapon != null) {
+			tpLeft -= attacker.weaponSwapCost(bestWeapon) + bestWeaponUses * bestWeapon.cost
+			for (var use = 0; use < bestWeaponUses; use++) push(combo.itemsInFiringOrder, bestWeapon)
+		}
+		Tactics.fillWithChips(usableItems, tpLeft, combo.itemsInFiringOrder)
+		return combo
+	}
+
+	/** Greedy chip fill with `tp`; pushes the chips into `itemsInFiringOrder` when given. */
+	static fillWithChips(usableItems, tp, itemsInFiringOrder) {
+		var damage = 0
+		for (var chip in usableItems) {
+			if (chip.isWeapon || chip.cost > tp) continue
+			var uses = floor(tp / chip.cost)
+			if (uses > chip.maxUsesPerTurn) uses = chip.maxUsesPerTurn
+			tp -= uses * chip.cost
+			damage += uses * chip.damagePerUse
+			if (itemsInFiringOrder != null) for (var use = 0; use < uses; use++) push(itemsInFiringOrder, chip)
+		}
+		return damage
+	}
+
+	/** Damage `attacker` deals to `target` in one turn when everything is in range. */
+	static damagePerTurn(attacker, target) {
+		return Tactics.bestCombo(Tactics.rankOffensiveItems(attacker, target), attacker, attacker.tp).damage
+	}
+}

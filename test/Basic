@@ -3,4 +3,4 @@ var enemy = getNearestEnemy()
 if (getWeapon() == null) setWeapon(getWeapons()[0])
 moveToward(enemy)
 while (useWeapon(enemy) > 0) {}
-for (var c in getChips()) useChip(c, enemy)
+for (var chipId in getChips()) useChip(chipId, enemy)
