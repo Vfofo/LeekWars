@@ -5,6 +5,7 @@
  * once when the item is created, then only fields are read. Weapon and Chip
  * only differ by how they are fired and whether they have a cooldown.
  */
+include("Grid")
 class Item {
 	id
 	index                   // position in its owner's item list, used as a bit in item masks

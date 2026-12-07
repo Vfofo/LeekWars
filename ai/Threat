@@ -5,6 +5,8 @@
  * reaches and fire every item that can hit my cell from one of them (it may move between
  * shots). Results are cached by my cell and by the set of items that can hit.
  */
+include("Grid")
+include("Tactics")
 class Threat {
 	enemy
 	rankedItems              // its ready offensive items ranked against me

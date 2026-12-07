@@ -3,6 +3,7 @@
  * snapshot of its stats, so that simulations read fields instead of native getters
  * (5 to 15 ops each call). The same model is used to plan my turn and to predict theirs.
  */
+include("Item")
 class Fighter {
 	id
 	items                        // its weapons and chips (Item.allItemsOf), read once
