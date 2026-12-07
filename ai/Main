@@ -1,6 +1,6 @@
 /**
  * Entry point. Create one AI per file in the LeekWars editor, all in the
- * same folder, named exactly like the files without ".leek", and assign
+ * same folder, named exactly like the files, and assign
  * "Main" to the leek. LeekScript version: 4.
  */
 include("Grid")
