@@ -31,5 +31,5 @@ sh test/run.sh "C:/Dev/LeekWars/Sources for Claude/leek-wars-generator" [opponen
 
 It compiles both AIs (`[]` = no error) and runs `fights` 1v1 fights (default 5) against `test/<opponent>`
 (default `Expert`, also `Basic`), then prints each fight's winner, turns, life left, damage, operations and items used.
-Both leeks share the level, stats and equipment in `test/1v1.json`. `test/Expert` is an Expert-style
+Each seed gives a different random map with 30 to 80 obstacles, drawn by the generator like a real fight (it ignores any `map` field of the scenario). The leeks' levels, stats and equipment are in `test/1v1.json`. `test/Expert` is an Expert-style
 opponent written for these tests: the site's Expert bot is server-side and not public.
