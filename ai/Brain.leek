@@ -2,420 +2,465 @@
  * Brain: one instance per fight (kept in a global), plays one turn per call.
  *
  * Every turn is chosen by simulating the next exchange: my actions, then the enemies' answer
- * (Threat: their own items, stats, reach and LOS). The situation that follows is judged as a
- * race, turns being whole and mine coming first after their answer:
- *     mine  = turns I need to kill them all: per enemy, the fewer of ceil(life / pace of the items
- *             my next turn reaches it with from my end cell) and 1 + ceil(life / my full pace)
- *             (one turn spent walking in, then everything in range)
- *     his   = turns they need to kill me     (ceil(my life / their total pace))
- * A turn is better when  his - mine  is higher (I win the race when it is >= 0), then when
- * mine is lower (the turn limit draws a fight nobody finishes), then on the continuous balance
- *     sum(his pace * damage dealt) - my pace * life lost.
+ * (Threat: their own items, stats, reach and line of sight). The situation that follows is
+ * judged as a race, turns being whole and mine coming first after their answer:
+ *     myTurnsToWin    = turns I need to kill them all: per enemy, the fewer of
+ *                       ceil(life / damage of the items my next turn reaches it with from my end
+ *                       cell) and 1 + ceil(life / my full damage per turn) (one turn spent
+ *                       walking in, then everything in range)
+ *     theirTurnsToWin = turns they need to kill me: ceil(my life / their total damage per turn)
+ * A turn is better when raceMargin = theirTurnsToWin - myTurnsToWin is higher (I win the race
+ * when it is >= 0), then when myTurnsToWin is lower (the turn limit draws a fight nobody
+ * finishes), then on the continuous damageBalance
+ *     sum(enemy damage per turn * damage dealt to it) - my damage per turn * life lost.
  *
- * Candidates are action sets, not cells: an action is an item fired on an entity, any number of
- * times its uses and my TP allow. Sets are listed best first by what they would be worth if
+ * Candidates are action sets, not cells: an Action is an item fired on an enemy, used any number
+ * of times its uses and my TP allow. Sets are listed best first by what they would be worth if
  * every action could be fired, and Route checks whether my MP (and the jump chip) lets me reach
  * a cell for each of them, in any order: "move, attack, move, attack, jump" is one route among
- * others. A reachable set is scored by the simulation; its TP left buys heals and shields, and
- * it ends on the safest cell its route leaves reachable. A set is skipped when one already
- * scored costs no more TP and leaves at least as many MP (it was worth more: listed first).
+ * others. A reachable set is simulated; its TP left buys heals and shields, and it ends on the
+ * safest cell its route leaves reachable. A set is skipped when one already simulated costs no
+ * more TP and leaves at least as many MP (it was worth more: it was listed first).
  */
-class Turn {
-	set              // [value, tp, mask, picks]: picks = [action index, uses] pairs
-	jumped           // 1 if the jump chip is used (before, between or after the actions)
-	end              // cell where the turn ends
-	target           // enemy taking the most damage, or null
-	cares            // items cast on myself with the TP left
-	race             // his - mine (see Brain)
-	mine             // turns I need to kill them all afterwards
-	balance          // sum(his pace * damage dealt) - my pace * life lost
 
-	constructor(set, jumped, end, target, cares, race, mine, balance) {
-		this.set = set
-		this.jumped = jumped
-		this.end = end
-		this.target = target
-		this.cares = cares
-		this.race = race
-		this.mine = mine
-		this.balance = balance
+/** An item that can be fired on an enemy this turn, from the cells of its fire-cell group. */
+class Action {
+	item
+	enemyIndex
+	upperBoundValue      // damage, plus the damage a TP shackle can prevent at most
+	fireCellGroupIndex   // Route group of the cells it can be fired from
+	damage               // damage of one use
+	tpRemoved            // TP one use takes from the enemy (after my magic)
+
+	constructor(item, enemyIndex, upperBoundValue, fireCellGroupIndex, damage, tpRemoved) {
+		this.item = item
+		this.enemyIndex = enemyIndex
+		this.upperBoundValue = upperBoundValue
+		this.fireCellGroupIndex = fireCellGroupIndex
+		this.damage = damage
+		this.tpRemoved = tpRemoved
+	}
+}
+
+/** A set of uses of possible actions. */
+class ActionSet {
+	upperBoundValue
+	tpCost               // weapon swaps included
+	fireCellGroupMask    // Route groups to visit
+	actionUses           // [action index, uses] pairs
+
+	constructor(upperBoundValue, tpCost, fireCellGroupMask, actionUses) {
+		this.upperBoundValue = upperBoundValue
+		this.tpCost = tpCost
+		this.fireCellGroupMask = fireCellGroupMask
+		this.actionUses = actionUses
+	}
+}
+
+class Turn {
+	actionSet
+	jumpUsed             // 1 if the jump chip is used (before, between or after the actions)
+	endCell
+	mainTarget           // enemy taking the most damage, or null
+	selfCareItems        // heals and shields cast on myself with the TP left
+	raceMargin           // theirTurnsToWin - myTurnsToWin (see Brain)
+	myTurnsToWin
+	damageBalance
+
+	constructor(actionSet, jumpUsed, endCell, mainTarget, selfCareItems, raceMargin, myTurnsToWin, damageBalance) {
+		this.actionSet = actionSet
+		this.jumpUsed = jumpUsed
+		this.endCell = endCell
+		this.mainTarget = mainTarget
+		this.selfCareItems = selfCareItems
+		this.raceMargin = raceMargin
+		this.myTurnsToWin = myTurnsToWin
+		this.damageBalance = damageBalance
 	}
 
-	better(o) {
-		if (o == null) return true
-		if (this.race != o.race) return this.race > o.race
-		if (this.mine != o.mine) return this.mine < o.mine
-		return this.balance > o.balance
+	isBetterThan(other) {
+		if (other == null) return true
+		if (this.raceMargin != other.raceMargin) return this.raceMargin > other.raceMargin
+		if (this.myTurnsToWin != other.myTurnsToWin) return this.myTurnsToWin < other.myTurnsToWin
+		return this.damageBalance > other.damageBalance
 	}
 }
 
 class Brain {
 	me
-	fighters = [:]   // entity id -> Fighter, created once and refreshed each turn
+	fighterById = [:]                // entity id -> Fighter, created once and refreshed each turn
 
 	// Per-turn state
 	enemies
-	threats          // Threat per enemy, same order as enemies
-	cells            // cells I can reach this turn
-	dist             // cell -> MP needed to reach it
-	myPace           // per enemy: damage I deal it in one turn
-	hisPace          // per enemy: damage it deals me in one turn
-	ranked           // per enemy: my offensive items ranked on it (Tactics.rank)
-	reachPace        // (cell, enemy) key -> my pace on that enemy next turn from that cell
-	route            // Route of this turn's plan
-	actions          // [item, enemy index, value, group, damage, TP taken] per possible action
+	threatOfEnemy                    // Threat per enemy, same order as enemies
+	myDamagePerTurnOnEnemy           // per enemy: damage I deal it in one turn
+	enemyDamagePerTurnOnMe           // per enemy: damage it deals me in one turn (calibrated)
+	myRankedItemsOnEnemy             // per enemy: my offensive items ranked on it
+	myNextTurnDamageCache            // (cell, enemy) key -> myNextTurnDamageFrom(cell, enemy)
+	route                            // Route of this turn's plan
+	possibleActions                  // Actions of this turn
 
 	// Calibration: the threat model assumes each enemy spends all its TP on me; what it really
-	// deals is learnt as `scale` = damage taken / damage predicted, over the whole fight
-	scale = 1
-	taken = 0
-	predicted = 0
-	lastLife = -1     // my life when my last turn ended
-	lastPred = 0      // raw damage predicted on my last end cell
+	// deals is learnt as threatCalibration = damage taken / damage predicted, over the fight
+	threatCalibration = 1
+	totalDamageTaken = 0
+	totalDamagePredicted = 0
+	lifeAtEndOfLastTurn = -1
+	damagePredictedAtEndOfLastTurn = 0   // uncalibrated
 
 	constructor() {
 		Grid.init()
 		this.me = new Me(getEntity())
 	}
 
-	play() {
+	playTurn() {
 		var me = this.me
-		me.refresh()
-		if (this.lastLife >= 0 && this.lastPred > 0) {
-			if (this.predicted == 0) {   // prior: the first prediction counts as one exact turn
-				this.taken = this.lastPred
-				this.predicted = this.lastPred
-			}
-			this.taken += max(0, this.lastLife - me.life)
-			this.predicted += this.lastPred
-			this.scale = this.taken / this.predicted
-		}
-		this.snapshot()
+		me.refreshSnapshot()
+		this.updateThreatCalibration()
+		this.refreshFightState()
 		if (count(this.enemies) == 0) return null
-		var turn = this.plan()
-		while (turn.target != null && this.boost(turn)) turn = this.plan()
-		this.execute(turn)
+		var turn = this.planBestTurn()
+		while (turn.mainTarget != null && this.castBuffIfWorthIt(turn)) turn = this.planBestTurn()
+		this.executeTurn(turn)
+	}
+
+	/** Compare the damage predicted on my last end cell with the life I actually lost. */
+	updateThreatCalibration() {
+		var predicted = this.damagePredictedAtEndOfLastTurn
+		if (this.lifeAtEndOfLastTurn < 0 || predicted <= 0) return null
+		if (this.totalDamagePredicted == 0) {   // prior: the first prediction counts as one exact turn
+			this.totalDamageTaken = predicted
+			this.totalDamagePredicted = predicted
+		}
+		this.totalDamageTaken += max(0, this.lifeAtEndOfLastTurn - this.me.life)
+		this.totalDamagePredicted += predicted
+		this.threatCalibration = this.totalDamageTaken / this.totalDamagePredicted
 	}
 
 	/** Refresh alive enemies, block every other entity's cell, model what each enemy can do. */
-	snapshot() {
+	refreshFightState() {
 		var me = this.me
 		this.enemies = []
-		var blocked = []
-		for (var id in getAliveEnemies()) {
-			var f = this.fighter(id)
-			f.refresh()
-			push(this.enemies, f)
-			push(blocked, f.cell)
+		var blockedCells = []
+		for (var enemyId in getAliveEnemies()) {
+			var enemy = this.fighter(enemyId)
+			enemy.refreshSnapshot()
+			push(this.enemies, enemy)
+			push(blockedCells, enemy.cell)
 		}
-		for (var id in getAliveAllies()) if (id != me.id) push(blocked, getCell(id))
-		Grid.setBlocked(blocked)
-		this.measure()
-		this.threats = []
-		for (var e in this.enemies) push(this.threats, new Threat(e, me))
+		for (var allyId in getAliveAllies()) if (allyId != me.id) push(blockedCells, getCell(allyId))
+		Grid.setBlockedCells(blockedCells)
+		this.measureDamagePerTurn()
+		this.threatOfEnemy = []
+		for (var enemy in this.enemies) push(this.threatOfEnemy, new Threat(enemy, me))
 	}
 
-	/** My reachable cells and their MP cost (Threat runs its own searches afterwards), and the paces. */
-	measure() {
+	/** Damage per turn, mine on each enemy and each enemy's on me. */
+	measureDamagePerTurn() {
 		var me = this.me
-		this.cells = Grid.reachable(me.cell, me.mp)
-		this.dist = [:]
-		for (var c in this.cells) this.dist[c] = Grid.DIST[c]
-		this.myPace = []
-		this.hisPace = []
-		for (var e in this.enemies) {
-			push(this.myPace, Tactics.pace(me, e))
-			push(this.hisPace, Tactics.pace(e, me) * this.scale)
+		this.myDamagePerTurnOnEnemy = []
+		this.enemyDamagePerTurnOnMe = []
+		for (var enemy in this.enemies) {
+			push(this.myDamagePerTurnOnEnemy, Tactics.damagePerTurn(me, enemy))
+			push(this.enemyDamagePerTurnOnMe, Tactics.damagePerTurn(enemy, me) * this.threatCalibration)
 		}
 	}
 
-	fighter(id) {
-		if (!mapContainsKey(this.fighters, id)) this.fighters[id] = new Fighter(id)
-		return this.fighters[id]
+	fighter(entityId) {
+		if (!mapContainsKey(this.fighterById, entityId)) this.fighterById[entityId] = new Fighter(entityId)
+		return this.fighterById[entityId]
 	}
 
-	/** Damage all enemies but `except` (index, -1 for none) land on me at `cell`, and their hit count. */
-	incoming(cell, except) {
-		var dmg = 0
-		var hits = 0
-		for (var i = 0; i < count(this.threats); i++) {
-			if (i == except) continue
-			var c = this.threats[i].at(cell)
-			dmg += c.damage
-			hits += count(c.actions)
+	/** Calibrated damage all enemies but `exceptEnemyIndex` (-1 for none) land on me at `cell`. */
+	incomingDamageAt(cell, exceptEnemyIndex) {
+		var damage = 0
+		for (var enemyIndex = 0; enemyIndex < count(this.threatOfEnemy); enemyIndex++) {
+			if (enemyIndex != exceptEnemyIndex) damage += this.threatOfEnemy[enemyIndex].comboAgainstMeAt(cell).damage
 		}
-		return [dmg * this.scale, hits]
+		return damage * this.threatCalibration
 	}
 
 	/** Tie-break between equally safe cells: the one nearer to the enemies keeps my attacks possible. */
-	closer(a, b) {
-		var da = 0
-		var db = 0
-		for (var e in this.enemies) {
-			da += Grid.dist(a, e.cell)
-			db += Grid.dist(b, e.cell)
+	isCloserToEnemies(cellA, cellB) {
+		var totalDistanceA = 0
+		var totalDistanceB = 0
+		for (var enemy in this.enemies) {
+			totalDistanceA += Grid.distance(cellA, enemy.cell)
+			totalDistanceB += Grid.distance(cellB, enemy.cell)
 		}
-		return da < db
+		return totalDistanceA < totalDistanceB
 	}
 
 	/** Best Turn over every action set my TP buys and my MP (and jump) can route. */
-	plan() {
+	planBestTurn() {
 		var me = this.me
-		var pace = 1      // my damage per turn; never 0, or losing life would cost nothing
-		for (var p in this.myPace) if (p > pace) pace = p
-		this.ranked = []
-		for (var e in this.enemies) push(this.ranked, Tactics.rank(me, e))
-		this.reachPace = [:]
-		var jump = me.jump != null && me.jump.ready() && me.jump.cost <= me.tp ? me.jump : null
-		var route = new Route(me.cell, me.mp, jump)
+		var myBestDamagePerTurn = 1      // never 0, or losing life would cost nothing
+		for (var damage in this.myDamagePerTurnOnEnemy) if (damage > myBestDamagePerTurn) myBestDamagePerTurn = damage
+		this.myRankedItemsOnEnemy = []
+		for (var enemy in this.enemies) push(this.myRankedItemsOnEnemy, Tactics.rankOffensiveItems(me, enemy))
+		this.myNextTurnDamageCache = [:]
+		var jumpChip = me.jumpChip != null && me.jumpChip.isReady() && me.jumpChip.cost <= me.tp ? me.jumpChip : null
+		var route = new Route(me.cell, me.mp, jumpChip)
 		this.route = route
-		this.collect(jump)
-		var sets = []
-		this.enumerate(0, 0, 0, 0, [], [:], sets)
-		sets = arraySort(sets, function(x, y) { return y[0] - x[0] })
+		this.collectPossibleActions(jumpChip)
+		var actionSets = []
+		this.enumerateActionSets(0, 0, 0, 0, [], [:], actionSets)
+		actionSets = arraySort(actionSets, function(setA, setB) { return setB.upperBoundValue - setA.upperBoundValue })
 
-		var best = null
-		var seen = []     // [TP, MP left] of the variants scored so far
-		for (var set in sets) {
-			for (var f = 0; f <= (jump == null ? 0 : 1); f++) {
-				var tp = set[1] + (f == 1 ? jump.cost : 0)
-				if (tp > me.tp) continue
-				var ends = route.walked(set[2], f)
-				if (mapIsEmpty(ends)) continue
-				var spent = me.mp
-				for (var c : var e in ends) if (e[0] < spent) spent = e[0]
-				var left = me.mp - spent
+		var bestTurn = null
+		var simulatedVariants = []       // [TP spent, MP left] of the variants simulated so far
+		for (var actionSet in actionSets) {
+			for (var jumpUsed = 0; jumpUsed <= (jumpChip == null ? 0 : 1); jumpUsed++) {
+				var tpSpent = actionSet.tpCost + (jumpUsed == 1 ? jumpChip.cost : 0)
+				if (tpSpent > me.tp) continue
+				var endCells = route.cellsReachableAfter(actionSet.fireCellGroupMask, jumpUsed)
+				if (mapIsEmpty(endCells)) continue
+				var fewestMpSpent = me.mp
+				for (var cell : var entry in endCells) if (entry.mpSpent < fewestMpSpent) fewestMpSpent = entry.mpSpent
+				var mpLeft = me.mp - fewestMpSpent
 				var dominated = false
-				for (var s in seen) {
-					if (s[0] <= tp && s[1] >= left) {
+				for (var variant in simulatedVariants) {
+					if (variant[0] <= tpSpent && variant[1] >= mpLeft) {
 						dominated = true
 						break
 					}
 				}
 				if (dominated) continue
-				push(seen, [tp, left])
-				var turn = this.evaluate(set, f, ends, me.tp - tp, pace)
-				if (turn.better(best)) best = turn
+				push(simulatedVariants, [tpSpent, mpLeft])
+				var turn = this.simulateTurn(actionSet, jumpUsed, endCells, me.tp - tpSpent, myBestDamagePerTurn)
+				if (turn.isBetterThan(bestTurn)) bestTurn = turn
 			}
 		}
-		return best
+		return bestTurn
 	}
 
 	/**
 	 * Every action possible this turn: a ready offensive item or TP shackle on an enemy, from at
-	 * least one cell I can reach (walking, or walking and jumping). Each gets its Route group.
+	 * least one cell I can reach (walking, or walking and jumping). Each gets its fire-cell group.
 	 */
-	collect(jump) {
+	collectPossibleActions(jumpChip) {
 		var me = this.me
 		var route = this.route
-		var reach = [:]
-		for (var c : var e in route.walked(0, 0)) reach[c] = true
-		if (jump != null) for (var c : var e in route.walked(0, 1)) reach[c] = true
-		this.actions = []
-		for (var i = 0; i < count(this.enemies); i++) {
-			var t = this.enemies[i]
-			var los = [:]     // cell -> line of sight to the enemy, shared by its items
-			for (var it in me.items) {
-				if (!it.ready() || it.cost > me.tp || (!it.isOffensive() && !it.isDebuff())) continue
-				var dmg = it.isOffensive() ? it.damageOn(me, t) : 0
-				var cut = t.tp > 0 ? min(it.shackleTp * me.magMult, t.tp) : 0
+		var reachableCells = [:]
+		for (var cell : var entry in route.cellsReachableAfter(0, 0)) reachableCells[cell] = true
+		if (jumpChip != null) for (var cell : var entry in route.cellsReachableAfter(0, 1)) reachableCells[cell] = true
+		this.possibleActions = []
+		for (var enemyIndex = 0; enemyIndex < count(this.enemies); enemyIndex++) {
+			var enemy = this.enemies[enemyIndex]
+			var hasLineOfSightFrom = [:]     // cell -> line of sight to the enemy, shared by its items
+			for (var item in me.items) {
+				if (!item.isReady() || item.cost > me.tp || (!item.isOffensive() && !item.isShackle())) continue
+				var damage = item.isOffensive() ? item.expectedDamage(me, enemy) : 0
+				var tpRemoved = enemy.tp > 0 ? min(item.tpShackle * me.magicMultiplier, enemy.tp) : 0
 				// A shackle is worth, at most, the share of its damage the enemy loses with its TP
-				var value = dmg + (cut > 0 ? this.hisPace[i] * cut / t.tp : 0)
-				if (value <= 0) continue
-				var cells = [:]
-				var any = false
-				for (var c : var x in reach) {
-					if (!it.inShape(c, t.cell)) continue
-					if (it.los) {
-						if (!mapContainsKey(los, c)) los[c] = lineOfSight(c, t.cell)
-						if (!los[c]) continue
+				var preventedDamage = tpRemoved > 0 ? this.enemyDamagePerTurnOnMe[enemyIndex] * tpRemoved / enemy.tp : 0
+				var upperBoundValue = damage + preventedDamage
+				if (upperBoundValue <= 0) continue
+				var fireCells = [:]
+				var hasFireCell = false
+				for (var cell : var reachable in reachableCells) {
+					if (!item.isInRangeAndShape(cell, enemy.cell)) continue
+					if (item.needsLineOfSight) {
+						if (!mapContainsKey(hasLineOfSightFrom, cell)) hasLineOfSightFrom[cell] = lineOfSight(cell, enemy.cell)
+						if (!hasLineOfSightFrom[cell]) continue
 					}
-					cells[c] = true
-					any = true
+					fireCells[cell] = true
+					hasFireCell = true
 				}
-				if (any) push(this.actions, [it, i, value, route.addGroup(cells), dmg, cut])
+				if (hasFireCell) {
+					push(this.possibleActions, new Action(item, enemyIndex, upperBoundValue,
+						route.addFireCellGroup(fireCells), damage, tpRemoved))
+				}
 			}
 		}
 	}
 
 	/**
-	 * Every set of uses of this.actions[a..] whose TP (weapon swaps included) fits mine, pushed
-	 * into `out` as [value, TP, mask, picks]. `used` counts uses per item already picked.
+	 * Every set of uses of possibleActions[actionIndex..] whose TP (weapon swaps included) fits
+	 * mine, pushed into `actionSets`. `usesPerItem` counts the uses per item already picked.
 	 */
-	enumerate(a, value, tp, mask, picks, used, out) {
-		if (a == count(this.actions)) {
-			push(out, [value, tp, mask, picks])
+	enumerateActionSets(actionIndex, upperBoundValue, tpCost, fireCellGroupMask, actionUses, usesPerItem, actionSets) {
+		if (actionIndex == count(this.possibleActions)) {
+			push(actionSets, new ActionSet(upperBoundValue, tpCost, fireCellGroupMask, actionUses))
 			return null
 		}
-		this.enumerate(a + 1, value, tp, mask, picks, used, out)
+		this.enumerateActionSets(actionIndex + 1, upperBoundValue, tpCost, fireCellGroupMask, actionUses, usesPerItem, actionSets)
 		var me = this.me
-		var act = this.actions[a]
-		var it = act[0]
-		var done = mapContainsKey(used, it.index) ? used[it.index] : 0
-		var swap = it.isWeapon && it.id != me.weapon && done == 0 ? 1 : 0
-		var n = 0
-		while (done + n < it.uses) {
-			n++
-			var cost = tp + swap + n * it.cost
-			if (cost > me.tp) break
-			var p = []
-			for (var x in picks) push(p, x)
-			push(p, [a, n])
-			used[it.index] = done + n
-			this.enumerate(a + 1, value + n * act[2], cost, mask | (1 << act[3]), p, used, out)
+		var action = this.possibleActions[actionIndex]
+		var item = action.item
+		var usesAlready = mapContainsKey(usesPerItem, item.index) ? usesPerItem[item.index] : 0
+		var swapCost = item.isWeapon && item.id != me.equippedWeaponId && usesAlready == 0 ? 1 : 0
+		var uses = 0
+		while (usesAlready + uses < item.maxUsesPerTurn) {
+			uses++
+			var newTpCost = tpCost + swapCost + uses * item.cost
+			if (newTpCost > me.tp) break
+			var newActionUses = []
+			for (var actionUse in actionUses) push(newActionUses, actionUse)
+			push(newActionUses, [actionIndex, uses])
+			usesPerItem[item.index] = usesAlready + uses
+			this.enumerateActionSets(actionIndex + 1, upperBoundValue + uses * action.upperBoundValue, newTpCost,
+				fireCellGroupMask | (1 << action.fireCellGroupIndex), newActionUses, usesPerItem, actionSets)
 		}
-		used[it.index] = done
+		usesPerItem[item.index] = usesAlready
 	}
 
 	/**
-	 * Score of an action set routed with or without the jump (`jumped`): damage dealt and TP
-	 * taken per enemy, the safest of `ends` (walked map) against the enemies still alive, heals
-	 * and shields bought with `tp` left, then the race.
+	 * Simulate an action set routed with or without the jump: damage dealt and TP taken per
+	 * enemy, the safest of `endCells` against the enemies still alive, heals and shields bought
+	 * with `tpLeft`, then the race.
 	 */
-	evaluate(set, jumped, ends, tp, pace) {
+	simulateTurn(actionSet, jumpUsed, endCells, tpLeft, myBestDamagePerTurn) {
 		var me = this.me
-		var n = count(this.enemies)
-		var dealt = []
-		var removed = []
-		fill(dealt, 0, n)
-		fill(removed, 0, n)
-		for (var pk in set[3]) {
-			var act = this.actions[pk[0]]
-			var i = act[1]
-			dealt[i] += pk[1] * act[4]
-			removed[i] += pk[1] * act[5]
+		var enemyCount = count(this.enemies)
+		var damageDealt = []
+		var tpRemoved = []
+		fill(damageDealt, 0, enemyCount)
+		fill(tpRemoved, 0, enemyCount)
+		for (var actionUse in actionSet.actionUses) {
+			var action = this.possibleActions[actionUse[0]]
+			damageDealt[action.enemyIndex] += actionUse[1] * action.damage
+			tpRemoved[action.enemyIndex] += actionUse[1] * action.tpRemoved
 		}
-		var target = null
-		var most = 0
-		for (var i = 0; i < n; i++) {
-			var e = this.enemies[i]
-			if (dealt[i] > e.life) dealt[i] = e.life
-			if (removed[i] > e.tp) removed[i] = e.tp
-			if (dealt[i] > most) {
-				most = dealt[i]
-				target = e
+		var mainTarget = null
+		var mostDamage = 0
+		for (var enemyIndex = 0; enemyIndex < enemyCount; enemyIndex++) {
+			var enemy = this.enemies[enemyIndex]
+			if (damageDealt[enemyIndex] > enemy.life) damageDealt[enemyIndex] = enemy.life
+			if (tpRemoved[enemyIndex] > enemy.tp) tpRemoved[enemyIndex] = enemy.tp
+			if (damageDealt[enemyIndex] > mostDamage) {
+				mostDamage = damageDealt[enemyIndex]
+				mainTarget = enemy
 			}
 		}
 		// The enemies' answer on the safest end cell
-		var end = -1
-		var loss = 0
-		var hits = 0
-		for (var c : var x in ends) {
-			var dmg = 0
-			var h = 0
-			for (var j = 0; j < n; j++) {
-				var e = this.enemies[j]
-				if (dealt[j] >= e.life) continue
-				var combo = this.threats[j].at(c)
-				dmg += combo.damage * (e.tp > 0 ? 1 - removed[j] / e.tp : 1)
-				h += count(combo.actions)
+		var endCell = -1
+		var lifeLost = 0
+		var hitsTaken = 0
+		for (var cell : var entry in endCells) {
+			var damage = 0
+			var hits = 0
+			for (var enemyIndex = 0; enemyIndex < enemyCount; enemyIndex++) {
+				var enemy = this.enemies[enemyIndex]
+				if (damageDealt[enemyIndex] >= enemy.life) continue
+				var combo = this.threatOfEnemy[enemyIndex].comboAgainstMeAt(cell)
+				damage += combo.damage * (enemy.tp > 0 ? 1 - tpRemoved[enemyIndex] / enemy.tp : 1)
+				hits += count(combo.itemsInFiringOrder)
 			}
-			if (end == -1 || dmg < loss || (dmg == loss && this.closer(c, end))) {
-				end = c
-				loss = dmg
-				hits = h
+			if (endCell == -1 || damage < lifeLost || (damage == lifeLost && this.isCloserToEnemies(cell, endCell))) {
+				endCell = cell
+				lifeLost = damage
+				hitsTaken = hits
 			}
 		}
-		loss *= this.scale
-		var healed = 0
-		var cares = []
-		var used = [:]
+		lifeLost *= this.threatCalibration
+		// Heals and shields with the TP left, best life saved per TP first
+		var lifeHealed = 0
+		var selfCareItems = []
+		var alreadyPicked = [:]
 		var picked = true
 		while (picked) {
 			picked = false
-			var bestIt = null
-			var bestGain = 0
-			for (var it in me.support) {
-				if (mapContainsKey(used, it.index) || !it.ready() || it.cost > tp) continue
-				var parts = this.careParts(it, loss, hits, healed)
-				var gain = parts[0] + parts[1]
+			var bestItem = null
+			var bestLifeSavedPerTp = 0
+			for (var item in me.supportItems) {
+				if (mapContainsKey(alreadyPicked, item.index) || !item.isReady() || item.cost > tpLeft) continue
+				var saved = this.lifeSavedBy(item, lifeLost, hitsTaken, lifeHealed)
+				var lifeSaved = saved[0] + saved[1]
 				// A once-per-fight item waits until all of it counts, unless I would not survive
-				if (it.once && gain < it.heal * me.wisMult && me.life + healed > loss) continue
-				if (gain / it.cost > bestGain) {
-					bestGain = gain / it.cost
-					bestIt = it
+				if (item.oncePerFight && lifeSaved < item.heal * me.wisdomMultiplier && me.life + lifeHealed > lifeLost) continue
+				if (lifeSaved / item.cost > bestLifeSavedPerTp) {
+					bestLifeSavedPerTp = lifeSaved / item.cost
+					bestItem = item
 				}
 			}
-			if (bestIt != null) {
-				var parts = this.careParts(bestIt, loss, hits, healed)
-				used[bestIt.index] = true
-				push(cares, bestIt)
-				tp -= bestIt.cost
-				healed += parts[0]
-				loss -= parts[1]
+			if (bestItem != null) {
+				var saved = this.lifeSavedBy(bestItem, lifeLost, hitsTaken, lifeHealed)
+				alreadyPicked[bestItem.index] = true
+				push(selfCareItems, bestItem)
+				tpLeft -= bestItem.cost
+				lifeHealed += saved[0]
+				lifeLost -= saved[1]
 				picked = true
 			}
 		}
-		var balance = -pace * (loss - healed)
-		// The race after the exchange (the turn limit caps a pace of 0)
-		var mine = 0
-		var theirs = 0
-		for (var j = 0; j < n; j++) {
-			balance += this.hisPace[j] * dealt[j]
-			var life = this.enemies[j].life - dealt[j]
-			if (life > 0) {
-				var full = this.myPace[j]
-				var near = this.paceFrom(end, j)
-				var turns = full > 0 ? 1 + ceil(life / full) : MAX_TURNS
-				if (near > 0 && ceil(life / near) < turns) turns = ceil(life / near)
-				mine += turns
-				theirs += this.hisPace[j]
+		var damageBalance = -myBestDamagePerTurn * (lifeLost - lifeHealed)
+		// The race after the exchange (the turn limit caps a damage per turn of 0)
+		var myTurnsToWin = 0
+		var enemiesDamagePerTurn = 0
+		for (var enemyIndex = 0; enemyIndex < enemyCount; enemyIndex++) {
+			damageBalance += this.enemyDamagePerTurnOnMe[enemyIndex] * damageDealt[enemyIndex]
+			var enemyLife = this.enemies[enemyIndex].life - damageDealt[enemyIndex]
+			if (enemyLife > 0) {
+				var fullDamage = this.myDamagePerTurnOnEnemy[enemyIndex]
+				var damageFromEndCell = this.myNextTurnDamageFrom(endCell, enemyIndex)
+				var turnsToKill = fullDamage > 0 ? 1 + ceil(enemyLife / fullDamage) : MAX_TURNS
+				if (damageFromEndCell > 0 && ceil(enemyLife / damageFromEndCell) < turnsToKill) {
+					turnsToKill = ceil(enemyLife / damageFromEndCell)
+				}
+				myTurnsToWin += turnsToKill
+				enemiesDamagePerTurn += this.enemyDamagePerTurnOnMe[enemyIndex]
 			}
 		}
-		var myLife = min(me.totalLife, me.life + healed) - loss
-		var his = myLife <= 0 ? 0 : (theirs > 0 ? ceil(myLife / theirs) : MAX_TURNS)
-		return new Turn(set, jumped, end, target, cares, his - mine, mine, balance)
+		var myLifeAfter = min(me.totalLife, me.life + lifeHealed) - lifeLost
+		var theirTurnsToWin = myLifeAfter <= 0 ? 0 : (enemiesDamagePerTurn > 0 ? ceil(myLifeAfter / enemiesDamagePerTurn) : MAX_TURNS)
+		return new Turn(actionSet, jumpUsed, endCell, mainTarget, selfCareItems,
+			theirTurnsToWin - myTurnsToWin, myTurnsToWin, damageBalance)
 	}
 
 	/**
-	 * My pace on enemy `j` next turn when I start from `cell`, with only the items whose range
-	 * my MP brings onto it (LOS ignored). Cached for the turn.
+	 * My damage on enemy `enemyIndex` next turn when I start from `cell`, with only the items
+	 * whose range my MP (and jump) brings onto it (line of sight ignored). Cached for the turn.
 	 */
-	paceFrom(cell, j) {
-		var key = cell * 64 + j
-		if (mapContainsKey(this.reachPace, key)) return this.reachPace[key]
+	myNextTurnDamageFrom(cell, enemyIndex) {
+		var cacheKey = cell * 64 + enemyIndex
+		if (mapContainsKey(this.myNextTurnDamageCache, cacheKey)) return this.myNextTurnDamageCache[cacheKey]
 		var me = this.me
-		var gap = Grid.dist(cell, this.enemies[j].cell) - me.mpMax
-		if (me.jump != null && me.jump.ready()) gap -= me.jump.maxRange
-		var near = []
-		for (var it in this.ranked[j]) if (it.maxRange >= gap) push(near, it)
-		var pace = count(near) == count(this.ranked[j]) ? this.myPace[j] : Tactics.best(near, me, me.tp).damage
-		this.reachPace[key] = pace
-		return pace
+		var rangeStillNeeded = Grid.distance(cell, this.enemies[enemyIndex].cell) - me.mpAtTurnStart
+		if (me.jumpChip != null && me.jumpChip.isReady()) rangeStillNeeded -= me.jumpChip.maxRange
+		var itemsInReach = []
+		for (var item in this.myRankedItemsOnEnemy[enemyIndex]) if (item.maxRange >= rangeStillNeeded) push(itemsInReach, item)
+		var damage = count(itemsInReach) == count(this.myRankedItemsOnEnemy[enemyIndex])
+			? this.myDamagePerTurnOnEnemy[enemyIndex]
+			: Tactics.bestCombo(itemsInReach, me, me.tp).damage
+		this.myNextTurnDamageCache[cacheKey] = damage
+		return damage
 	}
 
 	/** Life one support item saves: [healed (not above max life), damage its shields absorb]. */
-	careParts(it, loss, hits, healed) {
+	lifeSavedBy(item, lifeLost, hitsTaken, lifeHealed) {
 		var me = this.me
-		var heal = min(it.heal * me.wisMult, me.totalLife - me.life - healed)
-		var absorbed = it.shieldAbs * me.resMult * hits + loss * it.shieldRel * me.resMult / 100
-		return [heal > 0 ? heal : 0, min(absorbed, loss)]
+		var healed = min(item.heal * me.wisdomMultiplier, me.totalLife - me.life - lifeHealed)
+		var absorbed = item.absoluteShield * me.resistanceMultiplier * hitsTaken
+			+ lifeLost * item.relativeShield * me.resistanceMultiplier / 100
+		return [healed > 0 ? healed : 0, min(absorbed, lifeLost)]
 	}
 
 	/**
 	 * Cast a buff when the simulation says it pays off over its duration: the TP it costs now
-	 * against the extra damage it gives on this turn's target. Returns true if one was cast.
+	 * against the extra damage it gives on this turn's main target. Returns true if one was cast.
 	 */
-	boost(turn) {
+	castBuffIfWorthIt(turn) {
 		var me = this.me
-		var t = turn.target
-		var base = Tactics.pace(me, t)
-		for (var it in me.buffs) {
-			if (!it.ready() || it.cost > me.tp || !it.canHit(me.cell, me.cell)) continue
+		var target = turn.mainTarget
+		var damageWithoutBuff = Tactics.damagePerTurn(me, target)
+		for (var item in me.buffItems) {
+			if (!item.isReady() || item.cost > me.tp || !item.canHit(me.cell, me.cell)) continue
 			var tp = me.tp
-			var mult = me.strMult
+			var strengthMultiplier = me.strengthMultiplier
 			// Strength counts at once; TP is assumed to come from the next turn on
-			me.strMult = mult * (1 + (me.strength + it.buffStr * me.sciMult) / 100) / (1 + me.strength / 100)
-			me.tp = tp - it.cost
-			var now = Tactics.pace(me, t)
-			me.tp = tp + it.buffTp * me.sciMult
-			var later = Tactics.pace(me, t)
+			me.strengthMultiplier = strengthMultiplier
+				* (1 + (me.strength + item.strengthBuff * me.scienceMultiplier) / 100) / (1 + me.strength / 100)
+			me.tp = tp - item.cost
+			var damageThisTurn = Tactics.damagePerTurn(me, target)
+			me.tp = tp + item.tpBuff * me.scienceMultiplier
+			var damageNextTurns = Tactics.damagePerTurn(me, target)
 			me.tp = tp
-			me.strMult = mult
-			var gain = now - base + (it.buffTurns - 1) * (later - base)
-			if (gain > 0 && me.fire(it, me.id) >= 0) {
-				me.refresh()
-				this.measure()
+			me.strengthMultiplier = strengthMultiplier
+			var gain = damageThisTurn - damageWithoutBuff + (item.buffDuration - 1) * (damageNextTurns - damageWithoutBuff)
+			if (gain > 0 && me.useItemOn(item, me.id) >= 0) {
+				me.refreshSnapshot()
+				this.measureDamagePerTurn()
 				return true
 			}
 		}
@@ -423,68 +468,74 @@ class Brain {
 	}
 
 	/** Walk (and jump) along the route of the chosen set, firing each group on its cell. */
-	execute(turn) {
+	executeTurn(turn) {
 		var me = this.me
 		var route = this.route
-		var mask = turn.set[2]
-		var last = route.walked(mask, turn.jumped)[turn.end]   // [mp, origin, jumpFrom, jumpTo]
-		var fire = [:]    // group -> [item, enemy, uses]
-		for (var pk in turn.set[3]) {
-			var act = this.actions[pk[0]]
-			fire[act[3]] = [act[0], this.enemies[act[1]], pk[1]]
+		var groupMask = turn.actionSet.fireCellGroupMask
+		var lastWalk = route.cellsReachableAfter(groupMask, turn.jumpUsed)[turn.endCell]
+		var usesByGroup = [:]            // fire-cell group -> [item, enemy, uses]
+		for (var actionUse in turn.actionSet.actionUses) {
+			var action = this.possibleActions[actionUse[0]]
+			usesByGroup[action.fireCellGroupIndex] = [action.item, this.enemies[action.enemyIndex], actionUse[1]]
 		}
-		if (mask != 0) {
-			for (var st in route.steps(mask, last[2] != -1 ? 0 : turn.jumped, last[1])) {
-				this.hop(st[2], st[3])
-				me.moveTo(st[1])
-				var f = fire[st[0]]
-				for (var k = 0; k < f[2]; k++) {
-					if (!f[1].alive() || me.tp < f[0].cost + me.swapCost(f[0])) break
-					me.fire(f[0], f[1].id)
+		if (groupMask != 0) {
+			var jumpUsedBeforeLastFire = lastWalk.jumpFromCell != -1 ? 0 : turn.jumpUsed
+			for (var step in route.firingSteps(groupMask, jumpUsedBeforeLastFire, lastWalk.previousFireCell)) {
+				this.walkThenJump(step.jumpFromCell, step.jumpToCell)
+				me.moveTo(step.fireCell)
+				var uses = usesByGroup[step.groupIndex]
+				var item = uses[0]
+				var enemy = uses[1]
+				for (var use = 0; use < uses[2]; use++) {
+					if (!enemy.isAlive() || me.tp < item.cost + me.weaponSwapCost(item)) break
+					me.useItemOn(item, enemy.id)
 				}
 			}
 		}
-		for (var it in turn.cares) if (me.tp >= it.cost) me.fire(it, me.id)
-		this.hop(last[2], last[3])
-		this.mopUp()
-		var dead = -1
-		for (var i = 0; i < count(this.enemies); i++) if (!this.enemies[i].alive()) dead = i
-		if (dead == -1) me.moveTo(turn.end)
+		for (var item in turn.selfCareItems) if (me.tp >= item.cost) me.useItemOn(item, me.id)
+		this.walkThenJump(lastWalk.jumpFromCell, lastWalk.jumpToCell)
+		this.spendLeftoverTp()
+		var deadEnemyIndex = -1
+		for (var enemyIndex = 0; enemyIndex < count(this.enemies); enemyIndex++) {
+			if (!this.enemies[enemyIndex].isAlive()) deadEnemyIndex = enemyIndex
+		}
+		if (deadEnemyIndex == -1) me.moveTo(turn.endCell)
 		else if (me.mp > 0) {
-			var best = null
-			var bestDmg = 0
-			for (var c in Grid.reachable(me.cell, me.mp)) {
-				var dmg = this.incoming(c, dead)[0]
-				if (best == null || dmg < bestDmg || (dmg == bestDmg && this.closer(c, best))) {
-					best = c
-					bestDmg = dmg
+			// A kill changed the threat: the safest cell left, ignoring the dead enemy
+			var safestCell = null
+			var safestDamage = 0
+			for (var cell in Grid.cellsReachableWithin(me.cell, me.mp)) {
+				var damage = this.incomingDamageAt(cell, deadEnemyIndex)
+				if (safestCell == null || damage < safestDamage || (damage == safestDamage && this.isCloserToEnemies(cell, safestCell))) {
+					safestCell = cell
+					safestDamage = damage
 				}
 			}
-			me.moveTo(best)
+			me.moveTo(safestCell)
 		}
-		this.lastLife = getLife(me.id)
-		this.lastPred = this.incoming(me.cell, -1)[0] / this.scale
+		this.lifeAtEndOfLastTurn = getLife(me.id)
+		this.damagePredictedAtEndOfLastTurn = this.incomingDamageAt(me.cell, -1) / this.threatCalibration
 	}
 
-	/** Walk to `from` and jump onto `to` (nothing when `from` is -1). */
-	hop(from, to) {
+	/** Walk to `jumpFromCell` and jump onto `jumpToCell` (nothing when `jumpFromCell` is -1). */
+	walkThenJump(jumpFromCell, jumpToCell) {
 		var me = this.me
-		if (from == -1 || !me.jump.ready() || me.tp < me.jump.cost) return null
-		me.moveTo(from)
-		me.jumpTo(me.jump, to)
+		if (jumpFromCell == -1 || !me.jumpChip.isReady() || me.tp < me.jumpChip.cost) return null
+		me.moveTo(jumpFromCell)
+		me.jumpTo(me.jumpChip, jumpToCell)
 	}
 
 	/** Spend TP the plan did not use (early kill, estimate off) on whatever can still be hit. */
-	mopUp() {
+	spendLeftoverTp() {
 		var me = this.me
 		var fired = true
 		while (fired) {
 			fired = false
-			for (var e in this.enemies) {
-				if (!e.alive()) continue
-				for (var it in me.offensive) {
-					if (it.ready() && me.tp >= it.cost + me.swapCost(it)
-						&& it.canHit(me.cell, e.cell) && me.fire(it, e.id) >= 0) {
+			for (var enemy in this.enemies) {
+				if (!enemy.isAlive()) continue
+				for (var item in me.offensiveItems) {
+					if (item.isReady() && me.tp >= item.cost + me.weaponSwapCost(item)
+						&& item.canHit(me.cell, enemy.cell) && me.useItemOn(item, enemy.id) >= 0) {
 						fired = true
 						break
 					}

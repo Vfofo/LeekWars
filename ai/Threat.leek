@@ -7,50 +7,52 @@
  */
 class Threat {
 	enemy
-	order            // its ready offensive items ranked against me
-	full = 0         // bit mask of all of them
-	cells            // cells it can reach next turn
-	ignore           // entities ignored by LOS checks (the enemy itself)
-	byCell = [:]     // my cell -> Combo
-	byMask = [:]     // usable-item mask -> Combo
+	rankedItems              // its ready offensive items ranked against me
+	allItemsMask = 0         // bit mask of all of them
+	enemyReachableCells      // cells it can reach next turn
+	entitiesIgnoredByLineOfSight  // the enemy itself
+	comboByMyCell = [:]      // my cell -> Combo
+	comboByItemMask = [:]    // mask of the items that can hit -> Combo
 
 	constructor(enemy, me) {
 		this.enemy = enemy
-		this.order = Tactics.rank(enemy, me)
-		for (var it in this.order) this.full = this.full | (1 << it.index)
-		this.cells = Grid.reachable(enemy.cell, enemy.mp)
-		this.ignore = [enemy.id]
+		this.rankedItems = Tactics.rankOffensiveItems(enemy, me)
+		for (var item in this.rankedItems) this.allItemsMask = this.allItemsMask | (1 << item.index)
+		this.enemyReachableCells = Grid.cellsReachableWithin(enemy.cell, enemy.mp)
+		this.entitiesIgnoredByLineOfSight = [enemy.id]
 	}
 
-	/** Best Combo the enemy can land on me if I end my turn on `cell`. */
-	at(cell) {
-		if (mapContainsKey(this.byCell, cell)) return this.byCell[cell]
-		var e = this.enemy
-		var mask = 0
-		if (this.full != 0 && Grid.dist(cell, e.cell) <= e.mp + e.maxRange) {
-			var reach = e.maxRange
-			for (var from in this.cells) {
-				if (Grid.dist(from, cell) > reach) continue
-				var los = -1      // computed once per origin cell, only if an item needs it
-				for (var it in this.order) {
-					var bit = 1 << it.index
-					if ((mask & bit) != 0 || !it.inShape(from, cell)) continue
-					if (it.los) {
-						if (los == -1) los = lineOfSight(from, cell, this.ignore) ? 1 : 0
-						if (los == 0) continue
+	/** Best Combo the enemy can land on me if I end my turn on `myCell`. */
+	comboAgainstMeAt(myCell) {
+		if (mapContainsKey(this.comboByMyCell, myCell)) return this.comboByMyCell[myCell]
+		var enemy = this.enemy
+		var usableItemsMask = 0
+		if (this.allItemsMask != 0 && Grid.distance(myCell, enemy.cell) <= enemy.mp + enemy.longestOffensiveRange) {
+			var longestRange = enemy.longestOffensiveRange
+			for (var fromCell in this.enemyReachableCells) {
+				if (Grid.distance(fromCell, myCell) > longestRange) continue
+				var lineOfSightState = -1      // -1 unknown, 0 blocked, 1 clear: computed once per origin cell
+				for (var item in this.rankedItems) {
+					var itemBit = 1 << item.index
+					if ((usableItemsMask & itemBit) != 0 || !item.isInRangeAndShape(fromCell, myCell)) continue
+					if (item.needsLineOfSight) {
+						if (lineOfSightState == -1) {
+							lineOfSightState = lineOfSight(fromCell, myCell, this.entitiesIgnoredByLineOfSight) ? 1 : 0
+						}
+						if (lineOfSightState == 0) continue
 					}
-					mask = mask | bit
+					usableItemsMask = usableItemsMask | itemBit
 				}
-				if (mask == this.full) break
+				if (usableItemsMask == this.allItemsMask) break
 			}
 		}
 		var combo
-		if (mapContainsKey(this.byMask, mask)) combo = this.byMask[mask]
+		if (mapContainsKey(this.comboByItemMask, usableItemsMask)) combo = this.comboByItemMask[usableItemsMask]
 		else {
-			combo = Tactics.best(Tactics.subset(this.order, mask), e, e.tp)
-			this.byMask[mask] = combo
+			combo = Tactics.bestCombo(Tactics.itemsInMask(this.rankedItems, usableItemsMask), enemy, enemy.tp)
+			this.comboByItemMask[usableItemsMask] = combo
 		}
-		this.byCell[cell] = combo
+		this.comboByMyCell[myCell] = combo
 		return combo
 	}
 }

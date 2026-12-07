@@ -15,4 +15,4 @@ include("Brain")
 // Grid's static fields) is built on the first turn only.
 global brain = null
 if (brain == null) brain = new Brain()
-brain.play()
+brain.playTurn()

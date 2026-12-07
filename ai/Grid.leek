@@ -6,140 +6,144 @@
  * native getCellX / getCellY / getCellDistance calls.
  *
  * It also replaces getCellsToUseWeapon/Chip (25 834 ops each) with a
- * BFS limited to the cells we can actually reach this turn.
+ * breadth-first search limited to the cells we can actually reach this turn.
  */
 class Grid {
-	static X = []        // X[cell]  -> x coordinate
-	static Y = []        // Y[cell]  -> y coordinate
-	static NEXT = []     // NEXT[cell] -> array of walkable neighbour cells
-	static SIZE = 0      // number of cells on the map
-	static WALL = []     // WALL[cell] -> obstacle
-	static AT = [:]      // key(x, y) -> cell
+	static CELL_X = []               // CELL_X[cell] -> x coordinate
+	static CELL_Y = []               // CELL_Y[cell] -> y coordinate
+	static WALKABLE_NEIGHBOURS = []  // WALKABLE_NEIGHBOURS[cell] -> array of walkable neighbour cells
+	static CELL_COUNT = 0            // number of cells on the map
+	static IS_OBSTACLE = []          // IS_OBSTACLE[cell] -> true for an obstacle
+	static CELL_BY_COORDINATES = [:] // coordinatesKey(x, y) -> cell
 
-	// Stamped scratch arrays: a cell is "visited"/"blocked" when its value
-	// equals the current stamp. Bumping the stamp clears them in O(1),
-	// so no array is reallocated between two searches.
-	static SEEN = []
-	static BLOCK = []
-	static DIST = []     // DIST[cell] = MP needed to reach it (valid when SEEN[cell] == stamp)
-	static seenStamp = 0
-	static blockStamp = 0
+	// Stamped scratch arrays: a cell is "visited" / "blocked" when its value equals the
+	// current stamp. Bumping the stamp clears them in O(1), so no array is reallocated
+	// between two searches.
+	static VISITED_STAMP = []
+	static BLOCKED_STAMP = []
+	static MP_COST = []              // MP_COST[cell] = MP needed to reach it (valid when visited)
+	static currentVisitStamp = 0
+	static currentBlockStamp = 0
 
 	static init() {
 		// Arrays only grow through push/fill: writing past the end is an
 		// error in LeekScript v4 (logged, 10 000 ops).
-		var c = 0
-		var x = getCellX(c)
+		var cell = 0
+		var x = getCellX(cell)
 		while (x != null) {
-			push(Grid.X, x)
-			push(Grid.Y, getCellY(c))
-			c++
-			x = getCellX(c)
+			push(Grid.CELL_X, x)
+			push(Grid.CELL_Y, getCellY(cell))
+			cell++
+			x = getCellX(cell)
 		}
-		Grid.SIZE = c
-		fill(Grid.SEEN, -1, c)
-		fill(Grid.BLOCK, -1, c)
-		fill(Grid.DIST, 0, c)
+		var cellCount = cell
+		Grid.CELL_COUNT = cellCount
+		fill(Grid.VISITED_STAMP, -1, cellCount)
+		fill(Grid.BLOCKED_STAMP, -1, cellCount)
+		fill(Grid.MP_COST, 0, cellCount)
 
-		var wall = Grid.WALL
-		fill(wall, false, c)
-		for (var o in getObstacles()) wall[o] = true
-		for (var cell = 0; cell < c; cell++) Grid.AT[Grid.key(Grid.X[cell], Grid.Y[cell])] = cell
+		var isObstacle = Grid.IS_OBSTACLE
+		fill(isObstacle, false, cellCount)
+		for (var obstacleCell in getObstacles()) isObstacle[obstacleCell] = true
+		for (cell = 0; cell < cellCount; cell++) {
+			Grid.CELL_BY_COORDINATES[Grid.coordinatesKey(Grid.CELL_X[cell], Grid.CELL_Y[cell])] = cell
+		}
 
-		for (var cell = 0; cell < c; cell++) {
-			var next = []
-			if (!wall[cell]) {
-				var cx = Grid.X[cell]
-				var cy = Grid.Y[cell]
-				Grid.addIfWalkable(next, getCellFromXY(cx + 1, cy), wall)
-				Grid.addIfWalkable(next, getCellFromXY(cx - 1, cy), wall)
-				Grid.addIfWalkable(next, getCellFromXY(cx, cy + 1), wall)
-				Grid.addIfWalkable(next, getCellFromXY(cx, cy - 1), wall)
+		for (cell = 0; cell < cellCount; cell++) {
+			var neighbours = []
+			if (!isObstacle[cell]) {
+				var cellX = Grid.CELL_X[cell]
+				var cellY = Grid.CELL_Y[cell]
+				Grid.addIfWalkable(neighbours, getCellFromXY(cellX + 1, cellY), isObstacle)
+				Grid.addIfWalkable(neighbours, getCellFromXY(cellX - 1, cellY), isObstacle)
+				Grid.addIfWalkable(neighbours, getCellFromXY(cellX, cellY + 1), isObstacle)
+				Grid.addIfWalkable(neighbours, getCellFromXY(cellX, cellY - 1), isObstacle)
 			}
-			push(Grid.NEXT, next)
+			push(Grid.WALKABLE_NEIGHBOURS, neighbours)
 		}
 	}
 
-	static addIfWalkable(next, n, wall) {
-		if (n != null && !wall[n]) push(next, n)
+	static addIfWalkable(neighbours, neighbourCell, isObstacle) {
+		if (neighbourCell != null && !isObstacle[neighbourCell]) push(neighbours, neighbourCell)
 	}
 
-	static key(x, y) { return (x + 64) * 128 + y + 64 }
+	/** Map key of a coordinate pair (coordinates can be negative). */
+	static coordinatesKey(x, y) { return (x + 64) * 128 + y + 64 }
 
 	/**
-	 * Free cells (no obstacle, not blocked) at distance minR..maxR of `from`, for items that
-	 * target a cell such as a teleport.
+	 * Free cells (no obstacle, not blocked) at a distance from minRange to maxRange of
+	 * `fromCell`, for items that target a cell such as a teleport.
 	 */
-	static within(from, minR, maxR) {
-		var out = []
-		var fx = Grid.X[from]
-		var fy = Grid.Y[from]
-		var b = Grid.blockStamp
-		for (var dx = -maxR; dx <= maxR; dx++) {
-			var r = maxR - abs(dx)
-			for (var dy = -r; dy <= r; dy++) {
-				if (abs(dx) + abs(dy) < minR) continue
-				var k = Grid.key(fx + dx, fy + dy)
-				if (!mapContainsKey(Grid.AT, k)) continue
-				var c = Grid.AT[k]
-				if (!Grid.WALL[c] && Grid.BLOCK[c] != b) push(out, c)
+	static freeCellsWithinRange(fromCell, minRange, maxRange) {
+		var cells = []
+		var fromX = Grid.CELL_X[fromCell]
+		var fromY = Grid.CELL_Y[fromCell]
+		var blockStamp = Grid.currentBlockStamp
+		for (var offsetX = -maxRange; offsetX <= maxRange; offsetX++) {
+			var remainingRange = maxRange - abs(offsetX)
+			for (var offsetY = -remainingRange; offsetY <= remainingRange; offsetY++) {
+				if (abs(offsetX) + abs(offsetY) < minRange) continue
+				var key = Grid.coordinatesKey(fromX + offsetX, fromY + offsetY)
+				if (!mapContainsKey(Grid.CELL_BY_COORDINATES, key)) continue
+				var cell = Grid.CELL_BY_COORDINATES[key]
+				if (!Grid.IS_OBSTACLE[cell] && Grid.BLOCKED_STAMP[cell] != blockStamp) push(cells, cell)
 			}
 		}
-		return out
+		return cells
 	}
 
 	/** Manhattan distance, recoded (getCellDistance = 15 ops). */
-	static dist(a, b) {
-		return abs(Grid.X[a] - Grid.X[b]) + abs(Grid.Y[a] - Grid.Y[b])
+	static distance(cellA, cellB) {
+		return abs(Grid.CELL_X[cellA] - Grid.CELL_X[cellB]) + abs(Grid.CELL_Y[cellA] - Grid.CELL_Y[cellB])
 	}
 
 	/**
 	 * Launch-type test, same bitmask as the engine:
 	 * 1 = straight line, 2 = diagonal, 4 = neither (and the centre).
 	 */
-	static launchOk(launch, a, b) {
-		if (launch == LAUNCH_TYPE_CIRCLE) return true
-		var dx = abs(Grid.X[a] - Grid.X[b])
-		var dy = abs(Grid.Y[a] - Grid.Y[b])
-		if (dx == 0 || dy == 0) return (launch & 1) != 0 || (dx == 0 && dy == 0)
-		if (dx == dy) return (launch & 2) != 0
-		return (launch & 4) != 0
+	static matchesLaunchType(launchType, fromCell, targetCell) {
+		if (launchType == LAUNCH_TYPE_CIRCLE) return true
+		var distanceX = abs(Grid.CELL_X[fromCell] - Grid.CELL_X[targetCell])
+		var distanceY = abs(Grid.CELL_Y[fromCell] - Grid.CELL_Y[targetCell])
+		if (distanceX == 0 || distanceY == 0) return (launchType & 1) != 0 || (distanceX == 0 && distanceY == 0)
+		if (distanceX == distanceY) return (launchType & 2) != 0
+		return (launchType & 4) != 0
 	}
 
 	/** Mark the cells occupied by entities as not walkable for the next searches. */
-	static setBlocked(cells) {
-		var s = ++Grid.blockStamp
-		for (var c in cells) Grid.BLOCK[c] = s
+	static setBlockedCells(cells) {
+		var blockStamp = ++Grid.currentBlockStamp
+		for (var cell in cells) Grid.BLOCKED_STAMP[cell] = blockStamp
 	}
 
 	/**
-	 * Cells reachable from `from` with at most `mp` movement points, sorted by
-	 * distance (BFS order). Grid.DIST[cell] holds the MP cost afterwards.
-	 * Uses the blocked cells given to the last setBlocked() call.
+	 * Cells reachable from `fromCell` with at most `movementPoints` MP, sorted by distance
+	 * (breadth-first order). Grid.MP_COST[cell] holds the MP cost afterwards.
+	 * Uses the blocked cells given to the last setBlockedCells() call.
 	 */
-	static reachable(from, mp) {
-		var s = ++Grid.seenStamp
-		var b = Grid.blockStamp
-		var seen = Grid.SEEN
-		var block = Grid.BLOCK
-		var dist = Grid.DIST
-		var next = Grid.NEXT
-		seen[from] = s
-		dist[from] = 0
-		var out = [from]
-		var i = 0
-		while (i < count(out)) {
-			var c = out[i++]
-			var d = dist[c] + 1
-			if (d > mp) break   // BFS order: every following cell is as far
-			for (var n in next[c]) {
-				if (seen[n] != s && block[n] != b) {
-					seen[n] = s
-					dist[n] = d
-					push(out, n)
+	static cellsReachableWithin(fromCell, movementPoints) {
+		var visitStamp = ++Grid.currentVisitStamp
+		var blockStamp = Grid.currentBlockStamp
+		var visitedStamp = Grid.VISITED_STAMP
+		var blockedStamp = Grid.BLOCKED_STAMP
+		var mpCost = Grid.MP_COST
+		var walkableNeighbours = Grid.WALKABLE_NEIGHBOURS
+		visitedStamp[fromCell] = visitStamp
+		mpCost[fromCell] = 0
+		var reachedCells = [fromCell]
+		var nextIndex = 0
+		while (nextIndex < count(reachedCells)) {
+			var cell = reachedCells[nextIndex++]
+			var neighbourCost = mpCost[cell] + 1
+			if (neighbourCost > movementPoints) break   // breadth-first order: every following cell is as far
+			for (var neighbour in walkableNeighbours[cell]) {
+				if (visitedStamp[neighbour] != visitStamp && blockedStamp[neighbour] != blockStamp) {
+					visitedStamp[neighbour] = visitStamp
+					mpCost[neighbour] = neighbourCost
+					push(reachedCells, neighbour)
 				}
 			}
 		}
-		return out
+		return reachedCells
 	}
 }

@@ -7,108 +7,110 @@
  */
 class Item {
 	id
-	index           // position in Brain.items, used as a bit in combo cache keys
+	index                   // position in its owner's item list, used as a bit in item masks
 	cost
 	minRange
 	maxRange
-	launch
-	los
-	uses            // max uses per turn (large number when unlimited)
+	launchType
+	needsLineOfSight
+	maxUsesPerTurn          // large number when unlimited
 	isWeapon = false
-	once = false    // usable once per fight (chip cooldown -1)
+	oncePerFight = false    // chip cooldown -1
 
-	// Average effect values (before caster stats), summed over the effects
+	// Average effect values (before the caster's stats), summed over the effects
 	damage = 0
-	poison = 0      // already multiplied by its number of turns
+	poison = 0              // already multiplied by its number of turns
 	heal = 0
-	shieldAbs = 0
-	shieldRel = 0
-	buffStr = 0     // strength gained (raw or relative buff)
-	buffTp = 0      // TP gained
-	buffTurns = 1   // how many turns the buffs last
-	shackleTp = 0   // TP taken from the target (before the caster's magic)
-	teleport = false
+	absoluteShield = 0
+	relativeShield = 0
+	strengthBuff = 0        // strength gained (raw or relative buff)
+	tpBuff = 0              // TP gained
+	buffDuration = 1        // how many turns the buffs last
+	tpShackle = 0           // TP taken from the target (before the caster's magic)
+	isTeleport = false
 
-	// Per-turn planner scratch: damage of one use on the current target, and damage per TP
-	value = 0
-	ratio = 0
+	// Per-turn scratch of Tactics: damage of one use on the current target, and damage per TP
+	damagePerUse = 0
+	damagePerTp = 0
 
-	constructor(id, cost, minRange, maxRange, launch, los, maxUses, effects) {
+	constructor(id, cost, minRange, maxRange, launchType, needsLineOfSight, maxUses, effects) {
 		this.id = id
 		this.cost = cost
 		this.minRange = minRange
 		this.maxRange = maxRange
-		this.launch = launch
-		this.los = los
-		this.uses = maxUses > 0 ? maxUses : 99
-		for (var e in effects) {
-			var avg = (e[1] + e[2]) / 2
-			var turns = e[3] > 1 ? e[3] : 1
-			var type = e[0]
-			if (type == EFFECT_DAMAGE) this.damage += avg
-			else if (type == EFFECT_POISON) this.poison += avg * turns
-			else if (type == EFFECT_HEAL) this.heal += avg * turns
-			else if (type == EFFECT_ABSOLUTE_SHIELD) this.shieldAbs += avg
-			else if (type == EFFECT_RELATIVE_SHIELD) this.shieldRel += avg
-			else if (type == EFFECT_RAW_BUFF_STRENGTH || type == EFFECT_BUFF_STRENGTH) this.buffStr += avg
-			else if (type == EFFECT_RAW_BUFF_TP || type == EFFECT_BUFF_TP) this.buffTp += avg
-			else if (type == EFFECT_SHACKLE_TP) this.shackleTp += avg
-			else if (type == EFFECT_TELEPORT) { this.teleport = true; continue }
+		this.launchType = launchType
+		this.needsLineOfSight = needsLineOfSight
+		this.maxUsesPerTurn = maxUses > 0 ? maxUses : 99
+		// effect = [type, min value, max value, turns, targets, modifiers]
+		for (var effect in effects) {
+			var averageValue = (effect[1] + effect[2]) / 2
+			var turns = effect[3] > 1 ? effect[3] : 1
+			var effectType = effect[0]
+			if (effectType == EFFECT_DAMAGE) this.damage += averageValue
+			else if (effectType == EFFECT_POISON) this.poison += averageValue * turns
+			else if (effectType == EFFECT_HEAL) this.heal += averageValue * turns
+			else if (effectType == EFFECT_ABSOLUTE_SHIELD) this.absoluteShield += averageValue
+			else if (effectType == EFFECT_RELATIVE_SHIELD) this.relativeShield += averageValue
+			else if (effectType == EFFECT_RAW_BUFF_STRENGTH || effectType == EFFECT_BUFF_STRENGTH) this.strengthBuff += averageValue
+			else if (effectType == EFFECT_RAW_BUFF_TP || effectType == EFFECT_BUFF_TP) this.tpBuff += averageValue
+			else if (effectType == EFFECT_SHACKLE_TP) this.tpShackle += averageValue
+			else if (effectType == EFFECT_TELEPORT) { this.isTeleport = true; continue }
 			else continue
-			if (type != EFFECT_DAMAGE && type != EFFECT_POISON && turns > this.buffTurns) this.buffTurns = turns
+			if (effectType != EFFECT_DAMAGE && effectType != EFFECT_POISON && turns > this.buffDuration) this.buffDuration = turns
 		}
 	}
 
-	/** Every weapon and chip of entity `owner`, each as its own Item. */
-	static arsenal(owner) {
+	/** Every weapon and chip of entity `ownerId`, each as its own Item. */
+	static allItemsOf(ownerId) {
 		var items = []
-		for (var w in getWeapons(owner)) push(items, new Weapon(w))
-		for (var c in getChips(owner)) push(items, new Chip(c, owner))
-		for (var i = 0; i < count(items); i++) items[i].index = i
+		for (var weaponId in getWeapons(ownerId)) push(items, new Weapon(weaponId))
+		for (var chipId in getChips(ownerId)) push(items, new Chip(chipId, ownerId))
+		for (var index = 0; index < count(items); index++) items[index].index = index
 		return items
 	}
 
 	isOffensive() { return this.damage > 0 || this.poison > 0 }
-	isSupport() { return this.heal > 0 || this.shieldAbs > 0 || this.shieldRel > 0 }
-	isBuff() { return this.buffStr > 0 || this.buffTp > 0 }
-	isDebuff() { return this.shackleTp > 0 }
+	isSupport() { return this.heal > 0 || this.absoluteShield > 0 || this.relativeShield > 0 }
+	isBuff() { return this.strengthBuff > 0 || this.tpBuff > 0 }
+	isShackle() { return this.tpShackle > 0 }
 
 	/** Usable on the owner's next action turn (cooldown). Overridden by Chip. */
-	ready() { return true }
+	isReady() { return true }
 
 	/** Re-read the cooldown once per turn. Overridden by Chip. */
-	refresh(nextTurn) {}
+	refreshCooldown(forOwnerNextTurn) {}
 
 	/** Fire on an entity. Overridden by Weapon and Chip. */
-	use(entity) { return USE_FAILED }
+	useOnEntity(entityId) { return USE_FAILED }
 
 	/** Fire on a cell (teleport). Overridden by Chip. */
-	useOn(cell) { return USE_FAILED }
+	useOnCell(cell) { return USE_FAILED }
 
 	/**
 	 * Recoded canUseWeaponOnCell/canUseChipOnCell for an arbitrary origin
-	 * cell: range and launch type are pure arithmetic, LOS is the only
-	 * native call left (31 ops) and comes last.
+	 * cell: range and launch type are pure arithmetic, line of sight is the
+	 * only native call left (31 ops) and comes last.
 	 */
-	canHit(from, target) {
-		return this.inShape(from, target) && (!this.los || lineOfSight(from, target))
+	canHit(fromCell, targetCell) {
+		return this.isInRangeAndShape(fromCell, targetCell) && (!this.needsLineOfSight || lineOfSight(fromCell, targetCell))
 	}
 
 	/** Range + launch type only: pure arithmetic, no native call. */
-	inShape(from, target) {
-		var d = Grid.dist(from, target)
-		return d >= this.minRange && d <= this.maxRange && Grid.launchOk(this.launch, from, target)
+	isInRangeAndShape(fromCell, targetCell) {
+		var distance = Grid.distance(fromCell, targetCell)
+		return distance >= this.minRange && distance <= this.maxRange
+			&& Grid.matchesLaunchType(this.launchType, fromCell, targetCell)
 	}
 
-	/** Expected damage of one use from `att` on `target` (both refreshed this turn). */
-	damageOn(att, target) {
-		var dmg = 0
+	/** Expected damage of one use from `attacker` on `target` (both refreshed this turn). */
+	expectedDamage(attacker, target) {
+		var directDamage = 0
 		if (this.damage > 0) {
-			dmg = this.damage * att.strMult * (1 - target.shieldRel / 100) - target.shieldAbs
-			if (dmg < 0) dmg = 0
+			directDamage = this.damage * attacker.strengthMultiplier * (1 - target.relativeShield / 100) - target.absoluteShield
+			if (directDamage < 0) directDamage = 0
 		}
 		// Poison ignores shields; it lands over several turns, all counted
-		return dmg + this.poison * att.magMult
+		return directDamage + this.poison * attacker.magicMultiplier
 	}
 }
 
@@ -119,42 +121,42 @@ class Weapon extends Item {
 		this.isWeapon = true
 	}
 
-	use(entity) { return useWeapon(entity) }
+	useOnEntity(entityId) { return useWeapon(entityId) }
 }
 
 class Chip extends Item {
 	cooldown
-	owner
-	readyCache = true
+	ownerId
+	readyThisTurn = true
 
-	constructor(id, owner) {
+	constructor(id, ownerId) {
 		super(id, getChipCost(id), getChipMinRange(id), getChipMaxRange(id),
 			getChipLaunchType(id), chipNeedLos(id), getChipMaxUses(id), getChipEffects(id))
-		this.owner = owner
+		this.ownerId = ownerId
 		this.cooldown = getChipCooldown(id)
-		if (this.cooldown != 0) this.uses = 1
-		this.once = this.cooldown < 0
+		if (this.cooldown != 0) this.maxUsesPerTurn = 1
+		this.oncePerFight = this.cooldown < 0
 	}
 
 	/**
-	 * Called once per turn so that ready() is a field read. For an enemy (`nextTurn`), its
-	 * cooldowns drop by one when its turn starts.
+	 * Called once per turn so that isReady() is a field read. For an enemy
+	 * (`forOwnerNextTurn`), its cooldowns drop by one when its turn starts.
 	 */
-	refresh(nextTurn) {
-		this.readyCache = this.cooldown == 0 || getCooldown(this.id, this.owner) <= (nextTurn ? 1 : 0)
+	refreshCooldown(forOwnerNextTurn) {
+		this.readyThisTurn = this.cooldown == 0 || getCooldown(this.id, this.ownerId) <= (forOwnerNextTurn ? 1 : 0)
 	}
 
-	ready() { return this.readyCache }
+	isReady() { return this.readyThisTurn }
 
-	use(entity) {
-		var r = useChip(this.id, entity)
-		if (r > 0 && this.cooldown != 0) this.readyCache = false
-		return r
+	useOnEntity(entityId) {
+		var result = useChip(this.id, entityId)
+		if (result > 0 && this.cooldown != 0) this.readyThisTurn = false
+		return result
 	}
 
-	useOn(cell) {
-		var r = useChipOnCell(this.id, cell)
-		if (r > 0 && this.cooldown != 0) this.readyCache = false
-		return r
+	useOnCell(cell) {
+		var result = useChipOnCell(this.id, cell)
+		if (result > 0 && this.cooldown != 0) this.readyThisTurn = false
+		return result
 	}
 }
