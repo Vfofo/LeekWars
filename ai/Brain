@@ -894,6 +894,20 @@ class Brain {
 						stepFired[laterIndex] = true
 					}
 				}
+				// A later step with the weapon in hand that can be fired from here goes before a weapon swap:
+				// the plan counts one swap per other weapon, not a swap back
+				var stepItem = usesByGroup[step.groupIndex][0]
+				if (stepItem.isWeapon && stepItem.id != me.equippedWeaponId && !stepItem.hasVulnerability()) {
+					for (var laterIndex = stepIndex + 1; laterIndex < stepCount; laterIndex++) {
+						var laterStep = steps[laterIndex]
+						var laterUses = usesByGroup[laterStep.groupIndex]
+						if (!stepFired[laterIndex] && laterUses[0].id == me.equippedWeaponId && laterUses[0].isWeapon && !laterUses[0].isDisplacement
+							&& laterStep.jumpFromCell == -1 && laterUses[0].canHit(me.cell, laterUses[1].cell)) {
+							this.fireUses(laterUses)
+							stepFired[laterIndex] = true
+						}
+					}
+				}
 				this.fireUses(usesByGroup[step.groupIndex])
 			}
 		}
