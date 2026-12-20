@@ -92,6 +92,40 @@ class Grid {
 		return cells
 	}
 
+	/**
+	 * Displacement (repel, push, attract): the last free cell reached from `fromCell` in at most
+	 * `maxSteps` steps of (stepX, stepY), stopping before the first cell that is off the map, an
+	 * obstacle, blocked or `occupiedCell` (the caster's cell). `fromCell` itself if none is free.
+	 */
+	static slide(fromCell, stepX, stepY, maxSteps, occupiedCell) {
+		var cell = fromCell
+		var x = Grid.CELL_X[fromCell]
+		var y = Grid.CELL_Y[fromCell]
+		var blockStamp = Grid.currentBlockStamp
+		for (var step = 0; step < maxSteps; step++) {
+			x += stepX
+			y += stepY
+			var key = Grid.coordinatesKey(x, y)
+			if (!mapContainsKey(Grid.CELL_BY_COORDINATES, key)) break
+			var nextCell = Grid.CELL_BY_COORDINATES[key]
+			if (Grid.IS_OBSTACLE[nextCell] || Grid.BLOCKED_STAMP[nextCell] == blockStamp || nextCell == occupiedCell) break
+			cell = nextCell
+		}
+		return cell
+	}
+
+	/** Sign of the x step from `fromCell` toward `toCell` (-1, 0 or 1). */
+	static stepX(fromCell, toCell) {
+		var difference = Grid.CELL_X[toCell] - Grid.CELL_X[fromCell]
+		return difference > 0 ? 1 : (difference < 0 ? -1 : 0)
+	}
+
+	/** Sign of the y step from `fromCell` toward `toCell` (-1, 0 or 1). */
+	static stepY(fromCell, toCell) {
+		var difference = Grid.CELL_Y[toCell] - Grid.CELL_Y[fromCell]
+		return difference > 0 ? 1 : (difference < 0 ? -1 : 0)
+	}
+
 	/** Manhattan distance, recoded (getCellDistance = 15 ops). */
 	static distance(cellA, cellB) {
 		return abs(Grid.CELL_X[cellA] - Grid.CELL_X[cellB]) + abs(Grid.CELL_Y[cellA] - Grid.CELL_Y[cellB])

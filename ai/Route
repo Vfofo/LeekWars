@@ -10,6 +10,9 @@
  * no MP, no line of sight). Walks are exact searches on the map with the entities' cells
  * blocked (multi-source breadth-first search by MP buckets).
  *
+ * A displacement action (repel, push, attract) moves its enemy, so it must be the last one fired
+ * on that enemy: a group cannot be fired after a displacement group of the same enemy.
+ *
  * Everything is cached for the turn, so action sets share the routes of their subsets.
  */
 include("Grid")
@@ -49,6 +52,8 @@ class Route {
 	movementPoints
 	jumpChip                     // teleport Item usable this turn, or null
 	fireCellGroups = []          // group index -> map cell -> true
+	groupEnemyIndex = []         // group index -> index of the enemy it is fired on
+	displacementGroupsByEnemy = [:]  // enemy index -> mask of its displacement groups
 	fireCellsCache = [:]         // groupMask * 2 + jumpUsed -> map cell -> RouteEntry
 	reachableCellsCache = [:]    // groupMask * 2 + jumpUsed -> map cell -> RouteEntry
 
@@ -60,10 +65,19 @@ class Route {
 		this.fireCellsCache[1] = [:]
 	}
 
-	/** Register a fire-cell group (map cell -> true) and return its index (its bit is 1 << index). */
-	addFireCellGroup(cells) {
+	/**
+	 * Register a fire-cell group (map cell -> true) of an action on enemy `enemyIndex` and return
+	 * its index (its bit is 1 << index).
+	 */
+	addFireCellGroup(cells, enemyIndex, isDisplacement) {
+		var groupIndex = count(this.fireCellGroups)
 		push(this.fireCellGroups, cells)
-		return count(this.fireCellGroups) - 1
+		push(this.groupEnemyIndex, enemyIndex)
+		if (isDisplacement) {
+			var mask = mapContainsKey(this.displacementGroupsByEnemy, enemyIndex) ? this.displacementGroupsByEnemy[enemyIndex] : 0
+			this.displacementGroupsByEnemy[enemyIndex] = mask | (1 << groupIndex)
+		}
+		return groupIndex
 	}
 
 	/** Cells where the last group of `groupMask` is fired (see class comment). */
@@ -74,6 +88,10 @@ class Route {
 		for (var groupIndex = 0; groupIndex < count(this.fireCellGroups); groupIndex++) {
 			var groupBit = 1 << groupIndex
 			if ((groupMask & groupBit) == 0) continue
+			// Not after a displacement of the same enemy (fired before it, in groupMask ^ groupBit)
+			var enemyIndex = this.groupEnemyIndex[groupIndex]
+			if (mapContainsKey(this.displacementGroupsByEnemy, enemyIndex)
+				&& ((groupMask ^ groupBit) & this.displacementGroupsByEnemy[enemyIndex]) != 0) continue
 			var reachableBefore = this.cellsReachableAfter(groupMask ^ groupBit, jumpUsed)
 			for (var cell : var inGroup in this.fireCellGroups[groupIndex]) {
 				if (!mapContainsKey(reachableBefore, cell)) continue
