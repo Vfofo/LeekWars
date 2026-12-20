@@ -31,7 +31,9 @@ sh test/run.sh "C:/Dev/LeekWars/Sources for Claude/leek-wars-generator" [opponen
 
 `[scenario]` is a fight file of `test/`: `1v1.json` (default), `mirror.json` (same level, stats and items on both
 sides, with vulnerability, nova, life damage and steal life items), `mirror_1v2.json` (the same against Expert + Basic),
-`mirror_movement.json` / `mirror_movement_1v2.json` (MP buffs, MP shackles, repel, push, attract, with 200 magic).
+`mirror_movement.json` / `mirror_movement_1v2.json` (MP buffs, MP shackles, repel, push, attract, with 200 magic),
+`mirror_stats.json` / `mirror_stats_1v2.json` (stat buffs, stat shackles, damage return, vitality, j_laser, sword,
+enhanced lightninger, destroyer).
 The summary also compares what the AI predicted for its own actions with what happened (hits, max life lost, its own
 life change, MP taken by shackles, enemies' landing cells) and shows the most operations used in one turn.
 
@@ -42,10 +44,20 @@ opponent written for these tests: the site's Expert bot is server-side and not p
 
 ## Effect types handled
 
-Damage, life damage, poison, nova damage, vulnerability, absolute vulnerability, steal life, heal, absolute and
-relative shields, strength, TP and MP buffs (relative ones scale with science, raw ones do not), TP and MP shackles,
-repel, push, attract (the enemy's answer is simulated from its landing cell; a displacement is the last action fired
-on its enemy), teleport.
-Effects marked "on caster" (for example the damage Dark Katana deals its wielder) count against the caster.
-Expected critical hits (agility / 1000 chance, x1.3) and erosion (5 % of damage, 10 % of poison taken from max life)
-are part of the estimates. Every other effect type is ignored for now.
+- Damage: damage, life damage, poison, aftereffect, nova damage, vulnerability, absolute vulnerability, steal life.
+- Healing and protection: heal, raw heal, vitality, nova vitality, absolute and relative shields (scaled and raw),
+  steal absolute shield.
+- Stat buffs, one generic reader per stat: strength, agility, wisdom, resistance, magic, science, power, TP, MP and
+  damage return. Relative buffs scale with science, damage return with agility, raw buffs with nothing (all with
+  critical hits). A buff is cast when what it adds over its duration (damage, life steal, heals, shields, damage
+  returned, computed by rebuilding the caster's multipliers) beats the TP it costs.
+- Shackles: TP, MP, strength, agility, wisdom and magic (scaled by magic), raw strength. They lower the enemy's next
+  turn: fewer TP and MP, less direct damage, fewer critical hits, less life steal.
+- Displacement: repel, push, attract (the enemy's answer is simulated from its landing cell; a displacement is the
+  last action fired on its enemy), and teleport.
+
+Effects marked "on caster" (for example the damage Dark Katana deals its wielder, or the shield the j_laser gives)
+count for the caster. An effect whose target flags cannot reach the entity the item is fired at (summons only,
+allies only) is ignored: the AI has no summons and no allies yet. Expected critical hits (agility / 1000 chance, x1.3)
+and erosion (5 % of damage, 10 % of poison, +10 % on a critical hit) are part of the estimates. Not handled yet:
+debuffs and antidote (cleansing), summons, resurrect, kill, permutation, propagation, states.

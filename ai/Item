@@ -8,12 +8,28 @@
  * Effects are read by one generic method, readEffect(), which hands each effect to the reader of
  * its type (Item.EFFECT_READERS: effect type -> function, one map lookup instead of a chain of
  * tests). A type with no reader is ignored. To handle a new type, add a reader method and its
- * line in EFFECT_READERS.
+ * line in EFFECT_READERS. An effect that cannot reach the entity the item is fired at (its
+ * target flags) is skipped first: see effectReachesItsTarget().
  *
  * What one use does to a target is computed by one generic method too, evaluateUse(), which
  * fills a UseOutcome and only runs the parts the item has (flags set by the readers).
  */
 include("Grid")
+
+/** Indices of the stats buffs and shackles change (tables of Item and Fighter). */
+class Stat {
+	static STRENGTH = 0
+	static AGILITY = 1
+	static WISDOM = 2
+	static RESISTANCE = 3
+	static MAGIC = 4
+	static SCIENCE = 5
+	static POWER = 6
+	static TP = 7
+	static MP = 8
+	static DAMAGE_RETURN = 9     // its buff scales with the caster's agility, not its science
+	static COUNT = 10
+}
 
 /** What one use of an item does, filled by Item.evaluateUse(). Reused: no allocation per call. */
 class UseOutcome {
@@ -21,14 +37,20 @@ class UseOutcome {
 	directDamage = 0         // after the target's shields; the only damage life steal (wisdom) applies to
 	rawLifeDamage = 0        // damage from a share of the attacker's life, before shields
 	lifeDamage = 0           // after shields: no life steal on it
-	poisonDamage = 0         // one tick
+	poisonDamage = 0         // one tick (poison and aftereffect)
 	novaDamage = 0           // max life taken, before the cap (target's max life - life)
 	selfDamage = 0           // damage the attacker takes from its own item, after its shields
 	relativeVulnerability = 0    // relative shield the target loses, after the hit
 	absoluteVulnerability = 0    // absolute shield the target loses, after the hit
 	selfRelativeVulnerability = 0
+	selfHeal = 0             // raw heal on the attacker (before the cap at its max life)
+	selfAbsoluteShield = 0   // shields the attacker gets (steal absolute shield, raw relative shield)
+	selfRelativeShield = 0
 	tpShackle = 0            // TP taken from the target
 	mpShackle = 0            // MP taken from the target (rounded, like the game)
+	strengthShackle = 0      // stats taken from the target
+	agilityShackle = 0
+	wisdomShackle = 0
 
 	/** Damage the target loses in life within one turn: direct, life damage and one poison tick. */
 	lifeLoss() { return this.directDamage + this.lifeDamage + this.poisonDamage }
@@ -40,26 +62,54 @@ class Item {
 		EFFECT_DAMAGE: function(item, effect) { item.readDamage(effect) },
 		EFFECT_LIFE_DAMAGE: function(item, effect) { item.readLifeDamage(effect) },
 		EFFECT_POISON: function(item, effect) { item.readPoison(effect) },
+		EFFECT_AFTEREFFECT: function(item, effect) { item.readAftereffect(effect) },
 		EFFECT_NOVA_DAMAGE: function(item, effect) { item.readNovaDamage(effect) },
 		EFFECT_VULNERABILITY: function(item, effect) { item.readVulnerability(effect) },
 		EFFECT_ABSOLUTE_VULNERABILITY: function(item, effect) { item.readAbsoluteVulnerability(effect) },
 		EFFECT_STEAL_LIFE: function(item, effect) { item.readStealLife(effect) },
 		EFFECT_HEAL: function(item, effect) { item.readHeal(effect) },
+		EFFECT_RAW_HEAL: function(item, effect) { item.readRawHeal(effect) },
+		EFFECT_BOOST_MAX_LIFE: function(item, effect) { item.readVitality(effect) },
+		EFFECT_NOVA_VITALITY: function(item, effect) { item.readNovaVitality(effect) },
 		EFFECT_ABSOLUTE_SHIELD: function(item, effect) { item.readAbsoluteShield(effect) },
 		EFFECT_RELATIVE_SHIELD: function(item, effect) { item.readRelativeShield(effect) },
-		EFFECT_BUFF_STRENGTH: function(item, effect) { item.readStrengthBuff(effect) },
-		EFFECT_RAW_BUFF_STRENGTH: function(item, effect) { item.readRawStrengthBuff(effect) },
-		EFFECT_BUFF_TP: function(item, effect) { item.readTpBuff(effect) },
-		EFFECT_RAW_BUFF_TP: function(item, effect) { item.readRawTpBuff(effect) },
-		EFFECT_SHACKLE_TP: function(item, effect) { item.readTpShackle(effect) },
-		EFFECT_SHACKLE_MP: function(item, effect) { item.readMpShackle(effect) },
-		EFFECT_BUFF_MP: function(item, effect) { item.readMpBuff(effect) },
-		EFFECT_RAW_BUFF_MP: function(item, effect) { item.readRawMpBuff(effect) },
+		EFFECT_RAW_ABSOLUTE_SHIELD: function(item, effect) { item.readRawAbsoluteShield(effect) },
+		EFFECT_RAW_RELATIVE_SHIELD: function(item, effect) { item.readRawRelativeShield(effect) },
+		EFFECT_STEAL_ABSOLUTE_SHIELD: function(item, effect) { item.readStealAbsoluteShield(effect) },
+		EFFECT_BUFF_STRENGTH: function(item, effect) { item.readStatBuff(effect, Stat.STRENGTH, true) },
+		EFFECT_BUFF_AGILITY: function(item, effect) { item.readStatBuff(effect, Stat.AGILITY, true) },
+		EFFECT_BUFF_WISDOM: function(item, effect) { item.readStatBuff(effect, Stat.WISDOM, true) },
+		EFFECT_BUFF_RESISTANCE: function(item, effect) { item.readStatBuff(effect, Stat.RESISTANCE, true) },
+		EFFECT_BUFF_TP: function(item, effect) { item.readStatBuff(effect, Stat.TP, true) },
+		EFFECT_BUFF_MP: function(item, effect) { item.readStatBuff(effect, Stat.MP, true) },
+		EFFECT_DAMAGE_RETURN: function(item, effect) { item.readStatBuff(effect, Stat.DAMAGE_RETURN, true) },
+		EFFECT_RAW_BUFF_STRENGTH: function(item, effect) { item.readStatBuff(effect, Stat.STRENGTH, false) },
+		EFFECT_RAW_BUFF_AGILITY: function(item, effect) { item.readStatBuff(effect, Stat.AGILITY, false) },
+		EFFECT_RAW_BUFF_WISDOM: function(item, effect) { item.readStatBuff(effect, Stat.WISDOM, false) },
+		EFFECT_RAW_BUFF_RESISTANCE: function(item, effect) { item.readStatBuff(effect, Stat.RESISTANCE, false) },
+		EFFECT_RAW_BUFF_MAGIC: function(item, effect) { item.readStatBuff(effect, Stat.MAGIC, false) },
+		EFFECT_RAW_BUFF_SCIENCE: function(item, effect) { item.readStatBuff(effect, Stat.SCIENCE, false) },
+		EFFECT_RAW_BUFF_POWER: function(item, effect) { item.readStatBuff(effect, Stat.POWER, false) },
+		EFFECT_RAW_BUFF_TP: function(item, effect) { item.readStatBuff(effect, Stat.TP, false) },
+		EFFECT_RAW_BUFF_MP: function(item, effect) { item.readStatBuff(effect, Stat.MP, false) },
+		EFFECT_SHACKLE_STRENGTH: function(item, effect) { item.readStatShackle(effect, Stat.STRENGTH, true) },
+		EFFECT_SHACKLE_AGILITY: function(item, effect) { item.readStatShackle(effect, Stat.AGILITY, true) },
+		EFFECT_SHACKLE_WISDOM: function(item, effect) { item.readStatShackle(effect, Stat.WISDOM, true) },
+		EFFECT_SHACKLE_MAGIC: function(item, effect) { item.readStatShackle(effect, Stat.MAGIC, true) },
+		EFFECT_SHACKLE_TP: function(item, effect) { item.readStatShackle(effect, Stat.TP, true) },
+		EFFECT_SHACKLE_MP: function(item, effect) { item.readStatShackle(effect, Stat.MP, true) },
+		EFFECT_RAW_SHACKLE_STRENGTH: function(item, effect) { item.readStatShackle(effect, Stat.STRENGTH, false) },
 		EFFECT_REPEL: function(item, effect) { item.readRepel(effect) },
 		EFFECT_PUSH: function(item, effect) { item.readPush(effect) },
 		EFFECT_ATTRACT: function(item, effect) { item.readAttract(effect) },
 		EFFECT_TELEPORT: function(item, effect) { item.readTeleport(effect) }
 	]
+	// Effect types that harm their target: an item with one of them on enemies is fired at an enemy
+	static HARMFUL_EFFECT_TYPES = [EFFECT_DAMAGE: true, EFFECT_LIFE_DAMAGE: true, EFFECT_POISON: true,
+		EFFECT_AFTEREFFECT: true, EFFECT_NOVA_DAMAGE: true, EFFECT_VULNERABILITY: true, EFFECT_ABSOLUTE_VULNERABILITY: true,
+		EFFECT_SHACKLE_STRENGTH: true, EFFECT_SHACKLE_AGILITY: true, EFFECT_SHACKLE_WISDOM: true, EFFECT_SHACKLE_MAGIC: true,
+		EFFECT_SHACKLE_TP: true, EFFECT_SHACKLE_MP: true, EFFECT_RAW_SHACKLE_STRENGTH: true,
+		EFFECT_REPEL: true, EFFECT_PUSH: true, EFFECT_ATTRACT: true, EFFECT_KILL: true]
 
 	id
 	index                   // position in its owner's item list, used as a bit in item masks
@@ -71,6 +121,7 @@ class Item {
 	maxUsesPerTurn          // large number when unlimited
 	isWeapon = false
 	oncePerFight = false    // chip cooldown -1
+	isFiredAtEnemy = false  // otherwise cast on its owner (buffs, heals, shields) or on a cell (teleport)
 
 	// Average effect values (before the caster's stats), summed over the effects. Each item is
 	// counted for one turn: one tick of poison (it ticks at the start of each of the target's
@@ -80,31 +131,36 @@ class Item {
 	damage = 0              // x strength and power
 	lifeDamagePercent = 0   // % of the caster's life, x power
 	poisonPerTurn = 0       // x magic and power
+	aftereffectPerTurn = 0  // x science and critical hits: one tick, counted like poison
 	novaDamage = 0          // x science and power, capped by the target's max life - life
 	relativeVulnerability = 0    // not scaled by any stat
 	absoluteVulnerability = 0
-	tpShackle = 0           // x magic (not power)
-	mpShackle = 0           // x magic (not power)
+	statShackle = []        // per Stat: x magic (at least 0) and critical hits, not power
+	rawStatShackle = []     // per Stat: x critical hits only
+	hasStatShackle = false  // strength, agility, wisdom or magic
 	// Displacement of the target, in a straight line (see Grid.slide); the item is then fired last on it
 	repelDistance = 0       // EFFECT_REPEL: cells away from the caster
 	pushesTarget = false    // EFFECT_PUSH: slides it away from the caster, onto the aimed cell
 	attractsTarget = false  // EFFECT_ATTRACT: slides it toward the caster, onto the aimed cell
 	isDisplacement = false
-	// On the caster (MODIFIER_ON_CASTER)
+	// On the caster (MODIFIER_ON_CASTER) of an item fired at an enemy
 	selfDamage = 0
 	selfLifeDamagePercent = 0
 	selfRelativeVulnerability = 0
 	stealsLifeFrom = 0      // effect type whose dealt value heals the caster (EFFECT_STEAL_LIFE), 0 if none
-	// Support and buffs (cast on the caster)
-	heal = 0
-	absoluteShield = 0
+	// On the item's owner: what a support item gives when cast on itself, or what an item fired at
+	// an enemy gives its caster (MODIFIER_ON_CASTER). Same fields, evaluateUse() reads the latter
+	heal = 0                // x wisdom and critical hits
+	healIsOverTime = false  // its heal ticks at the start of the target's turns (vaccine), not at once
+	rawHeal = 0             // x critical hits
+	vitality = 0            // max life and life, x wisdom and critical hits
+	novaVitality = 0        // max life only, x science and critical hits
+	absoluteShield = 0      // x resistance and critical hits
 	relativeShield = 0
-	strengthBuff = 0        // relative buff: x the caster's science
-	rawStrengthBuff = 0     // raw buff: not scaled
-	tpBuff = 0
-	rawTpBuff = 0
-	mpBuff = 0              // relative: x the caster's science
-	rawMpBuff = 0
+	rawAbsoluteShield = 0   // x critical hits (steal absolute shield: the value its previous effect dealt)
+	rawRelativeShield = 0
+	relativeStatBuff = []   // per Stat: x science and critical hits (damage return: x agility)
+	rawStatBuff = []        // per Stat: x critical hits
 	buffDuration = 1        // how many turns the buffs last
 	isTeleport = false
 
@@ -113,6 +169,7 @@ class Item {
 	hasSelfEffects = false
 
 	lastEffectType = 0      // type of the effect read before the current one (steal life)
+	lastEffectValue = 0     // and its average value (steal absolute shield)
 
 	// Per-turn scratch of Tactics: what one use does to the current target, and value per TP
 	damagePerUse = 0            // life the target loses
@@ -133,6 +190,16 @@ class Item {
 		this.launchType = launchType
 		this.needsLineOfSight = needsLineOfSight
 		this.maxUsesPerTurn = maxUses > 0 ? maxUses : 99
+		fill(this.statShackle, 0, Stat.COUNT)
+		fill(this.rawStatShackle, 0, Stat.COUNT)
+		fill(this.relativeStatBuff, 0, Stat.COUNT)
+		fill(this.rawStatBuff, 0, Stat.COUNT)
+		for (var effect in effects) {
+			if (!Item.isOnCaster(effect) && (effect[4] & EFFECT_TARGET_ENEMIES) != 0 && mapContainsKey(Item.HARMFUL_EFFECT_TYPES, effect[0])) {
+				this.isFiredAtEnemy = true
+			}
+			if (effect[0] == EFFECT_TELEPORT) this.isTeleport = true
+		}
 		for (var effect in effects) this.readEffect(effect)
 	}
 
@@ -140,8 +207,22 @@ class Item {
 	readEffect(effect) {
 		if ((effect[5] & EFFECT_MODIFIER_STACKABLE) != 0) this.isStackable = true
 		var reader = Item.EFFECT_READERS[effect[0]]
-		if (reader != null) reader(this, effect)
+		if (reader != null && this.effectReachesItsTarget(effect)) reader(this, effect)
 		this.lastEffectType = effect[0]
+		this.lastEffectValue = Item.averageValue(effect)
+	}
+
+	/**
+	 * Game rule (Attack.filterTarget): an effect only lands on the entities its target flags
+	 * allow. The AI fires an item either at an enemy or at itself, and has no summons, so an
+	 * effect counts if it is on the caster, or if its flags allow non-summons and the entity
+	 * the item is fired at (an enemy, or the caster itself).
+	 */
+	effectReachesItsTarget(effect) {
+		if (Item.isOnCaster(effect)) return true
+		var targets = effect[4]
+		return (targets & EFFECT_TARGET_NON_SUMMONS) != 0
+			&& (targets & (this.isFiredAtEnemy ? EFFECT_TARGET_ENEMIES : EFFECT_TARGET_CASTER)) != 0
 	}
 
 	// --- One reader per effect type ---
@@ -151,6 +232,18 @@ class Item {
 
 	/** Buffs, shields and heals over time last `turns` turns. */
 	extendBuffDuration(effect) { if (effect[3] > this.buffDuration) this.buffDuration = effect[3] }
+
+	/**
+	 * A beneficial effect counts only when it lands on the item's owner: an item cast on itself,
+	 * or the caster part (MODIFIER_ON_CASTER) of an item fired at an enemy, which evaluateUse()
+	 * then reads. On an enemy it would help it: ignored.
+	 */
+	landsOnOwner(effect) {
+		if (!this.isFiredAtEnemy) return true
+		if (!Item.isOnCaster(effect)) return false
+		this.hasSelfEffects = true
+		return true
+	}
 
 	readDamage(effect) {
 		if (Item.isOnCaster(effect)) {
@@ -174,6 +267,8 @@ class Item {
 
 	readPoison(effect) { this.poisonPerTurn += Item.averageValue(effect) }
 
+	readAftereffect(effect) { if (this.isFiredAtEnemy) this.aftereffectPerTurn += Item.averageValue(effect) }
+
 	readNovaDamage(effect) { this.novaDamage += Item.averageValue(effect) }
 
 	readVulnerability(effect) {
@@ -191,57 +286,64 @@ class Item {
 	}
 
 	readHeal(effect) {
+		if (!this.landsOnOwner(effect)) return null
 		this.heal += Item.averageValue(effect)
+		if (effect[3] > 0) this.healIsOverTime = true
 		this.extendBuffDuration(effect)
 	}
 
+	readRawHeal(effect) { if (this.landsOnOwner(effect)) this.rawHeal += Item.averageValue(effect) }
+
+	readVitality(effect) { if (this.landsOnOwner(effect) && !this.isTeleport) this.vitality += Item.averageValue(effect) }
+
+	readNovaVitality(effect) { if (this.landsOnOwner(effect)) this.novaVitality += Item.averageValue(effect) }
+
 	readAbsoluteShield(effect) {
+		if (!this.landsOnOwner(effect)) return null
 		this.absoluteShield += Item.averageValue(effect)
 		this.extendBuffDuration(effect)
 	}
 
 	readRelativeShield(effect) {
+		if (!this.landsOnOwner(effect)) return null
 		this.relativeShield += Item.averageValue(effect)
 		this.extendBuffDuration(effect)
 	}
 
-	readStrengthBuff(effect) {
-		this.strengthBuff += Item.averageValue(effect)
+	readRawAbsoluteShield(effect) {
+		if (!this.landsOnOwner(effect)) return null
+		this.rawAbsoluteShield += Item.averageValue(effect)
 		this.extendBuffDuration(effect)
 	}
 
-	readRawStrengthBuff(effect) {
-		this.rawStrengthBuff += Item.averageValue(effect)
+	readRawRelativeShield(effect) {
+		if (!this.landsOnOwner(effect)) return null
+		this.rawRelativeShield += Item.averageValue(effect)
 		this.extendBuffDuration(effect)
 	}
 
-	readTpBuff(effect) {
-		this.tpBuff += Item.averageValue(effect)
+	/** The caster gains, as absolute shield, the value its previous effect dealt (one target). */
+	readStealAbsoluteShield(effect) {
+		if (!this.landsOnOwner(effect)) return null
+		this.rawAbsoluteShield += this.lastEffectValue
 		this.extendBuffDuration(effect)
 	}
 
-	readRawTpBuff(effect) {
-		this.rawTpBuff += Item.averageValue(effect)
+	/** Every stat buff: `isRelative` ones scale with the caster's science (damage return: agility). */
+	readStatBuff(effect, stat, isRelative) {
+		// The teleport chips' own agility buff on the caster comes with the jump: not a buff to cast
+		if (this.isFiredAtEnemy || this.isTeleport) return null
+		if (isRelative) this.relativeStatBuff[stat] += Item.averageValue(effect)
+		else this.rawStatBuff[stat] += Item.averageValue(effect)
 		this.extendBuffDuration(effect)
 	}
 
-	readTpShackle(effect) {
-		this.tpShackle += Item.averageValue(effect)
-		this.extendBuffDuration(effect)
-	}
-
-	readMpShackle(effect) {
-		this.mpShackle += Item.averageValue(effect)
-		this.extendBuffDuration(effect)
-	}
-
-	readMpBuff(effect) {
-		this.mpBuff += Item.averageValue(effect)
-		this.extendBuffDuration(effect)
-	}
-
-	readRawMpBuff(effect) {
-		this.rawMpBuff += Item.averageValue(effect)
+	/** Every stat shackle on the target: `isScaled` ones scale with the caster's magic. */
+	readStatShackle(effect, stat, isScaled) {
+		if (!this.isFiredAtEnemy || Item.isOnCaster(effect)) return null
+		if (isScaled) this.statShackle[stat] += Item.averageValue(effect)
+		else this.rawStatShackle[stat] += Item.averageValue(effect)
+		if (stat != Stat.TP && stat != Stat.MP) this.hasStatShackle = true
 		this.extendBuffDuration(effect)
 	}
 
@@ -272,23 +374,40 @@ class Item {
 	}
 
 	isOffensive() {
-		return this.hasTargetDamage || this.poisonPerTurn > 0 || this.novaDamage > 0
+		return this.hasTargetDamage || this.poisonPerTurn > 0 || this.aftereffectPerTurn > 0 || this.novaDamage > 0
 			|| this.relativeVulnerability > 0 || this.absoluteVulnerability > 0
 	}
-	isSupport() { return this.heal > 0 || this.absoluteShield > 0 || this.relativeShield > 0 }
-	isBuff() { return this.strengthBuff > 0 || this.rawStrengthBuff > 0 || this.tpBuff > 0 || this.rawTpBuff > 0 }
-	isShackle() { return this.tpShackle > 0 || this.mpShackle > 0 }
-	isMpBuff() { return this.mpBuff > 0 || this.rawMpBuff > 0 }
+	isSupport() {
+		return !this.isFiredAtEnemy && (this.heal > 0 || this.rawHeal > 0 || this.vitality > 0 || this.novaVitality > 0
+			|| this.absoluteShield > 0 || this.relativeShield > 0 || this.rawAbsoluteShield > 0 || this.rawRelativeShield > 0)
+	}
+	/** A stat buff to cast on itself, MP apart (castMpBuffIfWorthIt plans those). */
+	isBuff() {
+		for (var stat = 0; stat < Stat.COUNT; stat++) {
+			if (stat != Stat.MP && (this.relativeStatBuff[stat] > 0 || this.rawStatBuff[stat] > 0)) return true
+		}
+		return false
+	}
+	isShackle() { return this.statShackle[Stat.TP] > 0 || this.statShackle[Stat.MP] > 0 || this.hasStatShackle }
+	isMpBuff() { return this.relativeStatBuff[Stat.MP] > 0 || this.rawStatBuff[Stat.MP] > 0 }
 	hasVulnerability() { return this.relativeVulnerability > 0 || this.absoluteVulnerability > 0 }
 
-	/** Strength the caster gains: a relative buff scales with its science, a raw one does not. */
-	strengthGained(caster) { return this.strengthBuff * caster.scienceMultiplier + this.rawStrengthBuff }
+	/**
+	 * How much of `stat` the caster gains: a relative buff scales with its science (damage
+	 * return: its agility), a raw one does not; both with critical hits.
+	 */
+	statGained(caster, stat) {
+		var scaling = stat == Stat.DAMAGE_RETURN ? caster.damageReturnBuffMultiplier : caster.buffMultiplier
+		return this.relativeStatBuff[stat] * scaling + this.rawStatBuff[stat] * caster.criticalMultiplier
+	}
 
-	/** TP the caster gains (same rule). */
-	tpGained(caster) { return this.tpBuff * caster.scienceMultiplier + this.rawTpBuff }
+	/** MP the caster gains (the game rounds it). */
+	mpGained(caster) { return round(this.statGained(caster, Stat.MP)) }
 
-	/** MP the caster gains (same rule; the game rounds it). */
-	mpGained(caster) { return round(this.mpBuff * caster.scienceMultiplier + this.rawMpBuff) }
+	/** How much of `stat` one use takes from its target. */
+	statRemoved(attacker, stat) {
+		return this.statShackle[stat] * attacker.shackleMultiplier + this.rawStatShackle[stat] * attacker.criticalMultiplier
+	}
 
 	/** Usable on the owner's next action turn (cooldown). Overridden by Chip. */
 	isReady() { return true }
@@ -358,20 +477,35 @@ class Item {
 			outcome.rawLifeDamage = 0
 			outcome.lifeDamage = 0
 		}
-		outcome.poisonDamage = this.poisonPerTurn * attacker.magicMultiplier
+		outcome.poisonDamage = this.poisonPerTurn * attacker.magicMultiplier + this.aftereffectPerTurn * attacker.buffMultiplier
 		outcome.novaDamage = this.novaDamage * attacker.novaMultiplier
 		outcome.relativeVulnerability = this.relativeVulnerability
 		outcome.absoluteVulnerability = this.absoluteVulnerability
-		outcome.tpShackle = this.tpShackle * attacker.shackleMultiplier
-		outcome.mpShackle = round(this.mpShackle * attacker.shackleMultiplier)
+		outcome.tpShackle = this.statShackle[Stat.TP] * attacker.shackleMultiplier
+		outcome.mpShackle = round(this.statShackle[Stat.MP] * attacker.shackleMultiplier)
+		if (this.hasStatShackle) {
+			outcome.strengthShackle = this.statRemoved(attacker, Stat.STRENGTH)
+			outcome.agilityShackle = this.statRemoved(attacker, Stat.AGILITY)
+			outcome.wisdomShackle = this.statRemoved(attacker, Stat.WISDOM)
+		} else {
+			outcome.strengthShackle = 0
+			outcome.agilityShackle = 0
+			outcome.wisdomShackle = 0
+		}
 		if (this.hasSelfEffects) {
 			var selfRawDamage = this.selfDamage * attacker.strengthMultiplier
 				+ this.selfLifeDamagePercent * attacker.life * attacker.powerMultiplier / 100
 			outcome.selfDamage = selfRawDamage > 0 ? Item.shielded(selfRawDamage, attacker.relativeShield, attacker.absoluteShield) : 0
 			outcome.selfRelativeVulnerability = this.selfRelativeVulnerability
+			outcome.selfHeal = this.heal * attacker.healMultiplier + this.rawHeal * attacker.criticalMultiplier
+			outcome.selfAbsoluteShield = this.absoluteShield * attacker.shieldMultiplier + this.rawAbsoluteShield * attacker.criticalMultiplier
+			outcome.selfRelativeShield = this.relativeShield * attacker.shieldMultiplier + this.rawRelativeShield * attacker.criticalMultiplier
 		} else {
 			outcome.selfDamage = 0
 			outcome.selfRelativeVulnerability = 0
+			outcome.selfHeal = 0
+			outcome.selfAbsoluteShield = 0
+			outcome.selfRelativeShield = 0
 		}
 	}
 
