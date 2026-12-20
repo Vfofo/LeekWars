@@ -420,10 +420,11 @@ class Brain {
 						directDealt[enemyIndex] += direct
 						lifeDamageDealt[enemyIndex] += lifeDamage
 						if (item.stealsLifeFrom == EFFECT_DAMAGE) myStolenLife += direct
-						if (action.novaDamage > 0) {
-							var hitsSoFar = directDealt[enemyIndex] + lifeDamageDealt[enemyIndex]
+						var hitsSoFar = directDealt[enemyIndex] + lifeDamageDealt[enemyIndex]
+						// A killed enemy takes no nova damage (and gives no steal life)
+						if (action.novaDamage > 0 && hitsSoFar < enemy.life) {
 							var nova = min(action.novaDamage, max(0, enemy.totalLife - hitsSoFar * Brain.EROSION_DAMAGE
-								- novaDealt[enemyIndex] - max(0, enemy.life - hitsSoFar)))
+								- novaDealt[enemyIndex] - (enemy.life - hitsSoFar)))
 							novaDealt[enemyIndex] += nova
 							if (item.stealsLifeFrom == EFFECT_NOVA_DAMAGE) myStolenLife += nova
 						}
