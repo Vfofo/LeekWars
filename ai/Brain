@@ -635,8 +635,9 @@ class Brain {
 		lifeLost *= this.threatCalibration
 		if (mySelfAbsoluteShield > 0) lifeLost = max(0, lifeLost - mySelfAbsoluteShield * hitsTaken)
 		// Heals and shields with the TP left, best life saved per TP first
-		var lifeHealed = 0
-		var maxLifeGained = 0            // vitality
+		var lifeHealed = 0               // instant heals and vitality, during my turn
+		var healOverTime = 0             // ticks at the start of my next turn, after their attack
+		var maxLifeGained = 0            // vitality, nova vitality
 		var selfCareItems = []
 		var alreadyPicked = [:]
 		var picked = true
@@ -646,8 +647,7 @@ class Brain {
 			var bestLifeSavedPerTp = 0
 			for (var item in me.supportItems) {
 				if (mapContainsKey(alreadyPicked, item.index) || !item.isReady() || item.cost > tpLeft) continue
-				var saved = this.lifeSavedBy(item, lifeLost, hitsTaken, lifeHealed, maxLifeGained)
-				var lifeSaved = saved[0] + saved[1]
+				var lifeSaved = this.lifeSavedBy(item, lifeLost, hitsTaken, lifeHealed, healOverTime, maxLifeGained)[4]
 				// A once-per-fight item waits until all of it counts, unless I would not survive
 				if (item.oncePerFight && lifeSaved < item.heal * me.healMultiplier && me.life + lifeHealed > lifeLost) continue
 				if (lifeSaved / item.cost > bestLifeSavedPerTp) {
@@ -656,13 +656,14 @@ class Brain {
 				}
 			}
 			if (bestItem != null) {
-				var saved = this.lifeSavedBy(bestItem, lifeLost, hitsTaken, lifeHealed, maxLifeGained)
+				var saved = this.lifeSavedBy(bestItem, lifeLost, hitsTaken, lifeHealed, healOverTime, maxLifeGained)
 				alreadyPicked[bestItem.index] = true
 				push(selfCareItems, bestItem)
 				tpLeft -= bestItem.cost
 				lifeHealed += saved[0]
-				lifeLost -= saved[1]
-				maxLifeGained += saved[2]
+				healOverTime += saved[1]
+				lifeLost -= saved[2]
+				maxLifeGained += saved[3]
 				picked = true
 			}
 		}
@@ -690,8 +691,10 @@ class Brain {
 		var myLifeBeforeHeals = me.life - mySelfDamage - damageReturned - lifeLost
 		var myTotalLifeThen = me.totalLife + maxLifeGained - (mySelfDamage + damageReturned + lifeLost) * Fighter.EROSION_DAMAGE
 		myTotalLifeThen -= min(novaOnMe, myTotalLifeThen - max(0, myLifeBeforeHeals))
-		var myLifeThen = min(myTotalLifeThen, me.life + myLifeSteal + myStolenLife + lifeHealed + me.healOverTimeNextTurn)
-			- me.poisonNextTurn([:]) - lifeLost - damageReturned - mySelfDamage
+		// Instant gains are capped during my turn; heals over time tick after their attack, under my max life then
+		var myLifeAfterTheirAttack = min(myTotalLifeThen, me.life + myLifeSteal + myStolenLife + lifeHealed)
+			- lifeLost - damageReturned - mySelfDamage
+		var myLifeThen = min(myTotalLifeThen, myLifeAfterTheirAttack + healOverTime + me.healOverTimeNextTurn) - me.poisonNextTurn([:])
 		var lifeRatio
 		if (enemiesLifeThen <= 0) lifeRatio = Brain.OUTRIGHT + myLifeThen          // all killed: win
 		else if (myLifeThen <= 0) lifeRatio = -Brain.OUTRIGHT - enemiesLifeThen    // I die: lose
@@ -725,18 +728,34 @@ class Brain {
 	}
 
 	/**
-	 * Life one support item saves: [healed (heals not above max life, vitality fully), damage its
-	 * shields absorb, max life it adds (vitality, nova vitality)]. Game formulas: heals and
+	 * What one support item does up to the start of my next turn, after the items already picked
+	 * (instant heals `lifeHealed`, heals over time `healOverTime`, max life `maxLifeGained`):
+	 * [instant heal (within my max life, vitality fully), heal over time tick, damage its shields
+	 * absorb, max life it adds, life it saves in all]. A heal over time ticks after their attack,
+	 * so it fits under my max life after their damage. Max life only counts for the heals of my
+	 * next turn start that would not fit under my max life otherwise. Game formulas: heals and
 	 * vitality x wisdom, shields x resistance, raw effects x critical hits only.
 	 */
-	lifeSavedBy(item, lifeLost, hitsTaken, lifeHealed, maxLifeGained) {
+	lifeSavedBy(item, lifeLost, hitsTaken, lifeHealed, healOverTime, maxLifeGained) {
 		var me = this.me
 		var vitality = item.vitality * me.healMultiplier
 		var heal = item.heal * me.healMultiplier + item.rawHeal * me.criticalMultiplier
-		var healed = max(0, min(heal, me.totalLife + maxLifeGained - me.life - lifeHealed)) + vitality
-		var absorbed = (item.absoluteShield * me.shieldMultiplier + item.rawAbsoluteShield * me.criticalMultiplier) * hitsTaken
-			+ lifeLost * (item.relativeShield * me.shieldMultiplier + item.rawRelativeShield * me.criticalMultiplier) / 100
-		return [healed, min(absorbed, lifeLost), vitality + item.novaVitality * me.buffMultiplier]
+		var maxLife = me.totalLife + maxLifeGained
+		var instantHeal = vitality
+		var healOverTimeTick = 0
+		if (item.healIsOverTime) healOverTimeTick = heal
+		else instantHeal += max(0, min(heal, maxLife - me.life - lifeHealed))
+		var absorbed = min(lifeLost, (item.absoluteShield * me.shieldMultiplier + item.rawAbsoluteShield * me.criticalMultiplier) * hitsTaken
+			+ lifeLost * (item.relativeShield * me.shieldMultiplier + item.rawRelativeShield * me.criticalMultiplier) / 100)
+		var maxLifeAdded = vitality + item.novaVitality * me.buffMultiplier
+		// Heals of my next turn start against the room under my max life after their attack
+		var lifeAfterTheirAttack = min(maxLife, me.life + lifeHealed) + instantHeal - lifeLost + absorbed
+		var nextTurnHeals = healOverTime + me.healOverTimeNextTurn
+		var room = maxLife + vitality - lifeAfterTheirAttack - nextTurnHeals
+		var healOverTimeSaved = max(0, min(healOverTimeTick, room))
+		var overflow = nextTurnHeals + healOverTimeTick - (maxLife - lifeAfterTheirAttack)
+		var maxLifeSaved = max(0, min(maxLifeAdded - vitality, overflow))
+		return [instantHeal, healOverTimeTick, absorbed, maxLifeAdded, instantHeal + healOverTimeSaved + absorbed + maxLifeSaved]
 	}
 
 	/** Share of `enemy`'s direct damage left once `strengthRemoved` strength is taken (game: strength counts from 0). */

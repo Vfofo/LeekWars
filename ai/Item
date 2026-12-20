@@ -151,6 +151,7 @@ class Item {
 	// On the item's owner: what a support item gives when cast on itself, or what an item fired at
 	// an enemy gives its caster (MODIFIER_ON_CASTER). Same fields, evaluateUse() reads the latter
 	heal = 0                // x wisdom and critical hits
+	healIsOverTime = false  // its heal ticks at the start of the target's turns (vaccine), not at once
 	rawHeal = 0             // x critical hits
 	vitality = 0            // max life and life, x wisdom and critical hits
 	novaVitality = 0        // max life only, x science and critical hits
@@ -287,6 +288,7 @@ class Item {
 	readHeal(effect) {
 		if (!this.landsOnOwner(effect)) return null
 		this.heal += Item.averageValue(effect)
+		if (effect[3] > 0) this.healIsOverTime = true
 		this.extendBuffDuration(effect)
 	}
 
