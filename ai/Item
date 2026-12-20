@@ -5,9 +5,10 @@
  * once when the item is created, then only fields are read. Weapon and Chip
  * only differ by how they are fired and whether they have a cooldown.
  *
- * Effects are read by one generic method, readEffect(), which hands each effect to the reader
- * method of its type. A type with no reader is ignored. To handle a new type, add a reader
- * method and its line in readEffect().
+ * Effects are read by one generic method, readEffect(), which hands each effect to the reader of
+ * its type (Item.EFFECT_READERS: effect type -> function, one map lookup instead of a chain of
+ * tests). A type with no reader is ignored. To handle a new type, add a reader method and its
+ * line in EFFECT_READERS.
  *
  * What one use does to a target is computed by one generic method too, evaluateUse(), which
  * fills a UseOutcome and only runs the parts the item has (flags set by the readers).
@@ -33,6 +34,26 @@ class UseOutcome {
 }
 
 class Item {
+	// Effect type -> reader (item, effect). Effect = [type, min value, max value, turns, targets, modifiers]
+	static EFFECT_READERS = [
+		EFFECT_DAMAGE: function(item, effect) { item.readDamage(effect) },
+		EFFECT_LIFE_DAMAGE: function(item, effect) { item.readLifeDamage(effect) },
+		EFFECT_POISON: function(item, effect) { item.readPoison(effect) },
+		EFFECT_NOVA_DAMAGE: function(item, effect) { item.readNovaDamage(effect) },
+		EFFECT_VULNERABILITY: function(item, effect) { item.readVulnerability(effect) },
+		EFFECT_ABSOLUTE_VULNERABILITY: function(item, effect) { item.readAbsoluteVulnerability(effect) },
+		EFFECT_STEAL_LIFE: function(item, effect) { item.readStealLife(effect) },
+		EFFECT_HEAL: function(item, effect) { item.readHeal(effect) },
+		EFFECT_ABSOLUTE_SHIELD: function(item, effect) { item.readAbsoluteShield(effect) },
+		EFFECT_RELATIVE_SHIELD: function(item, effect) { item.readRelativeShield(effect) },
+		EFFECT_BUFF_STRENGTH: function(item, effect) { item.readStrengthBuff(effect) },
+		EFFECT_RAW_BUFF_STRENGTH: function(item, effect) { item.readRawStrengthBuff(effect) },
+		EFFECT_BUFF_TP: function(item, effect) { item.readTpBuff(effect) },
+		EFFECT_RAW_BUFF_TP: function(item, effect) { item.readRawTpBuff(effect) },
+		EFFECT_SHACKLE_TP: function(item, effect) { item.readTpShackle(effect) },
+		EFFECT_TELEPORT: function(item, effect) { item.readTeleport(effect) }
+	]
+
 	id
 	index                   // position in its owner's item list, used as a bit in item masks
 	cost
@@ -100,30 +121,12 @@ class Item {
 		for (var effect in effects) this.readEffect(effect)
 	}
 
-	/**
-	 * Generic effect reader: hands `effect` to the reader of its type (unknown types ignored).
-	 * effect = [type, min value, max value, turns, targets, modifiers]. Runs once per item per fight.
-	 */
+	/** Generic effect reader: hands `effect` to the reader of its type (unknown types ignored). */
 	readEffect(effect) {
-		var effectType = effect[0]
 		if ((effect[5] & EFFECT_MODIFIER_STACKABLE) != 0) this.isStackable = true
-		if (effectType == EFFECT_DAMAGE) this.readDamage(effect)
-		else if (effectType == EFFECT_LIFE_DAMAGE) this.readLifeDamage(effect)
-		else if (effectType == EFFECT_POISON) this.readPoison(effect)
-		else if (effectType == EFFECT_NOVA_DAMAGE) this.readNovaDamage(effect)
-		else if (effectType == EFFECT_VULNERABILITY) this.readVulnerability(effect)
-		else if (effectType == EFFECT_ABSOLUTE_VULNERABILITY) this.readAbsoluteVulnerability(effect)
-		else if (effectType == EFFECT_STEAL_LIFE) this.readStealLife(effect)
-		else if (effectType == EFFECT_HEAL) this.readHeal(effect)
-		else if (effectType == EFFECT_ABSOLUTE_SHIELD) this.readAbsoluteShield(effect)
-		else if (effectType == EFFECT_RELATIVE_SHIELD) this.readRelativeShield(effect)
-		else if (effectType == EFFECT_BUFF_STRENGTH) this.readStrengthBuff(effect)
-		else if (effectType == EFFECT_RAW_BUFF_STRENGTH) this.readRawStrengthBuff(effect)
-		else if (effectType == EFFECT_BUFF_TP) this.readTpBuff(effect)
-		else if (effectType == EFFECT_RAW_BUFF_TP) this.readRawTpBuff(effect)
-		else if (effectType == EFFECT_SHACKLE_TP) this.readTpShackle(effect)
-		else if (effectType == EFFECT_TELEPORT) this.readTeleport(effect)
-		this.lastEffectType = effectType
+		var reader = Item.EFFECT_READERS[effect[0]]
+		if (reader != null) reader(this, effect)
+		this.lastEffectType = effect[0]
 	}
 
 	// --- One reader per effect type ---
