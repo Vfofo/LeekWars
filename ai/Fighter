@@ -40,6 +40,8 @@ class Fighter {
 	scienceMultiplier            // buffs (no power, no critical hits)
 	powerMultiplier              // life damage (power and expected critical hits, like every multiplier but science)
 	novaMultiplier               // nova damage: science and power
+	shackleMultiplier            // shackles: magic (at least 0) and critical hits, no power
+	mpBuffItems = []             // items that give MP to their caster
 
 	constructor(id) {
 		this.id = id
@@ -51,6 +53,7 @@ class Fighter {
 			}
 			if (item.isSupport()) push(this.supportItems, item)
 			if (item.isBuff()) push(this.buffItems, item)
+			if (item.isMpBuff()) push(this.mpBuffItems, item)
 			if (item.isShackle()) push(this.shackleItems, item)
 			if (item.hasVulnerability()) this.hasVulnerabilityItems = true
 			if (item.isTeleport) this.jumpChip = item
@@ -67,14 +70,16 @@ class Fighter {
 		this.cell = getCell(id)
 		this.life = getLife(id)
 		this.totalLife = getTotalLife(id)
-		this.tp = modelNextTurn ? getTotalTP(id) : getTP(id)
-		this.mpAtTurnStart = getTotalMP(id)
-		this.mp = modelNextTurn ? this.mpAtTurnStart : getMP(id)
+		// Shackles can push TP and MP below 0: count them as 0
+		this.tp = max(0, modelNextTurn ? getTotalTP(id) : getTP(id))
+		this.mpAtTurnStart = max(0, getTotalMP(id))
+		this.mp = max(0, modelNextTurn ? this.mpAtTurnStart : getMP(id))
 		this.equippedWeaponId = getWeapon(id)
 		this.absoluteShield = getAbsoluteShield(id)
 		this.relativeShield = getRelativeShield(id)
 		// Expected critical hits: chance agility / 1000, effects x1.3. Counted in every effect multiplier
-		var powerMultiplier = (1 + getPower(id) / 100) * (1 + Fighter.CRITICAL_BONUS * min(1, getAgility(id) / 1000))
+		var criticalMultiplier = 1 + Fighter.CRITICAL_BONUS * min(1, getAgility(id) / 1000)
+		var powerMultiplier = (1 + getPower(id) / 100) * criticalMultiplier
 		this.strength = getStrength(id)
 		this.strengthMultiplier = (1 + this.strength / 100) * powerMultiplier
 		this.magicMultiplier = (1 + getMagic(id) / 100) * powerMultiplier
@@ -83,6 +88,7 @@ class Fighter {
 		this.scienceMultiplier = 1 + getScience(id) / 100
 		this.powerMultiplier = powerMultiplier
 		this.novaMultiplier = this.scienceMultiplier * powerMultiplier
+		this.shackleMultiplier = (1 + max(0, getMagic(id)) / 100) * criticalMultiplier
 		this.wisdom = getWisdom(id)
 		this.damageReturnPercent = getDamageReturn(id)
 		this.readActiveEffects()
@@ -156,7 +162,18 @@ class Me extends Fighter {
 			this.equippedWeaponId = item.id
 		}
 		var result = item.useOnEntity(targetId)
-		this.tp = getTP(this.id)
+		this.tp = max(0, getTP(this.id))
+		return result
+	}
+
+	/** Fire `item` on `cell` (push, attract), equipping it first if it is another weapon. */
+	useItemOnCell(item, cell) {
+		if (item.isWeapon && item.id != this.equippedWeaponId) {
+			setWeapon(item.id)
+			this.equippedWeaponId = item.id
+		}
+		var result = item.useOnCell(cell)
+		this.tp = max(0, getTP(this.id))
 		return result
 	}
 
@@ -164,7 +181,7 @@ class Me extends Fighter {
 	jumpTo(item, cell) {
 		var result = item.useOnCell(cell)
 		this.cell = getCell(this.id)
-		this.tp = getTP(this.id)
+		this.tp = max(0, getTP(this.id))
 		return result
 	}
 
@@ -172,7 +189,7 @@ class Me extends Fighter {
 		if (cell != this.cell) {
 			moveTowardCell(cell)
 			this.cell = getCell(this.id)
-			this.mp = getMP(this.id)
+			this.mp = max(0, getMP(this.id))
 		}
 	}
 }

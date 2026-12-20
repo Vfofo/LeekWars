@@ -30,8 +30,10 @@ sh test/run.sh "C:/Dev/LeekWars/Sources for Claude/leek-wars-generator" [opponen
 ```
 
 `[scenario]` is a fight file of `test/`: `1v1.json` (default), `mirror.json` (same level, stats and items on both
-sides, with vulnerability, nova, life damage and steal life items) or `mirror_1v2.json` (the same against Expert + Basic).
-The summary also compares what the AI predicted for its own actions with what happened (hits, max life lost, its own life change).
+sides, with vulnerability, nova, life damage and steal life items), `mirror_1v2.json` (the same against Expert + Basic),
+`mirror_movement.json` / `mirror_movement_1v2.json` (MP buffs, MP shackles, repel, push, attract, with 200 magic).
+The summary also compares what the AI predicted for its own actions with what happened (hits, max life lost, its own
+life change, MP taken by shackles, enemies' landing cells) and shows the most operations used in one turn.
 
 It compiles both AIs (`[]` = no error) and runs `fights` 1v1 fights (default 5) against `test/<opponent>`
 (default `Expert`, also `Basic`), then prints each fight's winner, turns, life left, damage, operations and items used.
@@ -41,7 +43,9 @@ opponent written for these tests: the site's Expert bot is server-side and not p
 ## Effect types handled
 
 Damage, life damage, poison, nova damage, vulnerability, absolute vulnerability, steal life, heal, absolute and
-relative shields, strength and TP buffs (relative ones scale with science, raw ones do not), TP shackle, teleport.
+relative shields, strength, TP and MP buffs (relative ones scale with science, raw ones do not), TP and MP shackles,
+repel, push, attract (the enemy's answer is simulated from its landing cell; a displacement is the last action fired
+on its enemy), teleport.
 Effects marked "on caster" (for example the damage Dark Katana deals its wielder) count against the caster.
 Expected critical hits (agility / 1000 chance, x1.3) and erosion (5 % of damage, 10 % of poison taken from max life)
 are part of the estimates. Every other effect type is ignored for now.

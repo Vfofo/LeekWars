@@ -47,10 +47,12 @@ class Action {
 	absoluteVulnerabilityGain
 	hasVulnerability
 	tpRemoved            // TP it takes from the enemy (after my magic)
+	mpRemoved            // MP it takes from the enemy for its next turn
+	landingCell          // displacement: where the enemy ends up (fired from this action's fire cells), else -1
 	firstUseValue        // upper bound of what the first use is worth: damage, prevented damage, my life change
 	nextUseValue         // what each further use adds (a non-stackable effect is replaced, not added)
 
-	constructor(item, enemyIndex, fireCellGroupIndex, outcome, vulnerabilityGain, tpRemoved, instantValue, lastingValue) {
+	constructor(item, enemyIndex, fireCellGroupIndex, outcome, vulnerabilityGain, tpRemoved, mpRemoved, landingCell, instantValue, lastingValue) {
 		this.item = item
 		this.enemyIndex = enemyIndex
 		this.fireCellGroupIndex = fireCellGroupIndex
@@ -66,6 +68,8 @@ class Action {
 		this.absoluteVulnerabilityGain = vulnerabilityGain[1]
 		this.hasVulnerability = vulnerabilityGain[0] > 0 || vulnerabilityGain[1] > 0
 		this.tpRemoved = tpRemoved
+		this.mpRemoved = mpRemoved
+		this.landingCell = landingCell
 		this.firstUseValue = instantValue + lastingValue
 		this.nextUseValue = item.isStackable ? this.firstUseValue : instantValue
 	}
@@ -101,6 +105,8 @@ class Turn {
 	predictedHitDamage = 0       // life the enemies lose to my hits (direct and life damage)
 	predictedMaxLifeDamage = 0   // max life they lose: nova damage and erosion
 	predictedMyLifeChange = 0    // life steal (wisdom and steal life) - my own items' damage - damage returned
+	predictedMpRemoved = 0       // MP my shackles take from the enemies
+	predictedLandingCells = [:]  // enemy id -> cell my displacement leaves it on
 
 	constructor(actionSet, jumpUsed, endCell, mainTarget, selfCareItems, lifeRatio, myNextTurnDamage) {
 		this.actionSet = actionSet
@@ -125,6 +131,7 @@ class Brain {
 	static outcome = new UseOutcome()    // scratch of Item.evaluateUse
 	static EROSION_DAMAGE = 0.05     // share of direct and life damage also taken from max life (erosion)
 	static EROSION_POISON = 0.10     // same for poison
+	static PLANNINGS_FOR_MP_BUFF = 4 // castMpBuffIfWorthIt needs the operations of about this many plannings left
 	static MAX_HITS_PER_TURN = 4     // hits an absolute vulnerability is assumed to boost, at most (action ranking only)
 
 	me
@@ -133,6 +140,7 @@ class Brain {
 	// Per-turn state
 	enemies
 	threatOfEnemy                    // Threat per enemy, same order as enemies
+	threatCache                      // threatFor() key -> Threat, for the turn
 	myDamagePerTurnOnEnemy           // per enemy: damage I deal it in one turn
 	enemyDamagePerTurnOnMe           // per enemy: damage it deals me in one turn (calibrated)
 	myRankedItemsOnEnemy             // per enemy: my offensive items ranked on it
@@ -160,7 +168,9 @@ class Brain {
 		this.refreshFightState()
 		if (count(this.enemies) == 0) return null
 		var turn = this.planBestTurn()
-		while (turn.mainTarget != null && this.castBuffIfWorthIt(turn)) turn = this.planBestTurn()
+		if (this.castMpBuffIfWorthIt(turn)) turn = this.planBestTurn()
+		// Each buff cast means one more planning: only while the operations left allow it
+		while (turn.mainTarget != null && getOperations() * 2 < getMaxOperations() && this.castBuffIfWorthIt(turn)) turn = this.planBestTurn()
 		this.executeTurn(turn)
 	}
 
@@ -192,7 +202,10 @@ class Brain {
 		Grid.setBlockedCells(blockedCells)
 		this.measureDamagePerTurn()
 		this.threatOfEnemy = []
-		for (var enemy in this.enemies) push(this.threatOfEnemy, new Threat(enemy, me))
+		this.threatCache = [:]
+		for (var enemyIndex = 0; enemyIndex < count(this.enemies); enemyIndex++) {
+			push(this.threatOfEnemy, this.threatFor(enemyIndex, this.enemies[enemyIndex].cell, 0))
+		}
 	}
 
 	/** Damage per turn, mine on each enemy and each enemy's on me. */
@@ -204,6 +217,16 @@ class Brain {
 			push(this.myDamagePerTurnOnEnemy, Tactics.damagePerTurn(me, enemy))
 			push(this.enemyDamagePerTurnOnMe, Tactics.damagePerTurn(enemy, me) * this.threatCalibration)
 		}
+	}
+
+	/** Threat of enemy `enemyIndex` starting its turn on `enemyCell` with `mpRemoved` MP less (cached for the turn). */
+	threatFor(enemyIndex, enemyCell, mpRemoved) {
+		var cacheKey = (enemyIndex * 1024 + enemyCell) * 64 + mpRemoved
+		if (mapContainsKey(this.threatCache, cacheKey)) return this.threatCache[cacheKey]
+		var enemy = this.enemies[enemyIndex]
+		var threat = new Threat(enemy, this.me, enemyCell, max(0, enemy.mp - mpRemoved), enemy.tp, true)
+		this.threatCache[cacheKey] = threat
+		return threat
 	}
 
 	fighter(entityId) {
@@ -289,11 +312,14 @@ class Brain {
 			var hasLineOfSightFrom = [:]     // cell -> line of sight to the enemy, shared by its items
 			var missingLife = enemy.totalLife - enemy.life
 			for (var item in me.items) {
-				if (!item.isReady() || item.cost > me.tp || (!item.isOffensive() && !item.isShackle())) continue
+				if (!item.isReady() || item.cost > me.tp || (!item.isOffensive() && !item.isShackle() && !item.isDisplacement)) continue
 				item.evaluateUse(me, enemy, outcome)
 				var tpRemoved = enemy.tp > 0 ? min(outcome.tpShackle, enemy.tp) : 0
-				// A shackle is worth, at most, the share of its damage the enemy loses with its TP
+				var mpRemoved = min(outcome.mpShackle, enemy.mp)
+				// A shackle is worth, at most, the share of its damage the enemy loses with its TP;
+				// fewer MP shrink its reach (half its damage per MP share, ranking only)
 				var preventedDamage = tpRemoved > 0 ? this.enemyDamagePerTurnOnMe[enemyIndex] * tpRemoved / enemy.tp : 0
+				if (mpRemoved > 0) preventedDamage += this.enemyDamagePerTurnOnMe[enemyIndex] * mpRemoved / max(1, enemy.mp) / 2
 				var vulnerabilityGain = enemy.vulnerabilityGainFrom(item, outcome)
 				// A vulnerability is worth, at most, my turn's damage with the enemy's shields lowered
 				var vulnerabilityValue = this.myDamagePerTurnOnEnemy[enemyIndex] * vulnerabilityGain[0] / 100
@@ -302,21 +328,42 @@ class Brain {
 				var nova = min(outcome.novaDamage, missingLife + outcome.directDamage + outcome.lifeDamage)
 				var instantGains = outcome.directDamage + outcome.lifeDamage + nova + item.stolenLife(outcome.directDamage, nova)
 				var lastingGains = outcome.poisonDamage + preventedDamage + vulnerabilityValue
-				if (instantGains + lastingGains <= 0) continue
-				var fireCells = [:]
-				var hasFireCell = false
+				if (instantGains + lastingGains <= 0 && !item.isDisplacement) continue
+				// Fire cells; a displacement item gets one action per landing cell of the enemy
+				var fireCellsByLanding = [:]     // landing cell (-1: no displacement) -> map cell -> true
 				for (var cell : var reachable in reachableCells) {
 					if (!item.isInRangeAndShape(cell, enemy.cell)) continue
 					if (item.needsLineOfSight) {
 						if (!mapContainsKey(hasLineOfSightFrom, cell)) hasLineOfSightFrom[cell] = lineOfSight(cell, enemy.cell)
 						if (!hasLineOfSightFrom[cell]) continue
 					}
-					fireCells[cell] = true
-					hasFireCell = true
+					var landing = item.isDisplacement ? item.landingCell(cell, enemy.cell) : -1
+					if (landing == enemy.cell) landing = -1
+					if (!mapContainsKey(fireCellsByLanding, landing)) fireCellsByLanding[landing] = [:]
+					fireCellsByLanding[landing][cell] = true
 				}
-				if (hasFireCell) {
-					push(this.possibleActions, new Action(item, enemyIndex, route.addFireCellGroup(fireCells),
-						outcome, vulnerabilityGain, tpRemoved, instantGains - outcome.selfDamage, lastingGains))
+				// A displacement item keeps only its landing cell farthest from the enemy's cell (one action)
+				if (item.isDisplacement) {
+					var farthestLanding = -1
+					for (var landing : var fireCells in fireCellsByLanding) {
+						if (landing != -1 && (farthestLanding == -1
+							|| Grid.distance(landing, enemy.cell) > Grid.distance(farthestLanding, enemy.cell))) farthestLanding = landing
+					}
+					if (farthestLanding != -1) {
+						var farthestFireCells = fireCellsByLanding[farthestLanding]
+						fireCellsByLanding = [:]
+						fireCellsByLanding[farthestLanding] = farthestFireCells
+					}
+				}
+				for (var landing : var fireCells in fireCellsByLanding) {
+					// Pushed away, the enemy loses reach (ranking only: the simulation measures it)
+					var displacementValue = 0
+					if (landing != -1) {
+						displacementValue = item.attractsTarget ? 1 : this.enemyDamagePerTurnOnMe[enemyIndex]
+							* min(1, Grid.distance(landing, enemy.cell) / max(1, enemy.mp + enemy.longestOffensiveRange))
+					} else if (instantGains + lastingGains <= 0) continue
+					push(this.possibleActions, new Action(item, enemyIndex, route.addFireCellGroup(fireCells, enemyIndex, landing != -1),
+						outcome, vulnerabilityGain, tpRemoved, mpRemoved, landing, instantGains - outcome.selfDamage, lastingGains + displacementValue))
 				}
 			}
 		}
@@ -384,6 +431,10 @@ class Brain {
 		fill(tpRemoved, 0, enemyCount)
 		var novaDealt = []               // max life taken by my nova damage
 		fill(novaDealt, 0, enemyCount)
+		var mpRemoved = []
+		fill(mpRemoved, 0, enemyCount)
+		var landingCell = []             // where my displacement leaves each enemy, -1 if not moved
+		fill(landingCell, -1, enemyCount)
 		for (var enemy in enemies) {
 			push(recastItemIds, [:])
 			push(relativeShieldNow, enemy.relativeShield)
@@ -439,6 +490,8 @@ class Brain {
 				rawHitsDealt[enemyIndex] += uses * (action.rawDirectDamage + action.rawLifeDamage)
 				newPoison[enemyIndex] += effectUses * action.poisonDamage
 				tpRemoved[enemyIndex] += effectUses * action.tpRemoved
+				mpRemoved[enemyIndex] += effectUses * action.mpRemoved
+				if (action.landingCell != -1) landingCell[enemyIndex] = action.landingCell
 				mySelfDamage += uses * action.selfDamage
 				mySelfVulnerability += effectUses * action.selfRelativeVulnerability
 				if (!item.isStackable) recastItemIds[enemyIndex][item.id] = true
@@ -458,6 +511,7 @@ class Brain {
 			var hitsDealt = directDealt[enemyIndex] + lifeDamageDealt[enemyIndex]
 			if (hitsDealt > enemy.life) hitsDealt = enemy.life
 			if (tpRemoved[enemyIndex] > enemy.tp) tpRemoved[enemyIndex] = enemy.tp
+			if (mpRemoved[enemyIndex] > enemy.mp) mpRemoved[enemyIndex] = enemy.mp
 			myLifeSteal += min(directDealt[enemyIndex], enemy.life) * me.wisdom / 1000
 			damageReturned += rawHitsDealt[enemyIndex] * enemy.damageReturnPercent / 100
 			predictedHitDamage += hitsDealt
@@ -475,7 +529,20 @@ class Brain {
 			enemyTotalLifeAfter[enemyIndex] -= (enemies[enemyIndex].life - directDealt[enemyIndex] - lifeDamageDealt[enemyIndex]
 				- max(0, enemyLifeAfter[enemyIndex])) * Brain.EROSION_POISON
 		}
-		// Their answer on the safest end cell (an enemy killed by then does not act)
+		// Their answer on the safest end cell (an enemy killed by then does not act), from where my
+		// displacements leave them and with the MP my shackles leave them
+		var threats = []
+		var predictedMpRemoved = 0
+		var predictedLandingCells = [:]
+		for (var enemyIndex = 0; enemyIndex < enemyCount; enemyIndex++) {
+			var enemy = enemies[enemyIndex]
+			if (landingCell[enemyIndex] == -1 && mpRemoved[enemyIndex] == 0) push(threats, this.threatOfEnemy[enemyIndex])
+			else {
+				push(threats, this.threatFor(enemyIndex, landingCell[enemyIndex] == -1 ? enemy.cell : landingCell[enemyIndex], mpRemoved[enemyIndex]))
+				predictedMpRemoved += mpRemoved[enemyIndex]
+				if (landingCell[enemyIndex] != -1) predictedLandingCells[enemy.id] = landingCell[enemyIndex]
+			}
+		}
 		var endCell = -1
 		var lifeLost = 0
 		var hitsTaken = 0
@@ -491,7 +558,7 @@ class Brain {
 				var combo = null
 				var share = 0
 				if (enemyLifeAfter[enemyIndex] > 0) {
-					combo = this.threatOfEnemy[enemyIndex].comboAgainstMeAt(cell)
+					combo = threats[enemyIndex].comboAgainstMeAt(cell)
 					share = enemy.tp > 0 ? 1 - tpRemoved[enemyIndex] / enemy.tp : 1
 					damage += combo.damage * share
 					hits += count(combo.itemsInFiringOrder)
@@ -570,6 +637,8 @@ class Brain {
 		turn.predictedHitDamage = predictedHitDamage
 		turn.predictedMaxLifeDamage = predictedMaxLifeDamage
 		turn.predictedMyLifeChange = predictedMyLifeChange
+		turn.predictedMpRemoved = predictedMpRemoved
+		turn.predictedLandingCells = predictedLandingCells
 		return turn
 	}
 
@@ -599,6 +668,46 @@ class Brain {
 		var absorbed = item.absoluteShield * me.resistanceMultiplier * hitsTaken
 			+ lifeLost * item.relativeShield * me.resistanceMultiplier / 100
 		return [healed > 0 ? healed : 0, min(absorbed, lifeLost)]
+	}
+
+	/**
+	 * Cast an MP buff on myself when the best turn planned with its MP (and without its TP) beats
+	 * `turn`. Returns true if one was cast (MP buffs count at once).
+	 */
+	castMpBuffIfWorthIt(turn) {
+		var me = this.me
+		// One planning with the buff, maybe one more after casting it: only if the operations left allow
+		if (getOperations() * Brain.PLANNINGS_FOR_MP_BUFF > getMaxOperations()) return false
+		var item = null                  // the ready MP buff giving the most MP (the cheapest on a tie)
+		for (var candidate in me.mpBuffItems) {
+			if (!candidate.isReady() || candidate.cost > me.tp || candidate.mpGained(me) <= 0 || !candidate.canHit(me.cell, me.cell)) continue
+			if (item == null || candidate.mpGained(me) > item.mpGained(me)
+				|| (candidate.mpGained(me) == item.mpGained(me) && candidate.cost < item.cost)) item = candidate
+		}
+		if (item != null) {
+			var mpGained = item.mpGained(me)
+			var mp = me.mp
+			var tp = me.tp
+			// planBestTurn() replaces the plan state `turn` refers to: keep it to restore it
+			var route = this.route
+			var possibleActions = this.possibleActions
+			var rankedItems = this.myRankedItemsOnEnemy
+			var nextTurnDamageCache = this.myNextTurnDamageCache
+			me.mp = mp + mpGained
+			me.tp = tp - item.cost
+			var buffedTurn = this.planBestTurn()
+			me.mp = mp
+			me.tp = tp
+			if (buffedTurn.isBetterThan(turn) && me.useItemOn(item, me.id) >= 0) {
+				me.refreshSnapshot()
+				return true
+			}
+			this.route = route
+			this.possibleActions = possibleActions
+			this.myRankedItemsOnEnemy = rankedItems
+			this.myNextTurnDamageCache = nextTurnDamageCache
+		}
+		return false
 	}
 
 	/**
@@ -660,7 +769,7 @@ class Brain {
 				for (var laterIndex = stepIndex + 1; laterIndex < stepCount; laterIndex++) {
 					var laterStep = steps[laterIndex]
 					var laterUses = usesByGroup[laterStep.groupIndex]
-					if (laterUses[0].hasVulnerability() && laterStep.jumpFromCell == -1
+					if (laterUses[0].hasVulnerability() && !laterUses[0].isDisplacement && laterStep.jumpFromCell == -1
 						&& laterUses[0].canHit(me.cell, laterUses[1].cell)) {
 						this.fireUses(laterUses)
 						stepFired[laterIndex] = true
@@ -702,8 +811,10 @@ class Brain {
 		var enemy = uses[1]
 		for (var use = 0; use < uses[2]; use++) {
 			if (!enemy.isAlive() || me.tp < item.cost + me.weaponSwapCost(item)) break
-			me.useItemOn(item, enemy.id)
+			if (item.pushesTarget || item.attractsTarget) me.useItemOnCell(item, item.landingCell(me.cell, enemy.cell))
+			else me.useItemOn(item, enemy.id)
 		}
+		if (item.isDisplacement) enemy.cell = getCell(enemy.id)
 	}
 
 	/** Brain.ESTIMATE_LOG: [my life, then life and max life of each enemy] before my actions. */
@@ -712,6 +823,7 @@ class Brain {
 		for (var enemy in this.enemies) {
 			push(snapshot, getLife(enemy.id))
 			push(snapshot, getTotalLife(enemy.id))
+			push(snapshot, getTotalMP(enemy.id))
 		}
 		return snapshot
 	}
@@ -723,16 +835,26 @@ class Brain {
 	logEstimate(turn, before) {
 		var realHitDamage = 0
 		var realMaxLifeDamage = 0
+		var realMpRemoved = 0
 		for (var enemyIndex = 0; enemyIndex < count(this.enemies); enemyIndex++) {
 			var enemyId = this.enemies[enemyIndex].id
 			var totalLifeNow = getTotalLife(enemyId)
-			realMaxLifeDamage += before[2 + 2 * enemyIndex] - totalLifeNow
-			realHitDamage += before[1 + 2 * enemyIndex] - (getLife(enemyId) == null ? 0 : getLife(enemyId))
+			realMaxLifeDamage += before[2 + 3 * enemyIndex] - totalLifeNow
+			realHitDamage += before[1 + 3 * enemyIndex] - (getLife(enemyId) == null ? 0 : getLife(enemyId))
+			realMpRemoved += before[3 + 3 * enemyIndex] - getTotalMP(enemyId)
+		}
+		var landingsPredicted = 0
+		var landingsRight = 0
+		for (var enemyId : var landing in turn.predictedLandingCells) {
+			landingsPredicted++
+			if (getCell(enemyId) == landing) landingsRight++
 		}
 		debug("ESTIMATE hits " + round(turn.predictedHitDamage) + " " + realHitDamage
 			+ " maxlife " + round(turn.predictedMaxLifeDamage) + " " + realMaxLifeDamage
 			+ " mylife " + round(turn.predictedMyLifeChange) + " " + (getLife(this.me.id) - before[0])
-			+ " threat " + round(this.threatCalibration * 100))
+			+ " mpremoved " + turn.predictedMpRemoved + " " + realMpRemoved
+			+ " landings " + landingsPredicted + " " + landingsRight
+			+ " threat " + round(this.threatCalibration * 100) + " ops " + getOperations())
 	}
 
 	/** Walk to `jumpFromCell` and jump onto `jumpToCell` (nothing when `jumpFromCell` is -1). */

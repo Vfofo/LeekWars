@@ -28,6 +28,7 @@ class UseOutcome {
 	absoluteVulnerability = 0    // absolute shield the target loses, after the hit
 	selfRelativeVulnerability = 0
 	tpShackle = 0            // TP taken from the target
+	mpShackle = 0            // MP taken from the target (rounded, like the game)
 
 	/** Damage the target loses in life within one turn: direct, life damage and one poison tick. */
 	lifeLoss() { return this.directDamage + this.lifeDamage + this.poisonDamage }
@@ -51,6 +52,12 @@ class Item {
 		EFFECT_BUFF_TP: function(item, effect) { item.readTpBuff(effect) },
 		EFFECT_RAW_BUFF_TP: function(item, effect) { item.readRawTpBuff(effect) },
 		EFFECT_SHACKLE_TP: function(item, effect) { item.readTpShackle(effect) },
+		EFFECT_SHACKLE_MP: function(item, effect) { item.readMpShackle(effect) },
+		EFFECT_BUFF_MP: function(item, effect) { item.readMpBuff(effect) },
+		EFFECT_RAW_BUFF_MP: function(item, effect) { item.readRawMpBuff(effect) },
+		EFFECT_REPEL: function(item, effect) { item.readRepel(effect) },
+		EFFECT_PUSH: function(item, effect) { item.readPush(effect) },
+		EFFECT_ATTRACT: function(item, effect) { item.readAttract(effect) },
 		EFFECT_TELEPORT: function(item, effect) { item.readTeleport(effect) }
 	]
 
@@ -76,7 +83,13 @@ class Item {
 	novaDamage = 0          // x science and power, capped by the target's max life - life
 	relativeVulnerability = 0    // not scaled by any stat
 	absoluteVulnerability = 0
-	tpShackle = 0           // x magic
+	tpShackle = 0           // x magic (not power)
+	mpShackle = 0           // x magic (not power)
+	// Displacement of the target, in a straight line (see Grid.slide); the item is then fired last on it
+	repelDistance = 0       // EFFECT_REPEL: cells away from the caster
+	pushesTarget = false    // EFFECT_PUSH: slides it away from the caster, onto the aimed cell
+	attractsTarget = false  // EFFECT_ATTRACT: slides it toward the caster, onto the aimed cell
+	isDisplacement = false
 	// On the caster (MODIFIER_ON_CASTER)
 	selfDamage = 0
 	selfLifeDamagePercent = 0
@@ -90,6 +103,8 @@ class Item {
 	rawStrengthBuff = 0     // raw buff: not scaled
 	tpBuff = 0
 	rawTpBuff = 0
+	mpBuff = 0              // relative: x the caster's science
+	rawMpBuff = 0
 	buffDuration = 1        // how many turns the buffs last
 	isTeleport = false
 
@@ -215,6 +230,36 @@ class Item {
 		this.extendBuffDuration(effect)
 	}
 
+	readMpShackle(effect) {
+		this.mpShackle += Item.averageValue(effect)
+		this.extendBuffDuration(effect)
+	}
+
+	readMpBuff(effect) {
+		this.mpBuff += Item.averageValue(effect)
+		this.extendBuffDuration(effect)
+	}
+
+	readRawMpBuff(effect) {
+		this.rawMpBuff += Item.averageValue(effect)
+		this.extendBuffDuration(effect)
+	}
+
+	readRepel(effect) {
+		this.repelDistance = effect[1]
+		this.isDisplacement = true
+	}
+
+	readPush(effect) {
+		this.pushesTarget = true
+		this.isDisplacement = true
+	}
+
+	readAttract(effect) {
+		this.attractsTarget = true
+		this.isDisplacement = true
+	}
+
 	readTeleport(effect) { this.isTeleport = true }
 
 	/** Every weapon and chip of entity `ownerId`, each as its own Item. */
@@ -232,7 +277,8 @@ class Item {
 	}
 	isSupport() { return this.heal > 0 || this.absoluteShield > 0 || this.relativeShield > 0 }
 	isBuff() { return this.strengthBuff > 0 || this.rawStrengthBuff > 0 || this.tpBuff > 0 || this.rawTpBuff > 0 }
-	isShackle() { return this.tpShackle > 0 }
+	isShackle() { return this.tpShackle > 0 || this.mpShackle > 0 }
+	isMpBuff() { return this.mpBuff > 0 || this.rawMpBuff > 0 }
 	hasVulnerability() { return this.relativeVulnerability > 0 || this.absoluteVulnerability > 0 }
 
 	/** Strength the caster gains: a relative buff scales with its science, a raw one does not. */
@@ -240,6 +286,9 @@ class Item {
 
 	/** TP the caster gains (same rule). */
 	tpGained(caster) { return this.tpBuff * caster.scienceMultiplier + this.rawTpBuff }
+
+	/** MP the caster gains (same rule; the game rounds it). */
+	mpGained(caster) { return round(this.mpBuff * caster.scienceMultiplier + this.rawMpBuff) }
 
 	/** Usable on the owner's next action turn (cooldown). Overridden by Chip. */
 	isReady() { return true }
@@ -250,7 +299,7 @@ class Item {
 	/** Fire on an entity. Overridden by Weapon and Chip. */
 	useOnEntity(entityId) { return USE_FAILED }
 
-	/** Fire on a cell (teleport). Overridden by Chip. */
+	/** Fire on a cell (teleport, push, attract). Overridden by Weapon and Chip. */
 	useOnCell(cell) { return USE_FAILED }
 
 	/**
@@ -267,6 +316,22 @@ class Item {
 		var distance = Grid.distance(fromCell, targetCell)
 		return distance >= this.minRange && distance <= this.maxRange
 			&& Grid.matchesLaunchType(this.launchType, fromCell, targetCell)
+	}
+
+	/**
+	 * Where a displacement item fired from `fireCell` leaves a target standing on `targetCell`
+	 * (game rules: repel goes `repelDistance` cells away from the caster; push slides away from
+	 * the caster up to the item's max range, attract slides toward it; all stop at the first
+	 * cell that is not free). The cell to aim at for push and attract is the landing cell.
+	 */
+	landingCell(fireCell, targetCell) {
+		var stepX = Grid.stepX(fireCell, targetCell)
+		var stepY = Grid.stepY(fireCell, targetCell)
+		if (this.repelDistance > 0) return Grid.slide(targetCell, stepX, stepY, this.repelDistance, fireCell)
+		var distance = Grid.distance(fireCell, targetCell)
+		if (this.pushesTarget) return Grid.slide(targetCell, stepX, stepY, this.maxRange - distance, fireCell)
+		if (this.attractsTarget) return Grid.slide(targetCell, -stepX, -stepY, distance - 1, fireCell)
+		return targetCell
 	}
 
 	/** `rawDamage` after shields `relativeShield` (%) and `absoluteShield` (shields can be negative: vulnerability). */
@@ -297,7 +362,8 @@ class Item {
 		outcome.novaDamage = this.novaDamage * attacker.novaMultiplier
 		outcome.relativeVulnerability = this.relativeVulnerability
 		outcome.absoluteVulnerability = this.absoluteVulnerability
-		outcome.tpShackle = this.tpShackle * attacker.magicMultiplier
+		outcome.tpShackle = this.tpShackle * attacker.shackleMultiplier
+		outcome.mpShackle = round(this.mpShackle * attacker.shackleMultiplier)
 		if (this.hasSelfEffects) {
 			var selfRawDamage = this.selfDamage * attacker.strengthMultiplier
 				+ this.selfLifeDamagePercent * attacker.life * attacker.powerMultiplier / 100
@@ -325,6 +391,8 @@ class Weapon extends Item {
 	}
 
 	useOnEntity(entityId) { return useWeapon(entityId) }
+
+	useOnCell(cell) { return useWeaponOnCell(cell) }
 }
 
 class Chip extends Item {

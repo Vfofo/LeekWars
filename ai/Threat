@@ -4,6 +4,10 @@
  * The enemy is modelled with its own items, stats, full TP and MP: it can walk to any cell it
  * reaches and fire every item that can hit my cell from one of them (it may move between
  * shots). Results are cached by my cell and by the set of items that can hit.
+ *
+ * Its cell and MP can be overridden: my plan may move it (repel, push, attract) or take MP from
+ * it (MP shackle). If it has an MP buff ready, it may cast it first: a second Threat with more
+ * MP and fewer TP is kept, and the worse of the two for me is the answer.
  */
 include("Grid")
 include("Tactics")
@@ -16,22 +20,48 @@ class Threat {
 	entitiesIgnoredByLineOfSight  // the enemy itself
 	comboByMyCell = [:]      // my cell -> Combo
 	comboByItemMask = [:]    // mask of the items that can hit -> Combo
+	enemyCell                // where it starts its turn
+	enemyMp
+	enemyTp
+	mpBuffedThreat = null    // the same enemy after casting its best MP buff, or null
 
-	constructor(enemy, me) {
+	constructor(enemy, me, enemyCell, enemyMp, enemyTp, considerMpBuff) {
 		this.enemy = enemy
 		this.me = me
+		this.enemyCell = enemyCell
+		this.enemyMp = enemyMp
+		this.enemyTp = enemyTp
 		this.rankedItems = Tactics.rankOffensiveItems(enemy, me)
 		for (var item in this.rankedItems) this.allItemsMask = this.allItemsMask | (1 << item.index)
-		this.enemyReachableCells = Grid.cellsReachableWithin(enemy.cell, enemy.mp)
+		this.enemyReachableCells = Grid.cellsReachableWithin(enemyCell, enemyMp)
 		this.entitiesIgnoredByLineOfSight = [enemy.id]
+		if (considerMpBuff) {
+			var bestMpBuff = null
+			for (var item in enemy.mpBuffItems) {
+				if (item.isReady() && item.cost < enemyTp && (bestMpBuff == null || item.mpGained(enemy) > bestMpBuff.mpGained(enemy))) bestMpBuff = item
+			}
+			if (bestMpBuff != null && bestMpBuff.mpGained(enemy) > 0) {
+				this.mpBuffedThreat = new Threat(enemy, me, enemyCell, enemyMp + bestMpBuff.mpGained(enemy), enemyTp - bestMpBuff.cost, false)
+			}
+		}
 	}
 
-	/** Best Combo the enemy can land on me if I end my turn on `myCell`. */
+	/** Best Combo the enemy can land on me if I end my turn on `myCell` (with or without its MP buff). */
 	comboAgainstMeAt(myCell) {
 		if (mapContainsKey(this.comboByMyCell, myCell)) return this.comboByMyCell[myCell]
+		var combo = this.comboWithoutMpBuffAt(myCell)
+		if (this.mpBuffedThreat != null) {
+			var buffedCombo = this.mpBuffedThreat.comboAgainstMeAt(myCell)
+			if (buffedCombo.damage > combo.damage) combo = buffedCombo
+		}
+		this.comboByMyCell[myCell] = combo
+		return combo
+	}
+
+	comboWithoutMpBuffAt(myCell) {
 		var enemy = this.enemy
 		var usableItemsMask = 0
-		if (this.allItemsMask != 0 && Grid.distance(myCell, enemy.cell) <= enemy.mp + enemy.longestOffensiveRange) {
+		if (this.allItemsMask != 0 && Grid.distance(myCell, this.enemyCell) <= this.enemyMp + enemy.longestOffensiveRange) {
 			var longestRange = enemy.longestOffensiveRange
 			for (var fromCell in this.enemyReachableCells) {
 				if (Grid.distance(fromCell, myCell) > longestRange) continue
@@ -53,10 +83,9 @@ class Threat {
 		var combo
 		if (mapContainsKey(this.comboByItemMask, usableItemsMask)) combo = this.comboByItemMask[usableItemsMask]
 		else {
-			combo = Tactics.bestCombo(Tactics.itemsInMask(this.rankedItems, usableItemsMask), enemy, this.me, enemy.tp)
+			combo = Tactics.bestCombo(Tactics.itemsInMask(this.rankedItems, usableItemsMask), enemy, this.me, this.enemyTp)
 			this.comboByItemMask[usableItemsMask] = combo
 		}
-		this.comboByMyCell[myCell] = combo
 		return combo
 	}
 }
