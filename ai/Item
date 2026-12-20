@@ -102,14 +102,32 @@ class Item {
 		EFFECT_REPEL: function(item, effect) { item.readRepel(effect) },
 		EFFECT_PUSH: function(item, effect) { item.readPush(effect) },
 		EFFECT_ATTRACT: function(item, effect) { item.readAttract(effect) },
-		EFFECT_TELEPORT: function(item, effect) { item.readTeleport(effect) }
+		EFFECT_TELEPORT: function(item, effect) { item.readTeleport(effect) },
+		EFFECT_ANTIDOTE: function(item, effect) { item.readAntidote(effect) },
+		EFFECT_REMOVE_SHACKLES: function(item, effect) { item.readRemoveShackles(effect) },
+		EFFECT_DEBUFF: function(item, effect) { item.readDebuff(effect) },
+		EFFECT_SUMMON: function(item, effect) { item.readSummon(effect) },
+		EFFECT_RESURRECT: function(item, effect) { item.readResurrect(effect) },
+		EFFECT_INVERT: function(item, effect) { item.readPermutation(effect) },
+		EFFECT_PROPAGATION: function(item, effect) { item.readPropagation(effect) },
+		EFFECT_ADD_STATE: function(item, effect) { item.readAddState(effect) },
+		EFFECT_SUPERINFECTION: function(item, effect) { item.readSuperinfection(effect) }
 	]
 	// Effect types that harm their target: an item with one of them on enemies is fired at an enemy
 	static HARMFUL_EFFECT_TYPES = [EFFECT_DAMAGE: true, EFFECT_LIFE_DAMAGE: true, EFFECT_POISON: true,
 		EFFECT_AFTEREFFECT: true, EFFECT_NOVA_DAMAGE: true, EFFECT_VULNERABILITY: true, EFFECT_ABSOLUTE_VULNERABILITY: true,
 		EFFECT_SHACKLE_STRENGTH: true, EFFECT_SHACKLE_AGILITY: true, EFFECT_SHACKLE_WISDOM: true, EFFECT_SHACKLE_MAGIC: true,
 		EFFECT_SHACKLE_TP: true, EFFECT_SHACKLE_MP: true, EFFECT_RAW_SHACKLE_STRENGTH: true,
-		EFFECT_REPEL: true, EFFECT_PUSH: true, EFFECT_ATTRACT: true, EFFECT_KILL: true]
+		EFFECT_REPEL: true, EFFECT_PUSH: true, EFFECT_ATTRACT: true, EFFECT_KILL: true, EFFECT_SUPERINFECTION: true]
+	// Entity states (game enum EntityState) that harm the entity they are put on
+	static STATE_UNHEALABLE = 2
+	static STATE_DENSE = 6
+	static STATE_STERILE = 12
+	static STATE_AMPUTATED = 13
+	static HARMFUL_STATES = [2: true, 6: true, 12: true, 13: true]
+	// Boss chips (awakening, kill, apocalypse, divine protection, exasperation): left out of the
+	// AI's items (see allItemsOf)
+	static BOSS_CHIP_IDS = [415: true, 417: true, 418: true, 419: true, 425: true]
 
 	id
 	index                   // position in its owner's item list, used as a bit in item masks
@@ -163,6 +181,19 @@ class Item {
 	rawStatBuff = []        // per Stat: x critical hits
 	buffDuration = 1        // how many turns the buffs last
 	isTeleport = false
+	// Cleansing (group 4)
+	curesPoison = false     // antidote: removes every poison of its target
+	removesShackles = false // removes every shackle of its target
+	debuffPercent = 0       // reduces every reducible effect of its target by this % (liberation)
+	canTargetEnemies = false    // a debuff that may be cast on an enemy as well as on its owner
+	// Rare effects (group 5)
+	summonTemplate = 0      // bulb template id summoned (0: none)
+	resurrects = false
+	permutes = false        // swaps the caster and its target
+	propagationDistance = 0 // its poison spreads to the entities this close to its target
+	superinfectionPercent = 0   // deals at once this % of the poisons on its target (x critical hits, at most 100 %)
+	statesOnTarget = []     // harmful states (Item.STATE_*) put on the target
+	turnsOfStates = 1
 
 	// Flags of evaluateUse (set by the readers)
 	hasTargetDamage = false     // damage or life damage on the target
@@ -199,6 +230,9 @@ class Item {
 				this.isFiredAtEnemy = true
 			}
 			if (effect[0] == EFFECT_TELEPORT) this.isTeleport = true
+			// A harmful state on enemies (hemorrhage, neutronium) makes the item fired at an enemy too
+			if (effect[0] == EFFECT_ADD_STATE && !Item.isOnCaster(effect) && (effect[4] & EFFECT_TARGET_ENEMIES) != 0
+				&& mapContainsKey(Item.HARMFUL_STATES, round(effect[1]))) this.isFiredAtEnemy = true
 		}
 		for (var effect in effects) this.readEffect(effect)
 	}
@@ -364,21 +398,51 @@ class Item {
 
 	readTeleport(effect) { this.isTeleport = true }
 
+	readAntidote(effect) { if (this.landsOnOwner(effect)) this.curesPoison = true }
+
+	readRemoveShackles(effect) { if (this.landsOnOwner(effect)) this.removesShackles = true }
+
+	readDebuff(effect) {
+		this.debuffPercent += Item.averageValue(effect)
+		if ((effect[4] & EFFECT_TARGET_ENEMIES) != 0) this.canTargetEnemies = true
+	}
+
+	readSummon(effect) { this.summonTemplate = round(effect[1]) }   // effect values are reals: map keys need ints
+
+	readResurrect(effect) { this.resurrects = true }
+
+	readPermutation(effect) { this.permutes = true }
+
+	readPropagation(effect) { this.propagationDistance = effect[1] }
+
+	readSuperinfection(effect) { if (this.isFiredAtEnemy) this.superinfectionPercent += Item.averageValue(effect) }
+
+	readAddState(effect) {
+		var state = round(effect[1])
+		if (!this.isFiredAtEnemy || Item.isOnCaster(effect) || !mapContainsKey(Item.HARMFUL_STATES, state)) return null
+		push(this.statesOnTarget, state)
+		if (effect[3] > this.turnsOfStates) this.turnsOfStates = effect[3]
+	}
+
+	/** Whether one use puts `state` (Item.STATE_*) on its target. */
+	putsState(state) { return inArray(this.statesOnTarget, state) }
+
 	/** Every weapon and chip of entity `ownerId`, each as its own Item. */
 	static allItemsOf(ownerId) {
 		var items = []
 		for (var weaponId in getWeapons(ownerId)) push(items, new Weapon(weaponId))
-		for (var chipId in getChips(ownerId)) push(items, new Chip(chipId, ownerId))
+		for (var chipId in getChips(ownerId)) if (!mapContainsKey(Item.BOSS_CHIP_IDS, chipId)) push(items, new Chip(chipId, ownerId))
 		for (var index = 0; index < count(items); index++) items[index].index = index
 		return items
 	}
 
 	isOffensive() {
 		return this.hasTargetDamage || this.poisonPerTurn > 0 || this.aftereffectPerTurn > 0 || this.novaDamage > 0
-			|| this.relativeVulnerability > 0 || this.absoluteVulnerability > 0
+			|| this.relativeVulnerability > 0 || this.absoluteVulnerability > 0 || count(this.statesOnTarget) > 0
+			|| this.superinfectionPercent > 0
 	}
 	isSupport() {
-		return !this.isFiredAtEnemy && (this.heal > 0 || this.rawHeal > 0 || this.vitality > 0 || this.novaVitality > 0
+		return !this.isFiredAtEnemy && (this.heal > 0 || this.curesPoison || this.rawHeal > 0 || this.vitality > 0 || this.novaVitality > 0
 			|| this.absoluteShield > 0 || this.relativeShield > 0 || this.rawAbsoluteShield > 0 || this.rawRelativeShield > 0)
 	}
 	/** A stat buff to cast on itself, MP apart (castMpBuffIfWorthIt plans those). */
@@ -478,6 +542,10 @@ class Item {
 			outcome.lifeDamage = 0
 		}
 		outcome.poisonDamage = this.poisonPerTurn * attacker.magicMultiplier + this.aftereffectPerTurn * attacker.buffMultiplier
+		// Superinfection: a share of the poisons already on the target, at once (counted with poison: no shield, poison erosion)
+		if (this.superinfectionPercent > 0) {
+			outcome.poisonDamage += min(1, this.superinfectionPercent * attacker.criticalMultiplier / 100) * target.poisonNextTurn([:])
+		}
 		outcome.novaDamage = this.novaDamage * attacker.novaMultiplier
 		outcome.relativeVulnerability = this.relativeVulnerability
 		outcome.absoluteVulnerability = this.absoluteVulnerability

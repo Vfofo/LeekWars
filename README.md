@@ -32,8 +32,10 @@ sh test/run.sh "C:/Dev/LeekWars/Sources for Claude/leek-wars-generator" [opponen
 `[scenario]` is a fight file of `test/`: `1v1.json` (default), `mirror.json` (same level, stats and items on both
 sides, with vulnerability, nova, life damage and steal life items), `mirror_1v2.json` (the same against Expert + Basic),
 `mirror_movement.json` / `mirror_movement_1v2.json` (MP buffs, MP shackles, repel, push, attract, with 200 magic),
-`mirror_stats.json` / `mirror_stats_1v2.json` (stat buffs, stat shackles, damage return, vitality, j_laser, sword,
-enhanced lightninger, destroyer).
+`mirror_stats.json` / `mirror_stats_1v2.json` (stat buffs, stat shackles, damage return, j_laser, sword,
+enhanced lightninger, destroyer), `mirror_stats_life*.json` (prism, vaccine, vitality, nova vitality, shields, heals),
+`mirror_summon*.json` (bulbs and plants), `mirror_cleanse*.json` (liberation, antidote, manumission, hemorrhage,
+covid, superinfection, sabers). The test leeks have 10 RAM: the generator equips 10 chips at most.
 The summary also compares what the AI predicted for its own actions with what happened (hits, max life lost, its own
 life change, MP taken by shackles, enemies' landing cells) and shows the most operations used in one turn.
 
@@ -55,9 +57,18 @@ opponent written for these tests: the site's Expert bot is server-side and not p
   turn: fewer TP and MP, less direct damage, fewer critical hits, less life steal.
 - Displacement: repel, push, attract (the enemy's answer is simulated from its landing cell; a displacement is the
   last action fired on its enemy), and teleport.
+- Cleansing: antidote (self care worth my next poison tick), remove shackles and debuff on myself (cast at the start
+  of the turn when what they give back beats their TP), debuff on an enemy (an action: its shields, buffs, poisons
+  and heals over time lose the debuff's share).
+- Rare effects: summons (a bulb with the TP left, valued by one turn of its best damage and heal chips; my bulbs play
+  `ai/Bulb`, a cheap greedy AI), resurrection (a dead ally, non-summons first), states (unhealable: no heal for the
+  enemy next turn; amputated: its answer without weapons), propagation (the poison also counts on the other enemies
+  near the target), superinfection (a share of the poisons on the target, at once).
 
 Effects marked "on caster" (for example the damage Dark Katana deals its wielder, or the shield the j_laser gives)
 count for the caster. An effect whose target flags cannot reach the entity the item is fired at (summons only,
-allies only) is ignored: the AI has no summons and no allies yet. Expected critical hits (agility / 1000 chance, x1.3)
-and erosion (5 % of damage, 10 % of poison, +10 % on a critical hit) are part of the estimates. Not handled yet:
-debuffs and antidote (cleansing), summons, resurrect, kill, permutation, propagation, states.
+allies only) is ignored: the AI fires items at an enemy or at itself. Expected critical hits (agility / 1000 chance, x1.3)
+and erosion (5 % of damage, 10 % of poison, +10 % on a critical hit) are part of the estimates. Not handled:
+permutation (inversion is not planned: swapping places would need a new route), the dense and sterile states (enemy
+teleports and summons are not modelled), and the boss chips (awakening, kill, apocalypse, divine protection,
+exasperation), left out of the AI's items.

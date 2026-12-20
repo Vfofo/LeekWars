@@ -28,6 +28,7 @@ include("Fighter")
 include("Tactics")
 include("Threat")
 include("Route")
+include("Bulb")
 
 /** An item that can be fired on an enemy this turn, from the cells of its fire-cell group. */
 class Action {
@@ -49,6 +50,13 @@ class Action {
 	strengthRemoved      // stats it takes from the enemy for its next turn
 	agilityRemoved
 	wisdomRemoved
+	hasStatRemoval
+	// States, debuff and propagation (simulateTurn only reads them when hasSpecialEffects)
+	hasSpecialEffects = false
+	amputates = false            // the enemy cannot use its weapons on its next turn
+	makesUnhealable = false      // the enemy gets no heal (over time, life steal) on its next turn
+	effectsReducedShare = 0      // debuff: share of the enemy's poisons and heals over time removed
+	propagationDistance = 0      // its poison spreads to the other enemies this close to its target
 	relativeVulnerabilityGain    // shields it takes from the enemy (a non-stackable recast only adds the difference)
 	absoluteVulnerabilityGain
 	hasVulnerability
@@ -76,6 +84,13 @@ class Action {
 		this.strengthRemoved = outcome.strengthShackle
 		this.agilityRemoved = outcome.agilityShackle
 		this.wisdomRemoved = outcome.wisdomShackle
+		this.hasStatRemoval = outcome.strengthShackle != 0 || outcome.agilityShackle != 0 || outcome.wisdomShackle != 0
+		if (count(item.statesOnTarget) > 0 || item.propagationDistance > 0) {
+			this.hasSpecialEffects = true
+			this.amputates = item.putsState(Item.STATE_AMPUTATED)
+			this.makesUnhealable = item.putsState(Item.STATE_UNHEALABLE)
+			this.propagationDistance = item.propagationDistance
+		}
 		this.relativeVulnerabilityGain = vulnerabilityGain[0]
 		this.absoluteVulnerabilityGain = vulnerabilityGain[1]
 		this.hasVulnerability = vulnerabilityGain[0] > 0 || vulnerabilityGain[1] > 0
@@ -177,6 +192,8 @@ class Brain {
 		this.updateThreatCalibration()
 		this.refreshFightState()
 		if (count(this.enemies) == 0) return null
+		this.castResurrectionIfPossible()
+		if (this.castCleansingIfWorthIt()) this.refreshFightState()
 		var turn = this.planBestTurn()
 		if (this.castMpBuffIfWorthIt(turn)) turn = this.planBestTurn()
 		// Each buff cast means one more planning: only while the operations left allow it
@@ -214,7 +231,7 @@ class Brain {
 		this.threatOfEnemy = []
 		this.threatCache = [:]
 		for (var enemyIndex = 0; enemyIndex < count(this.enemies); enemyIndex++) {
-			push(this.threatOfEnemy, this.threatFor(enemyIndex, this.enemies[enemyIndex].cell, 0))
+			push(this.threatOfEnemy, this.threatFor(enemyIndex, this.enemies[enemyIndex].cell, 0, false))
 		}
 	}
 
@@ -229,12 +246,15 @@ class Brain {
 		}
 	}
 
-	/** Threat of enemy `enemyIndex` starting its turn on `enemyCell` with `mpRemoved` MP less (cached for the turn). */
-	threatFor(enemyIndex, enemyCell, mpRemoved) {
-		var cacheKey = (enemyIndex * 1024 + enemyCell) * 64 + mpRemoved
+	/**
+	 * Threat of enemy `enemyIndex` starting its turn on `enemyCell` with `mpRemoved` MP less,
+	 * without its weapons if `isAmputated` (cached for the turn).
+	 */
+	threatFor(enemyIndex, enemyCell, mpRemoved, isAmputated) {
+		var cacheKey = ((enemyIndex * 1024 + enemyCell) * 64 + mpRemoved) * 2 + (isAmputated ? 1 : 0)
 		if (mapContainsKey(this.threatCache, cacheKey)) return this.threatCache[cacheKey]
 		var enemy = this.enemies[enemyIndex]
-		var threat = new Threat(enemy, this.me, enemyCell, max(0, enemy.mp - mpRemoved), enemy.tp, true)
+		var threat = new Threat(enemy, this.me, enemyCell, max(0, enemy.mp - mpRemoved), enemy.tp, true, !isAmputated)
 		this.threatCache[cacheKey] = threat
 		return threat
 	}
@@ -322,8 +342,12 @@ class Brain {
 			var hasLineOfSightFrom = [:]     // cell -> line of sight to the enemy, shared by its items
 			var missingLife = enemy.totalLife - enemy.life
 			for (var item in me.items) {
-				if (!item.isReady() || item.cost > me.tp || (!item.isOffensive() && !item.isShackle() && !item.isDisplacement)) continue
+				var isDebuffOnEnemy = item.debuffPercent > 0 && item.canTargetEnemies
+				if (!item.isReady() || item.cost > me.tp || (!item.isOffensive() && !item.isShackle() && !item.isDisplacement && !isDebuffOnEnemy)) continue
+				// Permutation (swapping places) is not planned; an amputated leek cannot use its weapons
+				if (item.permutes || (item.isWeapon && me.isAmputated)) continue
 				item.evaluateUse(me, enemy, outcome)
+				var effectsReducedShare = isDebuffOnEnemy ? this.debuffOnEnemyOutcome(item, enemy, outcome) : 0
 				var tpRemoved = enemy.tp > 0 ? min(outcome.tpShackle, enemy.tp) : 0
 				var mpRemoved = min(outcome.mpShackle, enemy.mp)
 				// A shackle is worth, at most, the share of its damage the enemy loses with its TP;
@@ -331,7 +355,7 @@ class Brain {
 				var preventedDamage = tpRemoved > 0 ? this.enemyDamagePerTurnOnMe[enemyIndex] * tpRemoved / enemy.tp : 0
 				if (mpRemoved > 0) preventedDamage += this.enemyDamagePerTurnOnMe[enemyIndex] * mpRemoved / max(1, enemy.mp) / 2
 				// Stat shackles: the share of its damage and life steal the enemy loses (ranking only)
-				if (item.hasStatShackle) {
+				if (outcome.strengthShackle != 0 || outcome.agilityShackle != 0 || outcome.wisdomShackle != 0) {
 					preventedDamage += this.enemyDamagePerTurnOnMe[enemyIndex]
 						* (1 - Brain.enemyDirectDamageFactor(enemy, outcome.strengthShackle) * Brain.enemyCriticalFactor(enemy, outcome.agilityShackle))
 						+ this.enemyDamagePerTurnOnMe[enemyIndex] * min(enemy.wisdom, outcome.wisdomShackle) / 1000
@@ -348,6 +372,17 @@ class Brain {
 				var nova = min(outcome.novaDamage, missingLife + outcome.directDamage + outcome.lifeDamage)
 				var instantGains = outcome.directDamage + outcome.lifeDamage + nova + item.stolenLife(outcome.directDamage, nova) + outcome.selfHeal
 				var lastingGains = outcome.poisonDamage + preventedDamage + vulnerabilityValue
+				// States, debuff and propagation (ranking only: the simulation measures them)
+				if (effectsReducedShare > 0) lastingGains += effectsReducedShare * (enemy.healOverTimeNextTurn - enemy.poisonNextTurn([:]))
+				if (item.putsState(Item.STATE_AMPUTATED)) lastingGains += this.enemyDamagePerTurnOnMe[enemyIndex] / 2
+				if (item.putsState(Item.STATE_UNHEALABLE)) {
+					lastingGains += enemy.healOverTimeNextTurn + this.enemyDamagePerTurnOnMe[enemyIndex] * enemy.wisdom / 1000
+				}
+				if (item.propagationDistance > 0) {
+					for (var other in this.enemies) {
+						if (other != enemy && Grid.distance(other.cell, enemy.cell) <= item.propagationDistance) lastingGains += outcome.poisonDamage
+					}
+				}
 				if (instantGains + lastingGains <= 0 && !item.isDisplacement) continue
 				// Fire cells; a displacement item gets one action per landing cell of the enemy
 				var fireCellsByLanding = [:]     // landing cell (-1: no displacement) -> map cell -> true
@@ -382,11 +417,34 @@ class Brain {
 						displacementValue = item.attractsTarget ? 1 : this.enemyDamagePerTurnOnMe[enemyIndex]
 							* min(1, Grid.distance(landing, enemy.cell) / max(1, enemy.mp + enemy.longestOffensiveRange))
 					} else if (instantGains + lastingGains <= 0) continue
-					push(this.possibleActions, new Action(item, enemyIndex, route.addFireCellGroup(fireCells, enemyIndex, landing != -1),
-						outcome, vulnerabilityGain, tpRemoved, mpRemoved, landing, instantGains - outcome.selfDamage, lastingGains + displacementValue))
+					var action = new Action(item, enemyIndex, route.addFireCellGroup(fireCells, enemyIndex, landing != -1),
+						outcome, vulnerabilityGain, tpRemoved, mpRemoved, landing, instantGains - outcome.selfDamage, lastingGains + displacementValue)
+					if (effectsReducedShare > 0) {
+						action.hasSpecialEffects = true
+						action.effectsReducedShare = effectsReducedShare
+					}
+					push(this.possibleActions, action)
 				}
 			}
 		}
+	}
+
+	/**
+	 * A debuff (liberation) cast on `enemy` reduces every reducible effect on it by its share:
+	 * written into `outcome` as the shields it loses (vulnerability, its own vulnerabilities given
+	 * back count against), the stats its buffs lose and its shackles give back, and the TP and MP
+	 * likewise. Returns the share, which also removes part of its poisons and heals over time.
+	 */
+	debuffOnEnemyOutcome(item, enemy, outcome) {
+		var share = min(1, item.debuffPercent * this.me.criticalMultiplier / 100)
+		outcome.relativeVulnerability = share * (enemy.reducibleRelativeShield - enemy.reducibleRelativeVulnerability)
+		outcome.absoluteVulnerability = share * (enemy.reducibleAbsoluteShield - enemy.reducibleAbsoluteVulnerability)
+		outcome.strengthShackle = share * (enemy.buffedStats[Stat.STRENGTH] - enemy.shackledStats[Stat.STRENGTH])
+		outcome.agilityShackle = share * (enemy.buffedStats[Stat.AGILITY] - enemy.shackledStats[Stat.AGILITY])
+		outcome.wisdomShackle = share * (enemy.buffedStats[Stat.WISDOM] - enemy.shackledStats[Stat.WISDOM])
+		outcome.tpShackle = share * (enemy.buffedStats[Stat.TP] - enemy.shackledStats[Stat.TP])
+		outcome.mpShackle = max(0, round(share * (enemy.buffedStats[Stat.MP] - enemy.shackledStats[Stat.MP])))
+		return share
 	}
 
 	/**
@@ -457,6 +515,10 @@ class Brain {
 		var agilityRemoved = []
 		var wisdomRemoved = []
 		var anyStatRemoved = false
+		var amputated = []               // states, debuffs (only filled when an action has them)
+		var unhealable = []
+		var effectsReducedShare = []
+		var anySpecialEffect = false
 		var landingCell = []             // where my displacement leaves each enemy, -1 if not moved
 		fill(landingCell, -1, enemyCount)
 		for (var enemy in enemies) {
@@ -525,7 +587,7 @@ class Brain {
 					mySelfAbsoluteShield += effectUses * action.selfAbsoluteShield
 					mySelfRelativeShield += effectUses * action.selfRelativeShield
 				}
-				if (item.hasStatShackle) {
+				if (action.hasStatRemoval) {
 					if (!anyStatRemoved) {
 						fill(strengthRemoved, 0, enemyCount)
 						fill(agilityRemoved, 0, enemyCount)
@@ -535,6 +597,25 @@ class Brain {
 					strengthRemoved[enemyIndex] += effectUses * action.strengthRemoved
 					agilityRemoved[enemyIndex] += effectUses * action.agilityRemoved
 					wisdomRemoved[enemyIndex] += effectUses * action.wisdomRemoved
+				}
+				if (action.hasSpecialEffects) {
+					if (!anySpecialEffect) {
+						fill(amputated, false, enemyCount)
+						fill(unhealable, false, enemyCount)
+						fill(effectsReducedShare, 0, enemyCount)
+						anySpecialEffect = true
+					}
+					if (action.amputates) amputated[enemyIndex] = true
+					if (action.makesUnhealable) unhealable[enemyIndex] = true
+					if (action.effectsReducedShare > 0) effectsReducedShare[enemyIndex] = min(1, effectsReducedShare[enemyIndex] + effectUses * action.effectsReducedShare)
+					if (action.propagationDistance > 0) {
+						var targetCell = landingCell[enemyIndex] == -1 ? enemy.cell : landingCell[enemyIndex]
+						for (var otherIndex = 0; otherIndex < enemyCount; otherIndex++) {
+							if (otherIndex != enemyIndex && Grid.distance(enemies[otherIndex].cell, targetCell) <= action.propagationDistance) {
+								newPoison[otherIndex] += effectUses * action.poisonDamage
+							}
+						}
+					}
 				}
 				if (!item.isStackable) recastItemIds[enemyIndex][item.id] = true
 			}
@@ -557,7 +638,9 @@ class Brain {
 			myLifeSteal += min(directDealt[enemyIndex], enemy.life) * me.wisdom / 1000
 			damageReturned += rawHitsDealt[enemyIndex] * enemy.damageReturnPercent / 100
 			predictedHitDamage += hitsDealt
-			var poisonTick = enemy.poisonNextTurn(recastItemIds[enemyIndex]) + newPoison[enemyIndex]
+			var poisonTick = enemy.poisonNextTurn(recastItemIds[enemyIndex])
+			if (anySpecialEffect) poisonTick *= 1 - effectsReducedShare[enemyIndex]   // my debuff fired first
+			poisonTick += newPoison[enemyIndex]
 			push(enemyLifeAfter, enemy.life - hitsDealt - poisonTick)
 			push(enemyTotalLifeAfter, enemy.totalLife - hitsDealt * me.damageErosion - novaDealt[enemyIndex])
 			predictedMaxLifeDamage += hitsDealt * me.damageErosion + novaDealt[enemyIndex]
@@ -578,9 +661,10 @@ class Brain {
 		var predictedLandingCells = [:]
 		for (var enemyIndex = 0; enemyIndex < enemyCount; enemyIndex++) {
 			var enemy = enemies[enemyIndex]
-			if (landingCell[enemyIndex] == -1 && mpRemoved[enemyIndex] == 0) push(threats, this.threatOfEnemy[enemyIndex])
+			var isAmputated = anySpecialEffect && amputated[enemyIndex]
+			if (landingCell[enemyIndex] == -1 && mpRemoved[enemyIndex] == 0 && !isAmputated) push(threats, this.threatOfEnemy[enemyIndex])
 			else {
-				push(threats, this.threatFor(enemyIndex, landingCell[enemyIndex] == -1 ? enemy.cell : landingCell[enemyIndex], mpRemoved[enemyIndex]))
+				push(threats, this.threatFor(enemyIndex, landingCell[enemyIndex] == -1 ? enemy.cell : landingCell[enemyIndex], mpRemoved[enemyIndex], isAmputated))
 				predictedMpRemoved += mpRemoved[enemyIndex]
 				if (landingCell[enemyIndex] != -1) predictedLandingCells[enemy.id] = landingCell[enemyIndex]
 			}
@@ -638,6 +722,9 @@ class Brain {
 		var lifeHealed = 0               // instant heals and vitality, during my turn
 		var healOverTime = 0             // ticks at the start of my next turn, after their attack
 		var maxLifeGained = 0            // vitality, nova vitality
+		var myPoisonTick = me.poisonNextTurn([:])   // 0 once an antidote is picked
+		var summonDamage = 0             // my summon's first turn
+		var summonHeal = 0
 		var selfCareItems = []
 		var alreadyPicked = [:]
 		var picked = true
@@ -648,6 +735,7 @@ class Brain {
 			for (var item in me.supportItems) {
 				if (mapContainsKey(alreadyPicked, item.index) || !item.isReady() || item.cost > tpLeft) continue
 				var lifeSaved = this.lifeSavedBy(item, lifeLost, hitsTaken, lifeHealed, healOverTime, maxLifeGained)[4]
+				if (item.curesPoison) lifeSaved += myPoisonTick
 				// A once-per-fight item waits until all of it counts, unless I would not survive
 				if (item.oncePerFight && lifeSaved < item.heal * me.healMultiplier && me.life + lifeHealed > lifeLost) continue
 				if (lifeSaved / item.cost > bestLifeSavedPerTp) {
@@ -664,7 +752,38 @@ class Brain {
 				healOverTime += saved[1]
 				lifeLost -= saved[2]
 				maxLifeGained += saved[3]
+				if (bestItem.curesPoison) myPoisonTick = 0
 				picked = true
+			}
+		}
+		// A summon with the TP left, valued by one turn of its best damage and heal chips on the
+		// enemy I hit most, else the nearest one (the bulb attacks the nearest enemy)
+		var summonTarget = mainTarget
+		if (summonTarget == null && count(me.summonItems) > 0) {
+			var nearestDistance = -1
+			for (var enemy in enemies) {
+				var distance = Grid.distance(endCell, enemy.cell)
+				if (nearestDistance == -1 || distance < nearestDistance) {
+					nearestDistance = distance
+					summonTarget = enemy
+				}
+			}
+		}
+		if (summonTarget != null) {
+			var summonItem = null
+			for (var item in me.summonItems) {
+				if (!item.isReady() || item.cost > tpLeft) continue
+				var value = BulbBrain.summonValue(item.summonTemplate)
+				var heal = min(value[1], max(0, lifeLost - lifeHealed))
+				if (value[0] + heal > summonDamage + summonHeal) {
+					summonDamage = value[0]
+					summonHeal = heal
+					summonItem = item
+				}
+			}
+			if (summonItem != null) {
+				push(selfCareItems, summonItem)
+				tpLeft -= summonItem.cost
 			}
 		}
 		// The enemies at the start of my next turn, and the nova damage they deal me
@@ -681,9 +800,18 @@ class Brain {
 			var enemyDirectShare = anyStatRemoved ? share * directDamageFactorOf[enemyIndex] : share
 			var enemyWisdom = anyStatRemoved ? max(0, enemy.wisdom - wisdomRemoved[enemyIndex]) : enemy.wisdom
 			var enemyLifeGained = combo.directDamage * enemyDirectShare * enemyWisdom / 1000 + combo.attackerLifeChange * share
+			var enemyHealOverTime = enemy.healOverTimeNextTurn
+			if (anySpecialEffect) {
+				if (unhealable[enemyIndex]) {        // no heal at all, life steal included
+					enemyLifeGained = min(0, combo.attackerLifeChange * share)
+					enemyHealOverTime = 0
+				} else enemyHealOverTime *= 1 - effectsReducedShare[enemyIndex]
+			}
 			// My damage return hits it back on its raw direct damage
 			var returnedToEnemy = combo.rawDirectDamage * enemyDirectShare * me.damageReturnPercent / 100
-			enemiesLifeThen += min(enemyTotalLifeAfter[enemyIndex], enemyLifeAfter[enemyIndex] + enemy.healOverTimeNextTurn + enemyLifeGained) - returnedToEnemy
+			// My summon's first turn hits the enemy I hit most
+			if (enemy == summonTarget) returnedToEnemy += summonDamage
+			enemiesLifeThen += min(enemyTotalLifeAfter[enemyIndex], enemyLifeAfter[enemyIndex] + enemyHealOverTime + enemyLifeGained) - returnedToEnemy
 			myNextTurnDamage += this.myNextTurnDamageFrom(endCell, enemyIndex)
 		}
 		// Me at the start of my next turn
@@ -694,7 +822,7 @@ class Brain {
 		// Instant gains are capped during my turn; heals over time tick after their attack, under my max life then
 		var myLifeAfterTheirAttack = min(myTotalLifeThen, me.life + myLifeSteal + myStolenLife + lifeHealed)
 			- lifeLost - damageReturned - mySelfDamage
-		var myLifeThen = min(myTotalLifeThen, myLifeAfterTheirAttack + healOverTime + me.healOverTimeNextTurn) - me.poisonNextTurn([:])
+		var myLifeThen = min(myTotalLifeThen, myLifeAfterTheirAttack + healOverTime + me.healOverTimeNextTurn + summonHeal) - myPoisonTick
 		var lifeRatio
 		if (enemiesLifeThen <= 0) lifeRatio = Brain.OUTRIGHT + myLifeThen          // all killed: win
 		else if (myLifeThen <= 0) lifeRatio = -Brain.OUTRIGHT - enemiesLifeThen    // I die: lose
@@ -879,6 +1007,83 @@ class Brain {
 		return value + min(healed, me.totalLife - me.life + damageTaken)
 	}
 
+	/**
+	 * Summon a bulb with `item` on the free cell in range nearest to `target` (an attacking bulb)
+	 * or farthest from it (a healing bulb). The bulb then plays BulbBrain.
+	 */
+	castSummon(item, target) {
+		var me = this.me
+		var value = BulbBrain.summonValue(item.summonTemplate)
+		var attacks = value[0] >= value[1]
+		var bestCell = -1
+		for (var cell in Grid.freeCellsWithinRange(me.cell, item.minRange, item.maxRange)) {
+			if (getCellContent(cell) != CELL_EMPTY || (item.needsLineOfSight && !lineOfSight(me.cell, cell))) continue
+			if (bestCell == -1 || (attacks ? Grid.distance(cell, target.cell) < Grid.distance(bestCell, target.cell)
+				: Grid.distance(cell, target.cell) > Grid.distance(bestCell, target.cell))) bestCell = cell
+		}
+		if (bestCell == -1) return USE_FAILED
+		var result = summon(item.id, bestCell, function() { BulbBrain.play() })
+		if (result > 0 && item.cooldown != 0) item.readyThisTurn = false
+		me.tp = max(0, getTP(me.id))
+		return result
+	}
+
+	/** Bring back a dead ally (non-summons first) when a resurrection chip is ready and affordable. */
+	castResurrectionIfPossible() {
+		var me = this.me
+		for (var item in me.items) {
+			if (!item.resurrects || !item.isReady() || item.cost > me.tp) continue
+			var deadAllyId = -1
+			for (var allyId in getDeadAllies()) {
+				if (deadAllyId == -1 || (isSummon(deadAllyId) && !isSummon(allyId))) deadAllyId = allyId
+			}
+			if (deadAllyId == -1) return false
+			for (var cell in Grid.freeCellsWithinRange(me.cell, item.minRange, item.maxRange)) {
+				if (getCellContent(cell) == CELL_EMPTY && resurrect(deadAllyId, cell) > 0) {
+					me.tp = max(0, getTP(me.id))
+					return true
+				}
+			}
+		}
+		return false
+	}
+
+	/**
+	 * Cleanse myself (remove shackles, or a debuff cast on me) when what it gives back is worth
+	 * more than its TP. Values, for one turn: TP back x my damage per TP, poison tick avoided,
+	 * strength back x its share of my damage, vulnerabilities removed x the enemies' damage;
+	 * a debuff also takes the same share of my shields, buffs and heals over time.
+	 * Returns true if one was cast.
+	 */
+	castCleansingIfWorthIt() {
+		var me = this.me
+		var myDamage = 0
+		var enemyDamage = 0
+		for (var enemyIndex = 0; enemyIndex < count(this.enemies); enemyIndex++) {
+			myDamage = max(myDamage, this.myDamagePerTurnOnEnemy[enemyIndex])
+			enemyDamage += this.enemyDamagePerTurnOnMe[enemyIndex]
+		}
+		var damagePerTp = myDamage / max(1, me.tp)
+		var hitsTaken = 2 * count(this.enemies)
+		var strengthShare = myDamage / max(1, 100 + max(0, me.strength))
+		for (var item in me.cleansingItems) {
+			if (!item.isReady() || item.cost > me.tp || !item.canHit(me.cell, me.cell)) continue
+			var harmShare = item.removesShackles ? 1 : min(1, item.debuffPercent * me.criticalMultiplier / 100)
+			var value = harmShare * (me.shackledStats[Stat.TP] * damagePerTp + me.shackledStats[Stat.STRENGTH] * strengthShare)
+			if (item.debuffPercent > 0) {
+				value += harmShare * (me.poisonNextTurn([:]) + me.reducibleRelativeVulnerability * enemyDamage / 100
+					+ me.reducibleAbsoluteVulnerability * hitsTaken)
+				value -= harmShare * (me.reducibleRelativeShield * enemyDamage / 100 + me.reducibleAbsoluteShield * hitsTaken
+					+ me.buffedStats[Stat.TP] * damagePerTp + me.buffedStats[Stat.STRENGTH] * strengthShare + me.healOverTimeNextTurn)
+			}
+			if (value > item.cost * damagePerTp && me.useItemOn(item, me.id) >= 0) {
+				me.refreshSnapshot()
+				return true
+			}
+		}
+		return false
+	}
+
 	/** Walk (and jump) along the route of the chosen set, firing each group on its cell. */
 	executeTurn(turn) {
 		var me = this.me
@@ -931,7 +1136,11 @@ class Brain {
 			}
 		}
 		if (estimateBefore != null) this.logEstimate(turn, estimateBefore)
-		for (var item in turn.selfCareItems) if (me.tp >= item.cost) me.useItemOn(item, me.id)
+		for (var item in turn.selfCareItems) {
+			if (me.tp < item.cost) continue
+			if (item.summonTemplate > 0) this.castSummon(item, turn.mainTarget != null ? turn.mainTarget : this.enemies[0])
+			else me.useItemOn(item, me.id)
+		}
 		this.walkThenJump(lastWalk.jumpFromCell, lastWalk.jumpToCell)
 		this.spendLeftoverTp()
 		var deadEnemyIndex = -1
@@ -1026,7 +1235,7 @@ class Brain {
 			for (var enemy in this.enemies) {
 				if (!enemy.isAlive()) continue
 				for (var item in me.offensiveItems) {
-					if (item.isReady() && me.tp >= item.cost + me.weaponSwapCost(item)
+					if (item.isReady() && !item.permutes && !(item.isWeapon && me.isAmputated) && me.tp >= item.cost + me.weaponSwapCost(item)
 						&& item.canHit(me.cell, enemy.cell) && me.useItemOn(item, enemy.id) >= 0) {
 						fired = true
 						break

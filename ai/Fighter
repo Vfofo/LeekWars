@@ -9,6 +9,28 @@ class Fighter {
 	static EROSION_DAMAGE = 0.05     // share of direct and life damage also taken from max life (erosion)
 	static EROSION_POISON = 0.10     // same for poison
 	static EROSION_CRITICAL_BONUS = 0.10 // added to both on a critical hit
+	// Active effect type -> [kind, Stat]: what cleansing (debuff, remove shackles) can take away
+	static KIND_SHACKLE = 0
+	static KIND_BUFF = 1
+	static KIND_ABSOLUTE_SHIELD = 2
+	static KIND_RELATIVE_SHIELD = 3
+	static KIND_RELATIVE_VULNERABILITY = 4
+	static KIND_ABSOLUTE_VULNERABILITY = 5
+	static ACTIVE_EFFECT_KINDS = [
+		EFFECT_SHACKLE_TP: [0, Stat.TP], EFFECT_SHACKLE_MP: [0, Stat.MP], EFFECT_SHACKLE_STRENGTH: [0, Stat.STRENGTH],
+		EFFECT_RAW_SHACKLE_STRENGTH: [0, Stat.STRENGTH], EFFECT_SHACKLE_AGILITY: [0, Stat.AGILITY],
+		EFFECT_SHACKLE_WISDOM: [0, Stat.WISDOM], EFFECT_SHACKLE_MAGIC: [0, Stat.MAGIC],
+		EFFECT_BUFF_STRENGTH: [1, Stat.STRENGTH], EFFECT_RAW_BUFF_STRENGTH: [1, Stat.STRENGTH],
+		EFFECT_BUFF_AGILITY: [1, Stat.AGILITY], EFFECT_RAW_BUFF_AGILITY: [1, Stat.AGILITY],
+		EFFECT_BUFF_WISDOM: [1, Stat.WISDOM], EFFECT_RAW_BUFF_WISDOM: [1, Stat.WISDOM],
+		EFFECT_BUFF_RESISTANCE: [1, Stat.RESISTANCE], EFFECT_RAW_BUFF_RESISTANCE: [1, Stat.RESISTANCE],
+		EFFECT_RAW_BUFF_MAGIC: [1, Stat.MAGIC], EFFECT_RAW_BUFF_SCIENCE: [1, Stat.SCIENCE], EFFECT_RAW_BUFF_POWER: [1, Stat.POWER],
+		EFFECT_BUFF_TP: [1, Stat.TP], EFFECT_RAW_BUFF_TP: [1, Stat.TP], EFFECT_BUFF_MP: [1, Stat.MP], EFFECT_RAW_BUFF_MP: [1, Stat.MP],
+		EFFECT_DAMAGE_RETURN: [1, Stat.DAMAGE_RETURN],
+		EFFECT_ABSOLUTE_SHIELD: [2, 0], EFFECT_RAW_ABSOLUTE_SHIELD: [2, 0], EFFECT_STEAL_ABSOLUTE_SHIELD: [2, 0],
+		EFFECT_RELATIVE_SHIELD: [3, 0], EFFECT_RAW_RELATIVE_SHIELD: [3, 0],
+		EFFECT_VULNERABILITY: [4, 0], EFFECT_ABSOLUTE_VULNERABILITY: [5, 0]
+	]
 
 	id
 	items                        // its weapons and chips (Item.allItemsOf), read once
@@ -16,6 +38,8 @@ class Fighter {
 	supportItems = []            // heals, vitality and shields
 	buffItems = []
 	shackleItems = []            // items that take TP, MP or stats from an enemy
+	summonItems = []             // chips that summon a bulb
+	cleansingItems = []          // remove shackles, or a debuff it can cast on itself
 	jumpChip = null              // teleport item, if any
 	longestOffensiveRange = 0
 	hasVulnerabilityItems = false    // Tactics then evaluates its combos hit by hit
@@ -38,6 +62,15 @@ class Fighter {
 	poisonEffects                // active poisons: [item id, damage of the next tick]
 	activeVulnerabilityByItemId  // item id -> [relative, absolute] vulnerability it has from that item
 	healOverTimeNextTurn         // heal its active heals over time give at the start of its next turn
+	// Reducible active effects (not IRREDUCTIBLE), for debuffs and remove shackles
+	shackledStats = []           // per Stat: stats its shackles take
+	buffedStats = []             // per Stat: stats its buffs give
+	reducibleAbsoluteShield = 0
+	reducibleRelativeShield = 0
+	reducibleRelativeVulnerability = 0
+	reducibleAbsoluteVulnerability = 0
+	isUnhealable = false         // states (getStates)
+	isAmputated = false          // cannot use its weapon
 	// Multipliers of its effects (game formulas; expected critical hits included in all but science)
 	criticalMultiplier           // raw effects: 1 + 0.3 x critical chance (agility / 1000)
 	powerMultiplier              // life damage: power
@@ -57,6 +90,8 @@ class Fighter {
 	constructor(id) {
 		this.id = id
 		fill(this.stats, 0, Stat.COUNT)
+		fill(this.shackledStats, 0, Stat.COUNT)
+		fill(this.buffedStats, 0, Stat.COUNT)
 		this.items = Item.allItemsOf(id)
 		for (var item in this.items) {
 			if (item.isOffensive()) {
@@ -69,6 +104,8 @@ class Fighter {
 			if (item.isShackle()) push(this.shackleItems, item)
 			if (item.hasVulnerability()) this.hasVulnerabilityItems = true
 			if (item.isTeleport) this.jumpChip = item
+			if (item.summonTemplate > 0) push(this.summonItems, item)
+			if (item.removesShackles || (item.debuffPercent > 0 && !item.isFiredAtEnemy)) push(this.cleansingItems, item)
 		}
 	}
 
@@ -150,6 +187,12 @@ class Fighter {
 		this.poisonEffects = []
 		this.healOverTimeNextTurn = 0
 		this.activeVulnerabilityByItemId = [:]
+		fill(this.shackledStats, 0, Stat.COUNT)
+		fill(this.buffedStats, 0, Stat.COUNT)
+		this.reducibleAbsoluteShield = 0
+		this.reducibleRelativeShield = 0
+		this.reducibleRelativeVulnerability = 0
+		this.reducibleAbsoluteVulnerability = 0
 		for (var effect in getEffects(this.id)) {
 			var effectType = effect[0]
 			if (effectType == EFFECT_VULNERABILITY || effectType == EFFECT_ABSOLUTE_VULNERABILITY) {
@@ -157,10 +200,30 @@ class Fighter {
 				if (!mapContainsKey(this.activeVulnerabilityByItemId, itemId)) this.activeVulnerabilityByItemId[itemId] = [0, 0]
 				this.activeVulnerabilityByItemId[itemId][effectType == EFFECT_VULNERABILITY ? 0 : 1] += effect[1]
 			}
+			if ((effect[7] & EFFECT_MODIFIER_IRREDUCTIBLE) == 0) {
+				var kind = Fighter.ACTIVE_EFFECT_KINDS[effectType]
+				if (kind != null) this.addReducibleEffect(kind[0], kind[1], effect[1])
+			}
 			if (effect[3] == 0) continue
 			if (effectType == EFFECT_POISON) push(this.poisonEffects, [effect[5], effect[1]])
 			else if (effectType == EFFECT_HEAL) this.healOverTimeNextTurn += effect[1]
 		}
+		this.isUnhealable = false
+		this.isAmputated = false
+		var states = getStates(this.id)
+		if (states != null) for (var state in states) {
+			if (state == Item.STATE_UNHEALABLE) this.isUnhealable = true
+			else if (state == Item.STATE_AMPUTATED) this.isAmputated = true
+		}
+	}
+
+	addReducibleEffect(kind, stat, value) {
+		if (kind == Fighter.KIND_SHACKLE) this.shackledStats[stat] += abs(value)
+		else if (kind == Fighter.KIND_BUFF) this.buffedStats[stat] += value
+		else if (kind == Fighter.KIND_ABSOLUTE_SHIELD) this.reducibleAbsoluteShield += value
+		else if (kind == Fighter.KIND_RELATIVE_SHIELD) this.reducibleRelativeShield += value
+		else if (kind == Fighter.KIND_RELATIVE_VULNERABILITY) this.reducibleRelativeVulnerability += value
+		else this.reducibleAbsoluteVulnerability += value
 	}
 
 	/**

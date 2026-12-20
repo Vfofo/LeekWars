@@ -5,7 +5,7 @@
  * reaches and fire every item that can hit my cell from one of them (it may move between
  * shots). Results are cached by my cell and by the set of items that can hit.
  *
- * Its cell and MP can be overridden: my plan may move it (repel, push, attract) or take MP from
+ * Its cell and MP can be overridden, and its weapons left out (amputated state): my plan may move it (repel, push, attract) or take MP from
  * it (MP shackle). If it has an MP buff ready, it may cast it first: a second Threat with more
  * MP and fewer TP is kept, and the worse of the two for me is the answer.
  */
@@ -25,13 +25,18 @@ class Threat {
 	enemyTp
 	mpBuffedThreat = null    // the same enemy after casting its best MP buff, or null
 
-	constructor(enemy, me, enemyCell, enemyMp, enemyTp, considerMpBuff) {
+	constructor(enemy, me, enemyCell, enemyMp, enemyTp, considerMpBuff, weaponsUsable) {
 		this.enemy = enemy
 		this.me = me
 		this.enemyCell = enemyCell
 		this.enemyMp = enemyMp
 		this.enemyTp = enemyTp
 		this.rankedItems = Tactics.rankOffensiveItems(enemy, me)
+		if (!weaponsUsable) {    // amputated (state): its weapons are out
+			var chipsOnly = []
+			for (var item in this.rankedItems) if (!item.isWeapon) push(chipsOnly, item)
+			this.rankedItems = chipsOnly
+		}
 		for (var item in this.rankedItems) this.allItemsMask = this.allItemsMask | (1 << item.index)
 		this.enemyReachableCells = Grid.cellsReachableWithin(enemyCell, enemyMp)
 		this.entitiesIgnoredByLineOfSight = [enemy.id]
@@ -41,7 +46,7 @@ class Threat {
 				if (item.isReady() && item.cost < enemyTp && (bestMpBuff == null || item.mpGained(enemy) > bestMpBuff.mpGained(enemy))) bestMpBuff = item
 			}
 			if (bestMpBuff != null && bestMpBuff.mpGained(enemy) > 0) {
-				this.mpBuffedThreat = new Threat(enemy, me, enemyCell, enemyMp + bestMpBuff.mpGained(enemy), enemyTp - bestMpBuff.cost, false)
+				this.mpBuffedThreat = new Threat(enemy, me, enemyCell, enemyMp + bestMpBuff.mpGained(enemy), enemyTp - bestMpBuff.cost, false, weaponsUsable)
 			}
 		}
 	}

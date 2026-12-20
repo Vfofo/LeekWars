@@ -1,0 +1,140 @@
+/**
+ * Bulb: the AI of my summons (bulbs and plants).
+ *
+ * summon() runs the function it is given on each of the bulb's turns, inside my own AI (same
+ * globals, same operations counter as mine) with getEntity() returning the bulb. So this AI is
+ * kept simple and cheap: no planning, a few greedy rules reusing Item, Fighter and Tactics.
+ *   1. Heal the most hurt ally it can reach, shield or buff its summoner (or itself).
+ *   2. Walk to the reachable cell from which its best offensive item hits the nearest enemy,
+ *      and fire its items there, best value per TP first; with no such cell, walk toward it.
+ *   3. Support again with the TP left.
+ *
+ * BULB_CHIPS (from the game's summons.json) lets my AI value a summon before casting it.
+ */
+include("Grid")
+include("Item")
+include("Fighter")
+include("Tactics")
+class BulbBrain {
+	// Bulb template id -> its chips (game data, summons.json)
+	static BULB_CHIPS = [1: [21, 19, 3, 8], 2: [18, 5, 36, 85], 3: [3, 10, 4, 11], 4: [19, 7, 32, 21],
+		5: [2, 30, 31, 28], 6: [1, 6, 33, 25], 7: [20, 22, 23, 13], 8: [97, 98, 94, 92], 9: [446, 447],
+		10: [444, 445], 11: [59, 68, 144, 120, 162, 163], 12: [141, 159, 16, 100], 13: []]
+	static HEAL_WORTH_CASTING = 0.5  // a heal is cast when the ally misses at least this share of it
+	static brainByBulbId = [:]
+	static fighterById = [:]         // the entities bulbs look at, created once
+	static summonValueByTemplate = [:]
+
+	bulb
+
+	/** Entry point of every bulb turn (the function given to summon()). */
+	static play() {
+		var bulbId = getEntity()
+		if (!mapContainsKey(BulbBrain.brainByBulbId, bulbId)) BulbBrain.brainByBulbId[bulbId] = new BulbBrain(bulbId)
+		BulbBrain.brainByBulbId[bulbId].playTurn()
+	}
+
+	static fighter(entityId) {
+		if (!mapContainsKey(BulbBrain.fighterById, entityId)) BulbBrain.fighterById[entityId] = new Fighter(entityId)
+		return BulbBrain.fighterById[entityId]
+	}
+
+	/**
+	 * What one turn of a bulb of `template` is worth, before its stats (unknown before it
+	 * exists): its best damage chip plus its best heal chip, raw average values. A lower bound,
+	 * cached per template.
+	 */
+	static summonValue(template) {
+		if (mapContainsKey(BulbBrain.summonValueByTemplate, template)) return BulbBrain.summonValueByTemplate[template]
+		var bestDamage = 0
+		var bestHeal = 0
+		var chips = BulbBrain.BULB_CHIPS[template]
+		if (chips != null) for (var chipId in chips) {
+			var chip = new Chip(chipId, -1)
+			bestDamage = max(bestDamage, chip.damage + chip.poisonPerTurn)
+			bestHeal = max(bestHeal, chip.heal + chip.rawHeal + chip.absoluteShield)
+		}
+		var value = [bestDamage, bestHeal]
+		BulbBrain.summonValueByTemplate[template] = value
+		return value
+	}
+
+	constructor(bulbId) { this.bulb = new Me(bulbId) }
+
+	playTurn() {
+		var bulb = this.bulb
+		bulb.refreshSnapshot()
+		var blockedCells = []
+		var nearestEnemy = null
+		for (var enemyId in getAliveEnemies()) {
+			var cell = getCell(enemyId)
+			push(blockedCells, cell)
+			if (nearestEnemy == null || Grid.distance(bulb.cell, cell) < Grid.distance(bulb.cell, nearestEnemy.cell)) {
+				nearestEnemy = BulbBrain.fighter(enemyId)
+				nearestEnemy.cell = cell
+			}
+		}
+		for (var allyId in getAliveAllies()) if (allyId != bulb.id) push(blockedCells, getCell(allyId))
+		Grid.setBlockedCells(blockedCells)
+		this.supportAllies()
+		if (nearestEnemy != null && count(bulb.offensiveItems) > 0) {
+			nearestEnemy.refreshSnapshot()
+			this.attack(nearestEnemy)
+		}
+		this.supportAllies()
+	}
+
+	/** Walk to the cell where its best item hits `target`, fire there; else walk toward it. */
+	attack(target) {
+		var bulb = this.bulb
+		var rankedItems = Tactics.rankOffensiveItems(bulb, target)
+		var bestCell = -1
+		var bestValuePerTp = 0
+		for (var cell in Grid.cellsReachableWithin(bulb.cell, bulb.mp)) {
+			for (var item in rankedItems) {
+				if (item.damagePerTp <= bestValuePerTp) break   // ranked: nothing better on this cell
+				if (item.canHit(cell, target.cell)) {
+					bestValuePerTp = item.damagePerTp
+					bestCell = cell
+					break
+				}
+			}
+		}
+		if (bestCell == -1) {
+			moveToward(target.id)
+			bulb.cell = getCell(bulb.id)
+			return null
+		}
+		bulb.moveTo(bestCell)
+		for (var item in rankedItems) {
+			while (target.isAlive() && item.isReady() && bulb.tp >= item.cost && item.canHit(bulb.cell, target.cell)) {
+				if (bulb.useItemOn(item, target.id) < 0) break
+			}
+		}
+	}
+
+	/** Heals on the most hurt ally in range; shields and buffs on its summoner, else itself. */
+	supportAllies() {
+		var bulb = this.bulb
+		var summonerId = getSummoner(bulb.id)
+		for (var item in bulb.items) {
+			if (item.isFiredAtEnemy || !item.isReady() || bulb.tp < item.cost || (!item.isSupport() && !item.isBuff())) continue
+			var isHeal = item.heal > 0 || item.rawHeal > 0
+			var bestAllyId = -1
+			var bestNeed = 0
+			for (var allyId in getAliveAllies()) {
+				if (!item.canHit(bulb.cell, getCell(allyId))) continue
+				var need
+				if (isHeal) need = getTotalLife(allyId) - getLife(allyId)
+				else need = allyId == summonerId ? 2 : (allyId == bulb.id ? 1 : 0)
+				if (need > bestNeed) {
+					bestNeed = need
+					bestAllyId = allyId
+				}
+			}
+			if (bestAllyId == -1) continue
+			if (isHeal && bestNeed < BulbBrain.HEAL_WORTH_CASTING * (item.heal * bulb.healMultiplier + item.rawHeal)) continue
+			bulb.useItemOn(item, bestAllyId)
+		}
+	}
+}
