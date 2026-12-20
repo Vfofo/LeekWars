@@ -21,7 +21,7 @@ mkdir "$TMP"
 trap 'rm -rf "$TMP"' EXIT
 cp "$ROOT"/ai/* "$TMP"
 sed -i 's/static ESTIMATE_LOG = false/static ESTIMATE_LOG = true/' "$TMP/Brain"
-for f in "$ROOT"/test/*; do case "$f" in *.*) ;; *) cp "$f" "$TMP" ;; esac; done   # test AIs: no extension
+for f in "$ROOT"/test/*; do [ -f "$f" ] || continue; case "$f" in *.*) ;; *) cp "$f" "$TMP" ;; esac; done   # test AIs: no extension
 D=$(basename "$TMP")
 cd "$GEN"
 java -jar generator.jar --analyze "$D/Main"
