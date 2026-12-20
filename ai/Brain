@@ -43,6 +43,12 @@ class Action {
 	novaDamage           // before the cap (the enemy's max life - life)
 	selfDamage
 	selfRelativeVulnerability
+	selfHeal             // raw heal on me (capped later at my max life, with my life steal)
+	selfAbsoluteShield   // shields it gives me (steal absolute shield, raw relative shield)
+	selfRelativeShield
+	strengthRemoved      // stats it takes from the enemy for its next turn
+	agilityRemoved
+	wisdomRemoved
 	relativeVulnerabilityGain    // shields it takes from the enemy (a non-stackable recast only adds the difference)
 	absoluteVulnerabilityGain
 	hasVulnerability
@@ -64,6 +70,12 @@ class Action {
 		this.novaDamage = outcome.novaDamage
 		this.selfDamage = outcome.selfDamage
 		this.selfRelativeVulnerability = outcome.selfRelativeVulnerability
+		this.selfHeal = outcome.selfHeal
+		this.selfAbsoluteShield = outcome.selfAbsoluteShield
+		this.selfRelativeShield = outcome.selfRelativeShield
+		this.strengthRemoved = outcome.strengthShackle
+		this.agilityRemoved = outcome.agilityShackle
+		this.wisdomRemoved = outcome.wisdomShackle
 		this.relativeVulnerabilityGain = vulnerabilityGain[0]
 		this.absoluteVulnerabilityGain = vulnerabilityGain[1]
 		this.hasVulnerability = vulnerabilityGain[0] > 0 || vulnerabilityGain[1] > 0
@@ -129,8 +141,6 @@ class Brain {
 	static OUTRIGHT = 1000000000     // life ratio bonus of a kill (malus of my death), above any real ratio
 	static ESTIMATE_LOG = false      // test/run.sh turns it on: logs predicted vs real effects of my turn (debug: 100 ops)
 	static outcome = new UseOutcome()    // scratch of Item.evaluateUse
-	static EROSION_DAMAGE = 0.05     // share of direct and life damage also taken from max life (erosion)
-	static EROSION_POISON = 0.10     // same for poison
 	static PLANNINGS_FOR_MP_BUFF = 4 // castMpBuffIfWorthIt needs the operations of about this many plannings left
 	static MAX_HITS_PER_TURN = 4     // hits an absolute vulnerability is assumed to boost, at most (action ranking only)
 
@@ -170,7 +180,7 @@ class Brain {
 		var turn = this.planBestTurn()
 		if (this.castMpBuffIfWorthIt(turn)) turn = this.planBestTurn()
 		// Each buff cast means one more planning: only while the operations left allow it
-		while (turn.mainTarget != null && getOperations() * 2 < getMaxOperations() && this.castBuffIfWorthIt(turn)) turn = this.planBestTurn()
+		while (getOperations() * 2 < getMaxOperations() && this.castBuffIfWorthIt(turn)) turn = this.planBestTurn()
 		this.executeTurn(turn)
 	}
 
@@ -320,13 +330,23 @@ class Brain {
 				// fewer MP shrink its reach (half its damage per MP share, ranking only)
 				var preventedDamage = tpRemoved > 0 ? this.enemyDamagePerTurnOnMe[enemyIndex] * tpRemoved / enemy.tp : 0
 				if (mpRemoved > 0) preventedDamage += this.enemyDamagePerTurnOnMe[enemyIndex] * mpRemoved / max(1, enemy.mp) / 2
+				// Stat shackles: the share of its damage and life steal the enemy loses (ranking only)
+				if (item.hasStatShackle) {
+					preventedDamage += this.enemyDamagePerTurnOnMe[enemyIndex]
+						* (1 - Brain.enemyDirectDamageFactor(enemy, outcome.strengthShackle) * Brain.enemyCriticalFactor(enemy, outcome.agilityShackle))
+						+ this.enemyDamagePerTurnOnMe[enemyIndex] * min(enemy.wisdom, outcome.wisdomShackle) / 1000
+				}
+				// Shields it gives me: about two hits taken, and a share of the enemy's damage
+				if (item.hasSelfEffects) {
+					preventedDamage += outcome.selfAbsoluteShield * 2 + this.enemyDamagePerTurnOnMe[enemyIndex] * outcome.selfRelativeShield / 100
+				}
 				var vulnerabilityGain = enemy.vulnerabilityGainFrom(item, outcome)
 				// A vulnerability is worth, at most, my turn's damage with the enemy's shields lowered
 				var vulnerabilityValue = this.myDamagePerTurnOnEnemy[enemyIndex] * vulnerabilityGain[0] / 100
 					+ vulnerabilityGain[1] * Brain.MAX_HITS_PER_TURN
 				// Nova damage capped by the missing life, its own hit included (it comes first)
 				var nova = min(outcome.novaDamage, missingLife + outcome.directDamage + outcome.lifeDamage)
-				var instantGains = outcome.directDamage + outcome.lifeDamage + nova + item.stolenLife(outcome.directDamage, nova)
+				var instantGains = outcome.directDamage + outcome.lifeDamage + nova + item.stolenLife(outcome.directDamage, nova) + outcome.selfHeal
 				var lastingGains = outcome.poisonDamage + preventedDamage + vulnerabilityValue
 				if (instantGains + lastingGains <= 0 && !item.isDisplacement) continue
 				// Fire cells; a displacement item gets one action per landing cell of the enemy
@@ -433,6 +453,10 @@ class Brain {
 		fill(novaDealt, 0, enemyCount)
 		var mpRemoved = []
 		fill(mpRemoved, 0, enemyCount)
+		var strengthRemoved = []         // stats my shackles take from each enemy
+		var agilityRemoved = []
+		var wisdomRemoved = []
+		var anyStatRemoved = false
 		var landingCell = []             // where my displacement leaves each enemy, -1 if not moved
 		fill(landingCell, -1, enemyCount)
 		for (var enemy in enemies) {
@@ -442,7 +466,9 @@ class Brain {
 		}
 		var mySelfDamage = 0
 		var mySelfVulnerability = 0
-		var myStolenLife = 0             // steal life effects
+		var mySelfAbsoluteShield = 0     // shields my items give me
+		var mySelfRelativeShield = 0
+		var myStolenLife = 0             // steal life effects and raw heals on me
 		var possibleActions = this.possibleActions
 		// Vulnerability actions first (pass 0), then the others (pass 1)
 		for (var pass = 0; pass < 2; pass++) {
@@ -474,7 +500,7 @@ class Brain {
 						var hitsSoFar = directDealt[enemyIndex] + lifeDamageDealt[enemyIndex]
 						// A killed enemy takes no nova damage (and gives no steal life)
 						if (action.novaDamage > 0 && hitsSoFar < enemy.life) {
-							var nova = min(action.novaDamage, max(0, enemy.totalLife - hitsSoFar * Brain.EROSION_DAMAGE
+							var nova = min(action.novaDamage, max(0, enemy.totalLife - hitsSoFar * me.damageErosion
 								- novaDealt[enemyIndex] - (enemy.life - hitsSoFar)))
 							novaDealt[enemyIndex] += nova
 							if (item.stealsLifeFrom == EFFECT_NOVA_DAMAGE) myStolenLife += nova
@@ -494,6 +520,22 @@ class Brain {
 				if (action.landingCell != -1) landingCell[enemyIndex] = action.landingCell
 				mySelfDamage += uses * action.selfDamage
 				mySelfVulnerability += effectUses * action.selfRelativeVulnerability
+				if (item.hasSelfEffects) {
+					myStolenLife += uses * action.selfHeal
+					mySelfAbsoluteShield += effectUses * action.selfAbsoluteShield
+					mySelfRelativeShield += effectUses * action.selfRelativeShield
+				}
+				if (item.hasStatShackle) {
+					if (!anyStatRemoved) {
+						fill(strengthRemoved, 0, enemyCount)
+						fill(agilityRemoved, 0, enemyCount)
+						fill(wisdomRemoved, 0, enemyCount)
+						anyStatRemoved = true
+					}
+					strengthRemoved[enemyIndex] += effectUses * action.strengthRemoved
+					agilityRemoved[enemyIndex] += effectUses * action.agilityRemoved
+					wisdomRemoved[enemyIndex] += effectUses * action.wisdomRemoved
+				}
 				if (!item.isStackable) recastItemIds[enemyIndex][item.id] = true
 			}
 		}
@@ -517,8 +559,8 @@ class Brain {
 			predictedHitDamage += hitsDealt
 			var poisonTick = enemy.poisonNextTurn(recastItemIds[enemyIndex]) + newPoison[enemyIndex]
 			push(enemyLifeAfter, enemy.life - hitsDealt - poisonTick)
-			push(enemyTotalLifeAfter, enemy.totalLife - hitsDealt * Brain.EROSION_DAMAGE - novaDealt[enemyIndex])
-			predictedMaxLifeDamage += hitsDealt * Brain.EROSION_DAMAGE + novaDealt[enemyIndex]
+			push(enemyTotalLifeAfter, enemy.totalLife - hitsDealt * me.damageErosion - novaDealt[enemyIndex])
+			predictedMaxLifeDamage += hitsDealt * me.damageErosion + novaDealt[enemyIndex]
 			if (hitsDealt + poisonTick > mostDamage) {
 				mostDamage = hitsDealt + poisonTick
 				mainTarget = enemy
@@ -527,7 +569,7 @@ class Brain {
 		// Erosion of the poison ticking at the start of their turn
 		for (var enemyIndex = 0; enemyIndex < enemyCount; enemyIndex++) {
 			enemyTotalLifeAfter[enemyIndex] -= (enemies[enemyIndex].life - directDealt[enemyIndex] - lifeDamageDealt[enemyIndex]
-				- max(0, enemyLifeAfter[enemyIndex])) * Brain.EROSION_POISON
+				- max(0, enemyLifeAfter[enemyIndex])) * me.poisonErosion
 		}
 		// Their answer on the safest end cell (an enemy killed by then does not act), from where my
 		// displacements leave them and with the MP my shackles leave them
@@ -543,6 +585,19 @@ class Brain {
 				if (landingCell[enemyIndex] != -1) predictedLandingCells[enemy.id] = landingCell[enemyIndex]
 			}
 		}
+		// Share of each enemy's combo its TP left allows (TP shackles), x its critical hits lost
+		// (agility shackles); the share of its direct damage its strength left allows
+		var shareOf = []
+		var directDamageFactorOf = []
+		for (var enemyIndex = 0; enemyIndex < enemyCount; enemyIndex++) {
+			var enemy = enemies[enemyIndex]
+			var share = enemy.tp > 0 ? 1 - tpRemoved[enemyIndex] / enemy.tp : 1
+			if (anyStatRemoved) {
+				share *= Brain.enemyCriticalFactor(enemy, agilityRemoved[enemyIndex])
+				push(directDamageFactorOf, Brain.enemyDirectDamageFactor(enemy, strengthRemoved[enemyIndex]))
+			}
+			push(shareOf, share)
+		}
 		var endCell = -1
 		var lifeLost = 0
 		var hitsTaken = 0
@@ -554,13 +609,13 @@ class Brain {
 			var cellComboByEnemy = []
 			var cellShareByEnemy = []
 			for (var enemyIndex = 0; enemyIndex < enemyCount; enemyIndex++) {
-				var enemy = enemies[enemyIndex]
 				var combo = null
 				var share = 0
 				if (enemyLifeAfter[enemyIndex] > 0) {
 					combo = threats[enemyIndex].comboAgainstMeAt(cell)
-					share = enemy.tp > 0 ? 1 - tpRemoved[enemyIndex] / enemy.tp : 1
+					share = shareOf[enemyIndex]
 					damage += combo.damage * share
+					if (anyStatRemoved) damage -= combo.directDamage * (1 - directDamageFactorOf[enemyIndex]) * share
 					hits += count(combo.itemsInFiringOrder)
 				}
 				push(cellComboByEnemy, combo)
@@ -574,11 +629,14 @@ class Brain {
 				shareByEnemy = cellShareByEnemy
 			}
 		}
-		// My own vulnerability (relative shield lost) raises what they deal
-		if (mySelfVulnerability > 0) lifeLost *= 1 + mySelfVulnerability / max(1, 100 - me.relativeShield)
+		// The relative shield my items take from me (vulnerability) or give me changes what they deal
+		var mySelfRelativeShieldChange = mySelfRelativeShield - mySelfVulnerability
+		if (mySelfRelativeShieldChange != 0) lifeLost *= max(0, 1 - mySelfRelativeShieldChange / max(1, 100 - me.relativeShield))
 		lifeLost *= this.threatCalibration
+		if (mySelfAbsoluteShield > 0) lifeLost = max(0, lifeLost - mySelfAbsoluteShield * hitsTaken)
 		// Heals and shields with the TP left, best life saved per TP first
 		var lifeHealed = 0
+		var maxLifeGained = 0            // vitality
 		var selfCareItems = []
 		var alreadyPicked = [:]
 		var picked = true
@@ -588,22 +646,23 @@ class Brain {
 			var bestLifeSavedPerTp = 0
 			for (var item in me.supportItems) {
 				if (mapContainsKey(alreadyPicked, item.index) || !item.isReady() || item.cost > tpLeft) continue
-				var saved = this.lifeSavedBy(item, lifeLost, hitsTaken, lifeHealed)
+				var saved = this.lifeSavedBy(item, lifeLost, hitsTaken, lifeHealed, maxLifeGained)
 				var lifeSaved = saved[0] + saved[1]
 				// A once-per-fight item waits until all of it counts, unless I would not survive
-				if (item.oncePerFight && lifeSaved < item.heal * me.wisdomMultiplier && me.life + lifeHealed > lifeLost) continue
+				if (item.oncePerFight && lifeSaved < item.heal * me.healMultiplier && me.life + lifeHealed > lifeLost) continue
 				if (lifeSaved / item.cost > bestLifeSavedPerTp) {
 					bestLifeSavedPerTp = lifeSaved / item.cost
 					bestItem = item
 				}
 			}
 			if (bestItem != null) {
-				var saved = this.lifeSavedBy(bestItem, lifeLost, hitsTaken, lifeHealed)
+				var saved = this.lifeSavedBy(bestItem, lifeLost, hitsTaken, lifeHealed, maxLifeGained)
 				alreadyPicked[bestItem.index] = true
 				push(selfCareItems, bestItem)
 				tpLeft -= bestItem.cost
 				lifeHealed += saved[0]
 				lifeLost -= saved[1]
+				maxLifeGained += saved[2]
 				picked = true
 			}
 		}
@@ -618,14 +677,18 @@ class Brain {
 			var combo = comboByEnemy[enemyIndex]
 			var share = shareByEnemy[enemyIndex] * calibration
 			novaOnMe += combo.novaDamage * share
-			var enemyLifeGained = combo.directDamage * share * enemy.wisdom / 1000 + combo.attackerLifeChange * share
-			enemiesLifeThen += min(enemyTotalLifeAfter[enemyIndex], enemyLifeAfter[enemyIndex] + enemy.healOverTimeNextTurn + enemyLifeGained)
+			var enemyDirectShare = anyStatRemoved ? share * directDamageFactorOf[enemyIndex] : share
+			var enemyWisdom = anyStatRemoved ? max(0, enemy.wisdom - wisdomRemoved[enemyIndex]) : enemy.wisdom
+			var enemyLifeGained = combo.directDamage * enemyDirectShare * enemyWisdom / 1000 + combo.attackerLifeChange * share
+			// My damage return hits it back on its raw direct damage
+			var returnedToEnemy = combo.rawDirectDamage * enemyDirectShare * me.damageReturnPercent / 100
+			enemiesLifeThen += min(enemyTotalLifeAfter[enemyIndex], enemyLifeAfter[enemyIndex] + enemy.healOverTimeNextTurn + enemyLifeGained) - returnedToEnemy
 			myNextTurnDamage += this.myNextTurnDamageFrom(endCell, enemyIndex)
 		}
 		// Me at the start of my next turn
 		var predictedMyLifeChange = min(myLifeSteal + myStolenLife, me.totalLife - me.life) - mySelfDamage - damageReturned
 		var myLifeBeforeHeals = me.life - mySelfDamage - damageReturned - lifeLost
-		var myTotalLifeThen = me.totalLife - (mySelfDamage + damageReturned + lifeLost) * Brain.EROSION_DAMAGE
+		var myTotalLifeThen = me.totalLife + maxLifeGained - (mySelfDamage + damageReturned + lifeLost) * Fighter.EROSION_DAMAGE
 		myTotalLifeThen -= min(novaOnMe, myTotalLifeThen - max(0, myLifeBeforeHeals))
 		var myLifeThen = min(myTotalLifeThen, me.life + myLifeSteal + myStolenLife + lifeHealed + me.healOverTimeNextTurn)
 			- me.poisonNextTurn([:]) - lifeLost - damageReturned - mySelfDamage
@@ -661,13 +724,30 @@ class Brain {
 		return damage
 	}
 
-	/** Life one support item saves: [healed (not above max life), damage its shields absorb]. */
-	lifeSavedBy(item, lifeLost, hitsTaken, lifeHealed) {
+	/**
+	 * Life one support item saves: [healed (heals not above max life, vitality fully), damage its
+	 * shields absorb, max life it adds (vitality, nova vitality)]. Game formulas: heals and
+	 * vitality x wisdom, shields x resistance, raw effects x critical hits only.
+	 */
+	lifeSavedBy(item, lifeLost, hitsTaken, lifeHealed, maxLifeGained) {
 		var me = this.me
-		var healed = min(item.heal * me.wisdomMultiplier, me.totalLife - me.life - lifeHealed)
-		var absorbed = item.absoluteShield * me.resistanceMultiplier * hitsTaken
-			+ lifeLost * item.relativeShield * me.resistanceMultiplier / 100
-		return [healed > 0 ? healed : 0, min(absorbed, lifeLost)]
+		var vitality = item.vitality * me.healMultiplier
+		var heal = item.heal * me.healMultiplier + item.rawHeal * me.criticalMultiplier
+		var healed = max(0, min(heal, me.totalLife + maxLifeGained - me.life - lifeHealed)) + vitality
+		var absorbed = (item.absoluteShield * me.shieldMultiplier + item.rawAbsoluteShield * me.criticalMultiplier) * hitsTaken
+			+ lifeLost * (item.relativeShield * me.shieldMultiplier + item.rawRelativeShield * me.criticalMultiplier) / 100
+		return [healed, min(absorbed, lifeLost), vitality + item.novaVitality * me.buffMultiplier]
+	}
+
+	/** Share of `enemy`'s direct damage left once `strengthRemoved` strength is taken (game: strength counts from 0). */
+	static enemyDirectDamageFactor(enemy, strengthRemoved) {
+		return (1 + max(0, enemy.strength - strengthRemoved) / 100) / (1 + max(0, enemy.strength) / 100)
+	}
+
+	/** Share of `enemy`'s expected damage left once `agilityRemoved` agility is taken (fewer critical hits). */
+	static enemyCriticalFactor(enemy, agilityRemoved) {
+		return (1 + Fighter.CRITICAL_BONUS * Fighter.criticalChance(enemy.agility - agilityRemoved))
+			/ (1 + Fighter.CRITICAL_BONUS * Fighter.criticalChance(enemy.agility))
 	}
 
 	/**
@@ -711,27 +791,32 @@ class Brain {
 	}
 
 	/**
-	 * Cast a buff when the simulation says it pays off over its duration: the TP it costs now
-	 * against the extra damage it gives on this turn's main target. Returns true if one was cast.
+	 * Cast a stat buff on myself when it pays off over its duration. Each ready buff is tried by
+	 * adding its stats to mine (Fighter.addStats: every multiplier follows) and comparing, per
+	 * turn, what my best combo on the main target is worth (damage, my life changes, life steal)
+	 * and what my stats are worth in defence on the planned end cell (buffDefenseValue). This
+	 * turn pays the buff's TP; TP gained counts from the next turn on. No planning per buff: cheap.
+	 * Returns true if one was cast.
 	 */
 	castBuffIfWorthIt(turn) {
 		var me = this.me
 		var target = turn.mainTarget
-		var damageWithoutBuff = Tactics.damagePerTurn(me, target)
+		var offenceWithoutBuff = this.offenceValue(target, me.tp)
+		var defenceWithoutBuff = this.buffDefenceValue(turn)
+		var gains = []
+		fill(gains, 0, Stat.COUNT)
 		for (var item in me.buffItems) {
 			if (!item.isReady() || item.cost > me.tp || !item.canHit(me.cell, me.cell)) continue
+			for (var stat = 0; stat < Stat.COUNT; stat++) gains[stat] = item.statGained(me, stat)
 			var tp = me.tp
-			var strengthMultiplier = me.strengthMultiplier
-			// Strength counts at once; TP is assumed to come from the next turn on
-			me.strengthMultiplier = strengthMultiplier
-				* (1 + (me.strength + item.strengthGained(me)) / 100) / (1 + me.strength / 100)
-			me.tp = tp - item.cost
-			var damageThisTurn = Tactics.damagePerTurn(me, target)
-			me.tp = tp + item.tpGained(me)
-			var damageNextTurns = Tactics.damagePerTurn(me, target)
+			me.addStats(gains, 1)
+			var offenceThisTurn = this.offenceValue(target, tp - item.cost)
+			var offenceNextTurns = gains[Stat.TP] > 0 ? this.offenceValue(target, tp + gains[Stat.TP]) : this.offenceValue(target, tp)
+			var defenceGain = this.buffDefenceValue(turn) - defenceWithoutBuff
+			me.addStats(gains, -1)
 			me.tp = tp
-			me.strengthMultiplier = strengthMultiplier
-			var gain = damageThisTurn - damageWithoutBuff + (item.buffDuration - 1) * (damageNextTurns - damageWithoutBuff)
+			var gain = offenceThisTurn - offenceWithoutBuff + (item.buffDuration - 1) * (offenceNextTurns - offenceWithoutBuff)
+				+ item.buffDuration * defenceGain
 			if (gain > 0 && me.useItemOn(item, me.id) >= 0) {
 				me.refreshSnapshot()
 				this.measureDamagePerTurn()
@@ -739,6 +824,40 @@ class Brain {
 			}
 		}
 		return false
+	}
+
+	/** What my best combo on `target` with `tp` TP is worth: its damage, my life changes, my life steal (wisdom). */
+	offenceValue(target, tp) {
+		if (target == null) return 0
+		var me = this.me
+		me.tp = tp
+		var combo = Tactics.comboPerTurn(me, target)
+		return combo.value() + combo.directDamage * me.wisdom / 1000
+	}
+
+	/**
+	 * What my stats are worth in defence on the end cell of `turn`, for one enemy turn: the
+	 * damage my damage return sends back, and what the heals and shields of its plan save
+	 * (heals within my missing life).
+	 */
+	buffDefenceValue(turn) {
+		var me = this.me
+		var damageTaken = 0
+		var hitsTaken = 0
+		var value = 0
+		for (var enemyIndex = 0; enemyIndex < count(this.enemies); enemyIndex++) {
+			var combo = this.threatOfEnemy[enemyIndex].comboAgainstMeAt(turn.endCell)
+			damageTaken += combo.damage
+			hitsTaken += count(combo.itemsInFiringOrder)
+			value += combo.rawDirectDamage * me.damageReturnPercent / 100
+		}
+		var healed = 0
+		for (var item in turn.selfCareItems) {
+			healed += (item.heal + item.vitality) * me.healMultiplier + item.rawHeal * me.criticalMultiplier
+			value += (item.absoluteShield * me.shieldMultiplier + item.rawAbsoluteShield * me.criticalMultiplier) * hitsTaken
+				+ damageTaken * (item.relativeShield * me.shieldMultiplier + item.rawRelativeShield * me.criticalMultiplier) / 100
+		}
+		return value + min(healed, me.totalLife - me.life + damageTaken)
 	}
 
 	/** Walk (and jump) along the route of the chosen set, firing each group on its cell. */

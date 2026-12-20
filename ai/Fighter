@@ -6,13 +6,16 @@
 include("Item")
 class Fighter {
 	static CRITICAL_BONUS = 0.3      // a critical hit multiplies the effect by 1.3
+	static EROSION_DAMAGE = 0.05     // share of direct and life damage also taken from max life (erosion)
+	static EROSION_POISON = 0.10     // same for poison
+	static EROSION_CRITICAL_BONUS = 0.10 // added to both on a critical hit
 
 	id
 	items                        // its weapons and chips (Item.allItemsOf), read once
 	offensiveItems = []
-	supportItems = []            // heals and shields
+	supportItems = []            // heals, vitality and shields
 	buffItems = []
-	shackleItems = []            // items that take TP from an enemy
+	shackleItems = []            // items that take TP, MP or stats from an enemy
 	jumpChip = null              // teleport item, if any
 	longestOffensiveRange = 0
 	hasVulnerabilityItems = false    // Tactics then evaluates its combos hit by hit
@@ -27,24 +30,33 @@ class Fighter {
 	equippedWeaponId
 	absoluteShield
 	relativeShield
+	stats = []                   // per Stat: its current stats (computeMultipliers() reads them)
 	strength
+	agility
 	wisdom                       // life steal: wisdom / 1000 of the direct damage dealt
-	damageReturnPercent          // share of the direct damage it takes that hits back the attacker
+	damageReturnPercent          // share of the raw direct damage it takes that hits back the attacker
 	poisonEffects                // active poisons: [item id, damage of the next tick]
 	activeVulnerabilityByItemId  // item id -> [relative, absolute] vulnerability it has from that item
 	healOverTimeNextTurn         // heal its active heals over time give at the start of its next turn
-	strengthMultiplier
-	magicMultiplier
-	wisdomMultiplier
-	resistanceMultiplier
-	scienceMultiplier            // buffs (no power, no critical hits)
-	powerMultiplier              // life damage (power and expected critical hits, like every multiplier but science)
+	// Multipliers of its effects (game formulas; expected critical hits included in all but science)
+	criticalMultiplier           // raw effects: 1 + 0.3 x critical chance (agility / 1000)
+	powerMultiplier              // life damage: power
+	strengthMultiplier           // damage: strength (at least 0) and power
+	magicMultiplier              // poison: magic and power
+	scienceMultiplier            // science alone
 	novaMultiplier               // nova damage: science and power
-	shackleMultiplier            // shackles: magic (at least 0) and critical hits, no power
+	buffMultiplier               // relative buffs, aftereffect, nova vitality: science
+	damageReturnBuffMultiplier   // damage return buffs: agility
+	healMultiplier               // heals and vitality: wisdom (no power)
+	shieldMultiplier             // shields: resistance (no power)
+	shackleMultiplier            // shackles: magic (at least 0), no power
+	damageErosion                // expected erosion of its damage and of its poison (critical hits erode more)
+	poisonErosion
 	mpBuffItems = []             // items that give MP to their caster
 
 	constructor(id) {
 		this.id = id
+		fill(this.stats, 0, Stat.COUNT)
 		this.items = Item.allItemsOf(id)
 		for (var item in this.items) {
 			if (item.isOffensive()) {
@@ -77,22 +89,56 @@ class Fighter {
 		this.equippedWeaponId = getWeapon(id)
 		this.absoluteShield = getAbsoluteShield(id)
 		this.relativeShield = getRelativeShield(id)
-		// Expected critical hits: chance agility / 1000, effects x1.3. Counted in every effect multiplier
-		var criticalMultiplier = 1 + Fighter.CRITICAL_BONUS * min(1, getAgility(id) / 1000)
-		var powerMultiplier = (1 + getPower(id) / 100) * criticalMultiplier
-		this.strength = getStrength(id)
-		this.strengthMultiplier = (1 + this.strength / 100) * powerMultiplier
-		this.magicMultiplier = (1 + getMagic(id) / 100) * powerMultiplier
-		this.wisdomMultiplier = (1 + getWisdom(id) / 100) * powerMultiplier
-		this.resistanceMultiplier = (1 + getResistance(id) / 100) * powerMultiplier
-		this.scienceMultiplier = 1 + getScience(id) / 100
-		this.powerMultiplier = powerMultiplier
-		this.novaMultiplier = this.scienceMultiplier * powerMultiplier
-		this.shackleMultiplier = (1 + max(0, getMagic(id)) / 100) * criticalMultiplier
-		this.wisdom = getWisdom(id)
-		this.damageReturnPercent = getDamageReturn(id)
+		var stats = this.stats
+		stats[Stat.STRENGTH] = getStrength(id)
+		stats[Stat.AGILITY] = getAgility(id)
+		stats[Stat.WISDOM] = getWisdom(id)
+		stats[Stat.RESISTANCE] = getResistance(id)
+		stats[Stat.MAGIC] = getMagic(id)
+		stats[Stat.SCIENCE] = getScience(id)
+		stats[Stat.POWER] = getPower(id)
+		stats[Stat.DAMAGE_RETURN] = getDamageReturn(id)
+		this.computeMultipliers()
 		this.readActiveEffects()
 		for (var item in this.items) item.refreshCooldown(modelNextTurn)
+	}
+
+	/** Multipliers from `stats` (game formulas): called by refreshSnapshot() and when a buff is tried. */
+	computeMultipliers() {
+		var stats = this.stats
+		this.strength = stats[Stat.STRENGTH]
+		this.agility = stats[Stat.AGILITY]
+		this.wisdom = stats[Stat.WISDOM]
+		this.damageReturnPercent = stats[Stat.DAMAGE_RETURN]
+		var criticalChance = Fighter.criticalChance(this.agility)
+		var criticalMultiplier = 1 + Fighter.CRITICAL_BONUS * criticalChance
+		this.damageErosion = Fighter.EROSION_DAMAGE + Fighter.EROSION_CRITICAL_BONUS * criticalChance
+		this.poisonErosion = Fighter.EROSION_POISON + Fighter.EROSION_CRITICAL_BONUS * criticalChance
+		var powerMultiplier = (1 + stats[Stat.POWER] / 100) * criticalMultiplier
+		this.criticalMultiplier = criticalMultiplier
+		this.powerMultiplier = powerMultiplier
+		this.strengthMultiplier = (1 + max(0, this.strength) / 100) * powerMultiplier
+		this.magicMultiplier = (1 + stats[Stat.MAGIC] / 100) * powerMultiplier
+		this.scienceMultiplier = 1 + stats[Stat.SCIENCE] / 100
+		this.novaMultiplier = this.scienceMultiplier * powerMultiplier
+		this.buffMultiplier = this.scienceMultiplier * criticalMultiplier
+		this.damageReturnBuffMultiplier = (1 + this.agility / 100) * criticalMultiplier
+		this.healMultiplier = max(0, 1 + this.wisdom / 100) * criticalMultiplier
+		this.shieldMultiplier = (1 + stats[Stat.RESISTANCE] / 100) * criticalMultiplier
+		this.shackleMultiplier = (1 + max(0, stats[Stat.MAGIC]) / 100) * criticalMultiplier
+	}
+
+	/** Critical hit chance for `agility` (game rule: agility / 1000, between 0 and 1). */
+	static criticalChance(agility) { return max(0, min(1, agility / 1000)) }
+
+	/**
+	 * Add (`sign` 1) or remove (-1) the stats `gains` (per Stat, Item.statGained) and rebuild the
+	 * multipliers: Brain tries a buff this way. TP and MP are left to the caller.
+	 */
+	addStats(gains, sign) {
+		for (var stat = 0; stat < Stat.TP; stat++) this.stats[stat] += sign * gains[stat]
+		this.stats[Stat.DAMAGE_RETURN] += sign * gains[Stat.DAMAGE_RETURN]
+		this.computeMultipliers()
 	}
 
 	/**

@@ -14,8 +14,9 @@ include("Item")
 class Combo {
 	damage = 0                   // life the target loses: direct, life damage, one poison tick
 	directDamage = 0             // the part life steal (wisdom) applies to
+	rawDirectDamage = 0          // the same before the target's shields: damage return applies to it
 	novaDamage = 0               // max life the target loses (each use capped by its missing life)
-	attackerLifeChange = 0       // steal life minus the damage of the attacker's own items
+	attackerLifeChange = 0       // steal life and heals on the attacker minus the damage of its own items
 	itemsInFiringOrder = []      // repeated for multiple uses
 
 	value() { return this.damage + this.attackerLifeChange }
@@ -43,7 +44,7 @@ class Tactics {
 			item.lifeDamagePerUse = outcome.lifeDamage
 			item.poisonDamagePerUse = outcome.poisonDamage
 			item.novaDamagePerUse = nova
-			item.selfLifeChangePerUse = item.stolenLife(outcome.directDamage, nova) - outcome.selfDamage
+			item.selfLifeChangePerUse = item.stolenLife(outcome.directDamage, nova) + outcome.selfHeal - outcome.selfDamage
 			var valuePerUse = item.damagePerUse + item.selfLifeChangePerUse
 			if (valuePerUse <= 0 && !item.hasVulnerability()) continue
 			item.damagePerTp = valuePerUse / item.cost
@@ -97,6 +98,7 @@ class Tactics {
 		for (var item in items) {
 			combo.damage += item.damagePerUse
 			combo.directDamage += item.directDamagePerUse
+			combo.rawDirectDamage += item.rawDirectDamagePerUse
 			combo.novaDamage += item.novaDamagePerUse
 			combo.attackerLifeChange += item.selfLifeChangePerUse
 		}
@@ -145,6 +147,7 @@ class Tactics {
 			}
 			combo.damage += direct + lifeDamage + item.poisonDamagePerUse
 			combo.directDamage += direct
+			combo.rawDirectDamage += item.rawDirectDamagePerUse
 			combo.novaDamage += item.novaDamagePerUse
 			combo.attackerLifeChange += item.selfLifeChangePerUse
 			var itemBit = 1 << item.index
