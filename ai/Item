@@ -4,9 +4,56 @@
  * All the native getters (cost, ranges, effects: 15 to 125 ops each) are read
  * once when the item is created, then only fields are read. Weapon and Chip
  * only differ by how they are fired and whether they have a cooldown.
+ *
+ * Effects are read by one generic method, readEffect(), which hands each effect to the reader of
+ * its type (Item.EFFECT_READERS: effect type -> function, one map lookup instead of a chain of
+ * tests). A type with no reader is ignored. To handle a new type, add a reader method and its
+ * line in EFFECT_READERS.
+ *
+ * What one use does to a target is computed by one generic method too, evaluateUse(), which
+ * fills a UseOutcome and only runs the parts the item has (flags set by the readers).
  */
 include("Grid")
+
+/** What one use of an item does, filled by Item.evaluateUse(). Reused: no allocation per call. */
+class UseOutcome {
+	rawDirectDamage = 0      // strength damage before the target's shields (damage return uses it)
+	directDamage = 0         // after the target's shields; the only damage life steal (wisdom) applies to
+	rawLifeDamage = 0        // damage from a share of the attacker's life, before shields
+	lifeDamage = 0           // after shields: no life steal on it
+	poisonDamage = 0         // one tick
+	novaDamage = 0           // max life taken, before the cap (target's max life - life)
+	selfDamage = 0           // damage the attacker takes from its own item, after its shields
+	relativeVulnerability = 0    // relative shield the target loses, after the hit
+	absoluteVulnerability = 0    // absolute shield the target loses, after the hit
+	selfRelativeVulnerability = 0
+	tpShackle = 0            // TP taken from the target
+
+	/** Damage the target loses in life within one turn: direct, life damage and one poison tick. */
+	lifeLoss() { return this.directDamage + this.lifeDamage + this.poisonDamage }
+}
+
 class Item {
+	// Effect type -> reader (item, effect). Effect = [type, min value, max value, turns, targets, modifiers]
+	static EFFECT_READERS = [
+		EFFECT_DAMAGE: function(item, effect) { item.readDamage(effect) },
+		EFFECT_LIFE_DAMAGE: function(item, effect) { item.readLifeDamage(effect) },
+		EFFECT_POISON: function(item, effect) { item.readPoison(effect) },
+		EFFECT_NOVA_DAMAGE: function(item, effect) { item.readNovaDamage(effect) },
+		EFFECT_VULNERABILITY: function(item, effect) { item.readVulnerability(effect) },
+		EFFECT_ABSOLUTE_VULNERABILITY: function(item, effect) { item.readAbsoluteVulnerability(effect) },
+		EFFECT_STEAL_LIFE: function(item, effect) { item.readStealLife(effect) },
+		EFFECT_HEAL: function(item, effect) { item.readHeal(effect) },
+		EFFECT_ABSOLUTE_SHIELD: function(item, effect) { item.readAbsoluteShield(effect) },
+		EFFECT_RELATIVE_SHIELD: function(item, effect) { item.readRelativeShield(effect) },
+		EFFECT_BUFF_STRENGTH: function(item, effect) { item.readStrengthBuff(effect) },
+		EFFECT_RAW_BUFF_STRENGTH: function(item, effect) { item.readRawStrengthBuff(effect) },
+		EFFECT_BUFF_TP: function(item, effect) { item.readTpBuff(effect) },
+		EFFECT_RAW_BUFF_TP: function(item, effect) { item.readRawTpBuff(effect) },
+		EFFECT_SHACKLE_TP: function(item, effect) { item.readTpShackle(effect) },
+		EFFECT_TELEPORT: function(item, effect) { item.readTeleport(effect) }
+	]
+
 	id
 	index                   // position in its owner's item list, used as a bit in item masks
 	cost
@@ -21,20 +68,46 @@ class Item {
 	// Average effect values (before the caster's stats), summed over the effects. Each item is
 	// counted for one turn: one tick of poison (it ticks at the start of each of the target's
 	// turns), one heal (instant, or one tick of a heal over time)
-	damage = 0
-	poisonPerTurn = 0
-	heal = 0
 	isStackable = false     // its effects add up when cast again; otherwise a new cast replaces the old one
+	// On the target
+	damage = 0              // x strength and power
+	lifeDamagePercent = 0   // % of the caster's life, x power
+	poisonPerTurn = 0       // x magic and power
+	novaDamage = 0          // x science and power, capped by the target's max life - life
+	relativeVulnerability = 0    // not scaled by any stat
+	absoluteVulnerability = 0
+	tpShackle = 0           // x magic
+	// On the caster (MODIFIER_ON_CASTER)
+	selfDamage = 0
+	selfLifeDamagePercent = 0
+	selfRelativeVulnerability = 0
+	stealsLifeFrom = 0      // effect type whose dealt value heals the caster (EFFECT_STEAL_LIFE), 0 if none
+	// Support and buffs (cast on the caster)
+	heal = 0
 	absoluteShield = 0
 	relativeShield = 0
-	strengthBuff = 0        // strength gained (raw or relative buff)
-	tpBuff = 0              // TP gained
+	strengthBuff = 0        // relative buff: x the caster's science
+	rawStrengthBuff = 0     // raw buff: not scaled
+	tpBuff = 0
+	rawTpBuff = 0
 	buffDuration = 1        // how many turns the buffs last
-	tpShackle = 0           // TP taken from the target (before the caster's magic)
 	isTeleport = false
 
-	// Per-turn scratch of Tactics: damage of one use on the current target, and damage per TP
-	damagePerUse = 0
+	// Flags of evaluateUse (set by the readers)
+	hasTargetDamage = false     // damage or life damage on the target
+	hasSelfEffects = false
+
+	lastEffectType = 0      // type of the effect read before the current one (steal life)
+
+	// Per-turn scratch of Tactics: what one use does to the current target, and value per TP
+	damagePerUse = 0            // life the target loses
+	rawDirectDamagePerUse = 0
+	directDamagePerUse = 0
+	rawLifeDamagePerUse = 0
+	lifeDamagePerUse = 0
+	poisonDamagePerUse = 0
+	novaDamagePerUse = 0
+	selfLifeChangePerUse = 0
 	damagePerTp = 0
 
 	constructor(id, cost, minRange, maxRange, launchType, needsLineOfSight, maxUses, effects) {
@@ -45,25 +118,104 @@ class Item {
 		this.launchType = launchType
 		this.needsLineOfSight = needsLineOfSight
 		this.maxUsesPerTurn = maxUses > 0 ? maxUses : 99
-		// effect = [type, min value, max value, turns, targets, modifiers]
-		for (var effect in effects) {
-			var averageValue = (effect[1] + effect[2]) / 2
-			var turns = effect[3] > 1 ? effect[3] : 1
-			var effectType = effect[0]
-			if ((effect[5] & EFFECT_MODIFIER_STACKABLE) != 0) this.isStackable = true
-			if (effectType == EFFECT_DAMAGE) this.damage += averageValue
-			else if (effectType == EFFECT_POISON) this.poisonPerTurn += averageValue
-			else if (effectType == EFFECT_HEAL) this.heal += averageValue
-			else if (effectType == EFFECT_ABSOLUTE_SHIELD) this.absoluteShield += averageValue
-			else if (effectType == EFFECT_RELATIVE_SHIELD) this.relativeShield += averageValue
-			else if (effectType == EFFECT_RAW_BUFF_STRENGTH || effectType == EFFECT_BUFF_STRENGTH) this.strengthBuff += averageValue
-			else if (effectType == EFFECT_RAW_BUFF_TP || effectType == EFFECT_BUFF_TP) this.tpBuff += averageValue
-			else if (effectType == EFFECT_SHACKLE_TP) this.tpShackle += averageValue
-			else if (effectType == EFFECT_TELEPORT) { this.isTeleport = true; continue }
-			else continue
-			if (effectType != EFFECT_DAMAGE && effectType != EFFECT_POISON && turns > this.buffDuration) this.buffDuration = turns
+		for (var effect in effects) this.readEffect(effect)
+	}
+
+	/** Generic effect reader: hands `effect` to the reader of its type (unknown types ignored). */
+	readEffect(effect) {
+		if ((effect[5] & EFFECT_MODIFIER_STACKABLE) != 0) this.isStackable = true
+		var reader = Item.EFFECT_READERS[effect[0]]
+		if (reader != null) reader(this, effect)
+		this.lastEffectType = effect[0]
+	}
+
+	// --- One reader per effect type ---
+
+	static averageValue(effect) { return (effect[1] + effect[2]) / 2 }
+	static isOnCaster(effect) { return (effect[5] & EFFECT_MODIFIER_ON_CASTER) != 0 }
+
+	/** Buffs, shields and heals over time last `turns` turns. */
+	extendBuffDuration(effect) { if (effect[3] > this.buffDuration) this.buffDuration = effect[3] }
+
+	readDamage(effect) {
+		if (Item.isOnCaster(effect)) {
+			this.selfDamage += Item.averageValue(effect)
+			this.hasSelfEffects = true
+		} else {
+			this.damage += Item.averageValue(effect)
+			this.hasTargetDamage = true
 		}
 	}
+
+	readLifeDamage(effect) {
+		if (Item.isOnCaster(effect)) {
+			this.selfLifeDamagePercent += Item.averageValue(effect)
+			this.hasSelfEffects = true
+		} else {
+			this.lifeDamagePercent += Item.averageValue(effect)
+			this.hasTargetDamage = true
+		}
+	}
+
+	readPoison(effect) { this.poisonPerTurn += Item.averageValue(effect) }
+
+	readNovaDamage(effect) { this.novaDamage += Item.averageValue(effect) }
+
+	readVulnerability(effect) {
+		if (Item.isOnCaster(effect)) {
+			this.selfRelativeVulnerability += Item.averageValue(effect)
+			this.hasSelfEffects = true
+		} else this.relativeVulnerability += Item.averageValue(effect)
+	}
+
+	readAbsoluteVulnerability(effect) { if (!Item.isOnCaster(effect)) this.absoluteVulnerability += Item.averageValue(effect) }
+
+	readStealLife(effect) {
+		this.stealsLifeFrom = this.lastEffectType
+		this.hasSelfEffects = true
+	}
+
+	readHeal(effect) {
+		this.heal += Item.averageValue(effect)
+		this.extendBuffDuration(effect)
+	}
+
+	readAbsoluteShield(effect) {
+		this.absoluteShield += Item.averageValue(effect)
+		this.extendBuffDuration(effect)
+	}
+
+	readRelativeShield(effect) {
+		this.relativeShield += Item.averageValue(effect)
+		this.extendBuffDuration(effect)
+	}
+
+	readStrengthBuff(effect) {
+		this.strengthBuff += Item.averageValue(effect)
+		this.extendBuffDuration(effect)
+	}
+
+	readRawStrengthBuff(effect) {
+		this.rawStrengthBuff += Item.averageValue(effect)
+		this.extendBuffDuration(effect)
+	}
+
+	readTpBuff(effect) {
+		this.tpBuff += Item.averageValue(effect)
+		this.extendBuffDuration(effect)
+	}
+
+	readRawTpBuff(effect) {
+		this.rawTpBuff += Item.averageValue(effect)
+		this.extendBuffDuration(effect)
+	}
+
+	readTpShackle(effect) {
+		this.tpShackle += Item.averageValue(effect)
+		this.extendBuffDuration(effect)
+	}
+
+	readTeleport(effect) { this.isTeleport = true }
 
 	/** Every weapon and chip of entity `ownerId`, each as its own Item. */
 	static allItemsOf(ownerId) {
@@ -74,10 +226,20 @@ class Item {
 		return items
 	}
 
-	isOffensive() { return this.damage > 0 || this.poisonPerTurn > 0 }
+	isOffensive() {
+		return this.hasTargetDamage || this.poisonPerTurn > 0 || this.novaDamage > 0
+			|| this.relativeVulnerability > 0 || this.absoluteVulnerability > 0
+	}
 	isSupport() { return this.heal > 0 || this.absoluteShield > 0 || this.relativeShield > 0 }
-	isBuff() { return this.strengthBuff > 0 || this.tpBuff > 0 }
+	isBuff() { return this.strengthBuff > 0 || this.rawStrengthBuff > 0 || this.tpBuff > 0 || this.rawTpBuff > 0 }
 	isShackle() { return this.tpShackle > 0 }
+	hasVulnerability() { return this.relativeVulnerability > 0 || this.absoluteVulnerability > 0 }
+
+	/** Strength the caster gains: a relative buff scales with its science, a raw one does not. */
+	strengthGained(caster) { return this.strengthBuff * caster.scienceMultiplier + this.rawStrengthBuff }
+
+	/** TP the caster gains (same rule). */
+	tpGained(caster) { return this.tpBuff * caster.scienceMultiplier + this.rawTpBuff }
 
 	/** Usable on the owner's next action turn (cooldown). Overridden by Chip. */
 	isReady() { return true }
@@ -107,22 +269,51 @@ class Item {
 			&& Grid.matchesLaunchType(this.launchType, fromCell, targetCell)
 	}
 
-	/** Direct damage of one use from `attacker`, before the target's shields (what damage return uses). */
-	rawDirectDamage(attacker) { return this.damage * attacker.strengthMultiplier }
-
-	/** Direct damage of one use from `attacker` on `target`, after the target's shields. */
-	directDamage(attacker, target) {
-		if (this.damage <= 0) return 0
-		var damage = this.rawDirectDamage(attacker) * (1 - target.relativeShield / 100) - target.absoluteShield
+	/** `rawDamage` after shields `relativeShield` (%) and `absoluteShield` (shields can be negative: vulnerability). */
+	static shielded(rawDamage, relativeShield, absoluteShield) {
+		var damage = rawDamage * (1 - relativeShield / 100) - absoluteShield
 		return damage > 0 ? damage : 0
 	}
 
-	/** One tick of the poison of one use from `attacker` (poison ignores shields). */
-	poisonDamage(attacker) { return this.poisonPerTurn * attacker.magicMultiplier }
+	/**
+	 * Generic evaluation of one use of this item by `attacker` on `target` (both Fighters, with
+	 * their current shields), written into `outcome`. Only the parts the item has are computed.
+	 */
+	evaluateUse(attacker, target, outcome) {
+		var relativeShield = target.relativeShield
+		var absoluteShield = target.absoluteShield
+		if (this.hasTargetDamage) {
+			outcome.rawDirectDamage = this.damage * attacker.strengthMultiplier
+			outcome.directDamage = this.damage > 0 ? Item.shielded(outcome.rawDirectDamage, relativeShield, absoluteShield) : 0
+			outcome.rawLifeDamage = this.lifeDamagePercent * attacker.life * attacker.powerMultiplier / 100
+			outcome.lifeDamage = this.lifeDamagePercent > 0 ? Item.shielded(outcome.rawLifeDamage, relativeShield, absoluteShield) : 0
+		} else {
+			outcome.rawDirectDamage = 0
+			outcome.directDamage = 0
+			outcome.rawLifeDamage = 0
+			outcome.lifeDamage = 0
+		}
+		outcome.poisonDamage = this.poisonPerTurn * attacker.magicMultiplier
+		outcome.novaDamage = this.novaDamage * attacker.novaMultiplier
+		outcome.relativeVulnerability = this.relativeVulnerability
+		outcome.absoluteVulnerability = this.absoluteVulnerability
+		outcome.tpShackle = this.tpShackle * attacker.magicMultiplier
+		if (this.hasSelfEffects) {
+			var selfRawDamage = this.selfDamage * attacker.strengthMultiplier
+				+ this.selfLifeDamagePercent * attacker.life * attacker.powerMultiplier / 100
+			outcome.selfDamage = selfRawDamage > 0 ? Item.shielded(selfRawDamage, attacker.relativeShield, attacker.absoluteShield) : 0
+			outcome.selfRelativeVulnerability = this.selfRelativeVulnerability
+		} else {
+			outcome.selfDamage = 0
+			outcome.selfRelativeVulnerability = 0
+		}
+	}
 
-	/** Damage of one use counted for one turn: direct damage plus one tick of poison. */
-	expectedDamage(attacker, target) {
-		return this.directDamage(attacker, target) + this.poisonDamage(attacker)
+	/** Life the caster steals back from one use dealing `directDamage` and `novaDamage` (EFFECT_STEAL_LIFE). */
+	stolenLife(directDamage, novaDamage) {
+		if (this.stealsLifeFrom == EFFECT_NOVA_DAMAGE) return novaDamage
+		if (this.stealsLifeFrom == EFFECT_DAMAGE) return directDamage
+		return 0
 	}
 }
 

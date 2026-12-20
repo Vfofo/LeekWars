@@ -1,32 +1,52 @@
 /**
  * Tactics: how a fighter spends its TP on a target, for me as well as for an enemy.
  *
- * rankOffensiveItems() prices every ready offensive item against one target; bestCombo() then
- * finds the best TP split over a set of items: one weapon (or none) used several times, chips
- * filling the rest by damage per TP. Every weapon use count is tried because a good chip can
- * beat the last weapon shot.
+ * rankOffensiveItems() prices every ready offensive item against one target (Item.evaluateUse);
+ * bestCombo() then finds the best TP split over a set of items: one weapon (or none) used
+ * several times, chips filling the rest by value per TP. Every weapon use count is tried because
+ * a good chip can beat the last weapon shot. The value of a use is the life the target loses
+ * plus the life the attacker gains (steal life) or loses (its own item hitting it).
+ *
+ * When the attacker has vulnerability items, each candidate combo is evaluated hit by hit,
+ * vulnerability items first: a vulnerability lowers the target's shields for the hits after it.
  */
+include("Item")
 class Combo {
-	damage
+	damage = 0                   // life the target loses: direct, life damage, one poison tick
+	directDamage = 0             // the part life steal (wisdom) applies to
+	novaDamage = 0               // max life the target loses (each use capped by its missing life)
+	attackerLifeChange = 0       // steal life minus the damage of the attacker's own items
 	itemsInFiringOrder = []      // repeated for multiple uses
 
-	constructor(damage) {
-		this.damage = damage
-	}
+	value() { return this.damage + this.attackerLifeChange }
 }
 
 class Tactics {
+	static outcome = new UseOutcome()    // scratch of Item.evaluateUse
+
 	/**
-	 * Ready offensive items of `attacker`, with their damage on `target` stored in
-	 * item.damagePerUse, sorted by damage per TP (insertion sort: the arrays are tiny).
+	 * Ready offensive items of `attacker`, with what one use does to `target` stored in the
+	 * items' per-use fields, sorted by value per TP (insertion sort: the arrays are tiny).
 	 */
 	static rankOffensiveItems(attacker, target) {
 		var rankedItems = []
+		var outcome = Tactics.outcome
+		var missingLife = target.totalLife - target.life
 		for (var item in attacker.offensiveItems) {
 			if (!item.isReady() || item.cost > attacker.tp) continue
-			item.damagePerUse = item.expectedDamage(attacker, target)
-			if (item.damagePerUse <= 0) continue
-			item.damagePerTp = item.damagePerUse / item.cost
+			item.evaluateUse(attacker, target, outcome)
+			var nova = min(outcome.novaDamage, missingLife + outcome.directDamage + outcome.lifeDamage)
+			item.damagePerUse = outcome.lifeLoss()
+			item.rawDirectDamagePerUse = outcome.rawDirectDamage
+			item.directDamagePerUse = outcome.directDamage
+			item.rawLifeDamagePerUse = outcome.rawLifeDamage
+			item.lifeDamagePerUse = outcome.lifeDamage
+			item.poisonDamagePerUse = outcome.poisonDamage
+			item.novaDamagePerUse = nova
+			item.selfLifeChangePerUse = item.stolenLife(outcome.directDamage, nova) - outcome.selfDamage
+			var valuePerUse = item.damagePerUse + item.selfLifeChangePerUse
+			if (valuePerUse <= 0 && !item.hasVulnerability()) continue
+			item.damagePerTp = valuePerUse / item.cost
 			var position = count(rankedItems)
 			push(rankedItems, item)
 			while (position > 0 && rankedItems[position - 1].damagePerTp < item.damagePerTp) {
@@ -45,53 +65,116 @@ class Tactics {
 		return selectedItems
 	}
 
-	/** Best use of `tp` TP over `usableItems` (sorted by damage per TP) for `attacker`. */
-	static bestCombo(usableItems, attacker, tp) {
-		var bestDamage = Tactics.fillWithChips(usableItems, tp, null)
+	/** Best use of `tp` TP over `usableItems` (ranked on `target`) for `attacker`. */
+	static bestCombo(usableItems, attacker, target, tp) {
+		if (attacker.hasVulnerabilityItems) return Tactics.bestComboHitByHit(usableItems, attacker, target, tp)
+		var bestValue = Tactics.fillWithChips(usableItems, tp, null)
 		var bestWeapon = null
 		var bestWeaponUses = 0
 		for (var weapon in usableItems) {
 			if (!weapon.isWeapon) continue
 			var tpAfterSwap = tp - attacker.weaponSwapCost(weapon)
-			var weaponUses = floor(tpAfterSwap / weapon.cost)
-			if (weaponUses > weapon.maxUsesPerTurn) weaponUses = weapon.maxUsesPerTurn
+			var weaponValue = weapon.damagePerUse + weapon.selfLifeChangePerUse
+			var weaponUses = min(floor(tpAfterSwap / weapon.cost), weapon.maxUsesPerTurn)
 			while (weaponUses > 0) {
-				var damage = weaponUses * weapon.damagePerUse
-					+ Tactics.fillWithChips(usableItems, tpAfterSwap - weaponUses * weapon.cost, null)
-				if (damage > bestDamage) {
-					bestDamage = damage
+				var value = weaponUses * weaponValue + Tactics.fillWithChips(usableItems, tpAfterSwap - weaponUses * weapon.cost, null)
+				if (value > bestValue) {
+					bestValue = value
 					bestWeapon = weapon
 					bestWeaponUses = weaponUses
 				}
 				weaponUses--
 			}
 		}
-		var combo = new Combo(bestDamage)
+		var combo = new Combo()
+		var items = combo.itemsInFiringOrder
 		var tpLeft = tp
 		if (bestWeapon != null) {
 			tpLeft -= attacker.weaponSwapCost(bestWeapon) + bestWeaponUses * bestWeapon.cost
-			for (var use = 0; use < bestWeaponUses; use++) push(combo.itemsInFiringOrder, bestWeapon)
+			for (var use = 0; use < bestWeaponUses; use++) push(items, bestWeapon)
 		}
-		Tactics.fillWithChips(usableItems, tpLeft, combo.itemsInFiringOrder)
+		Tactics.fillWithChips(usableItems, tpLeft, items)
+		for (var item in items) {
+			combo.damage += item.damagePerUse
+			combo.directDamage += item.directDamagePerUse
+			combo.novaDamage += item.novaDamagePerUse
+			combo.attackerLifeChange += item.selfLifeChangePerUse
+		}
 		return combo
 	}
 
-	/** Greedy chip fill with `tp`; pushes the chips into `itemsInFiringOrder` when given. */
+	/** bestCombo() for an attacker with vulnerability items: every candidate is evaluated hit by hit. */
+	static bestComboHitByHit(usableItems, attacker, target, tp) {
+		var bestCombo = Tactics.comboHitByHit(usableItems, null, 0, attacker, target, tp)
+		for (var weapon in usableItems) {
+			if (!weapon.isWeapon) continue
+			var weaponUses = min(floor((tp - attacker.weaponSwapCost(weapon)) / weapon.cost), weapon.maxUsesPerTurn)
+			while (weaponUses > 0) {
+				var combo = Tactics.comboHitByHit(usableItems, weapon, weaponUses, attacker, target, tp)
+				if (combo.value() > bestCombo.value()) bestCombo = combo
+				weaponUses--
+			}
+		}
+		return bestCombo
+	}
+
+	/**
+	 * Combo of `weaponUses` uses of `weapon` (or none) plus the greedy chip fill, fired
+	 * vulnerability items first, each hit computed with the target's shields at that moment.
+	 */
+	static comboHitByHit(usableItems, weapon, weaponUses, attacker, target, tp) {
+		var items = []
+		if (weapon != null) {
+			tp -= attacker.weaponSwapCost(weapon) + weaponUses * weapon.cost
+			for (var use = 0; use < weaponUses; use++) push(items, weapon)
+		}
+		Tactics.fillWithChips(usableItems, tp, items)
+		var combo = new Combo()
+		var firingOrder = combo.itemsInFiringOrder
+		for (var item in items) if (item.hasVulnerability()) push(firingOrder, item)
+		for (var item in items) if (!item.hasVulnerability()) push(firingOrder, item)
+		var relativeShield = target.relativeShield
+		var absoluteShield = target.absoluteShield
+		var vulnerabilityAppliedMask = 0        // non-stackable vulnerabilities count once
+		for (var item in firingOrder) {
+			var direct = item.directDamagePerUse
+			var lifeDamage = item.lifeDamagePerUse
+			if (relativeShield != target.relativeShield || absoluteShield != target.absoluteShield) {
+				if (item.damage > 0) direct = Item.shielded(item.rawDirectDamagePerUse, relativeShield, absoluteShield)
+				if (item.lifeDamagePercent > 0) lifeDamage = Item.shielded(item.rawLifeDamagePerUse, relativeShield, absoluteShield)
+			}
+			combo.damage += direct + lifeDamage + item.poisonDamagePerUse
+			combo.directDamage += direct
+			combo.novaDamage += item.novaDamagePerUse
+			combo.attackerLifeChange += item.selfLifeChangePerUse
+			var itemBit = 1 << item.index
+			if (item.hasVulnerability() && (item.isStackable || (vulnerabilityAppliedMask & itemBit) == 0)) {
+				relativeShield -= item.relativeVulnerability
+				absoluteShield -= item.absoluteVulnerability
+				vulnerabilityAppliedMask = vulnerabilityAppliedMask | itemBit
+			}
+		}
+		return combo
+	}
+
+	/** Greedy chip fill with `tp`, value of the chips used; pushes them into `itemsInFiringOrder` when given. */
 	static fillWithChips(usableItems, tp, itemsInFiringOrder) {
-		var damage = 0
+		var value = 0
 		for (var chip in usableItems) {
 			if (chip.isWeapon || chip.cost > tp) continue
-			var uses = floor(tp / chip.cost)
-			if (uses > chip.maxUsesPerTurn) uses = chip.maxUsesPerTurn
+			var uses = min(floor(tp / chip.cost), chip.maxUsesPerTurn)
 			tp -= uses * chip.cost
-			damage += uses * chip.damagePerUse
+			value += uses * (chip.damagePerUse + chip.selfLifeChangePerUse)
 			if (itemsInFiringOrder != null) for (var use = 0; use < uses; use++) push(itemsInFiringOrder, chip)
 		}
-		return damage
+		return value
+	}
+
+	/** What `attacker` deals to `target` in one turn when everything is in range. */
+	static comboPerTurn(attacker, target) {
+		return Tactics.bestCombo(Tactics.rankOffensiveItems(attacker, target), attacker, target, attacker.tp)
 	}
 
 	/** Damage `attacker` deals to `target` in one turn when everything is in range. */
-	static damagePerTurn(attacker, target) {
-		return Tactics.bestCombo(Tactics.rankOffensiveItems(attacker, target), attacker, attacker.tp).damage
-	}
+	static damagePerTurn(attacker, target) { return Tactics.comboPerTurn(attacker, target).damage }
 }

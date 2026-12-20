@@ -9,6 +9,7 @@ include("Grid")
 include("Tactics")
 class Threat {
 	enemy
+	me
 	rankedItems              // its ready offensive items ranked against me
 	allItemsMask = 0         // bit mask of all of them
 	enemyReachableCells      // cells it can reach next turn
@@ -18,6 +19,7 @@ class Threat {
 
 	constructor(enemy, me) {
 		this.enemy = enemy
+		this.me = me
 		this.rankedItems = Tactics.rankOffensiveItems(enemy, me)
 		for (var item in this.rankedItems) this.allItemsMask = this.allItemsMask | (1 << item.index)
 		this.enemyReachableCells = Grid.cellsReachableWithin(enemy.cell, enemy.mp)
@@ -51,7 +53,7 @@ class Threat {
 		var combo
 		if (mapContainsKey(this.comboByItemMask, usableItemsMask)) combo = this.comboByItemMask[usableItemsMask]
 		else {
-			combo = Tactics.bestCombo(Tactics.itemsInMask(this.rankedItems, usableItemsMask), enemy, enemy.tp)
+			combo = Tactics.bestCombo(Tactics.itemsInMask(this.rankedItems, usableItemsMask), enemy, this.me, enemy.tp)
 			this.comboByItemMask[usableItemsMask] = combo
 		}
 		this.comboByMyCell[myCell] = combo
