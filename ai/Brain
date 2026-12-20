@@ -158,6 +158,9 @@ class Brain {
 	static outcome = new UseOutcome()    // scratch of Item.evaluateUse
 	static PLANNINGS_FOR_MP_BUFF = 4 // castMpBuffIfWorthIt needs the operations of about this many plannings left
 	static MAX_HITS_PER_TURN = 4     // hits an absolute vulnerability is assumed to boost, at most (action ranking only)
+	static STANDOFF_TURNS = 3        // my turns in a row with no life lost by anyone before I engage (standoff breaker)
+	static PLANNING_OPERATIONS_SHARE = 0.8   // planning stops trying action sets past this share of the turn's operations
+	static MAX_ACTION_SETS = 2000    // enumeration cap (many cheap long-range items would make it explode)
 
 	me
 	fighterById = [:]                // entity id -> Fighter, created once and refreshed each turn
@@ -181,6 +184,12 @@ class Brain {
 	lifeAtEndOfLastTurn = -1
 	damagePredictedAtEndOfLastTurn = 0   // uncalibrated
 
+	// Standoff: both sides staying just out of each other's reach end in a draw. After
+	// STANDOFF_TURNS quiet turns, end cells are chosen by (damage taken - damage I can deal next turn)
+	totalLifeAtLastTurnStart = -1        // my life + the enemies' life at the start of my last turn
+	quietTurns = 0                       // my turns in a row that started with no life lost since the previous one
+	isStandoff = false
+
 	constructor() {
 		Grid.init()
 		this.me = new Me(getEntity())
@@ -192,6 +201,7 @@ class Brain {
 		this.updateThreatCalibration()
 		this.refreshFightState()
 		if (count(this.enemies) == 0) return null
+		this.updateStandoff()
 		this.castResurrectionIfPossible()
 		if (this.castCleansingIfWorthIt()) this.refreshFightState()
 		var turn = this.planBestTurn()
@@ -199,6 +209,15 @@ class Brain {
 		// Each buff cast means one more planning: only while the operations left allow it
 		while (getOperations() * 2 < getMaxOperations() && this.castBuffIfWorthIt(turn)) turn = this.planBestTurn()
 		this.executeTurn(turn)
+	}
+
+	/** Count the quiet turns (nobody lost life since my last turn start) and switch the standoff breaker. */
+	updateStandoff() {
+		var totalLife = this.me.life
+		for (var enemy in this.enemies) totalLife += enemy.life
+		this.quietTurns = this.totalLifeAtLastTurnStart >= 0 && totalLife >= this.totalLifeAtLastTurnStart ? this.quietTurns + 1 : 0
+		this.totalLifeAtLastTurnStart = totalLife
+		this.isStandoff = this.quietTurns >= Brain.STANDOFF_TURNS
 	}
 
 	/** Compare the damage predicted on my last end cell with the life I actually lost. */
@@ -294,13 +313,18 @@ class Brain {
 		var route = new Route(me.cell, me.mp, jumpChip)
 		this.route = route
 		this.collectPossibleActions(jumpChip)
+		// Most valuable actions first: the enumeration meets their sets first, before its cap
+		this.possibleActions = arraySort(this.possibleActions, function(actionA, actionB) { return actionB.firstUseValue - actionA.firstUseValue })
 		var actionSets = []
 		this.enumerateActionSets(0, 0, 0, 0, [], [:], actionSets)
 		actionSets = arraySort(actionSets, function(setA, setB) { return setB.upperBoundValue - setA.upperBoundValue })
 
 		var bestTurn = null
 		var simulatedVariants = []       // [TP spent, MP left] of the variants simulated so far
+		var operationsLimit = getMaxOperations() * Brain.PLANNING_OPERATIONS_SHARE
 		for (var actionSet in actionSets) {
+			// Sets come best bound first: past the limit, keep the best turn found (no turn lost to too many operations)
+			if (bestTurn != null && getOperations() > operationsLimit) break
 			for (var jumpUsed = 0; jumpUsed <= (jumpChip == null ? 0 : 1); jumpUsed++) {
 				var tpSpent = actionSet.tpCost + (jumpUsed == 1 ? jumpChip.cost : 0)
 				if (tpSpent > me.tp) continue
@@ -450,13 +474,15 @@ class Brain {
 	/**
 	 * Every set of uses of possibleActions[actionIndex..] whose TP (weapon swaps included) fits
 	 * mine, pushed into `actionSets`. `usesPerItem` counts the uses per item already picked.
+	 * Sets using possibleActions[actionIndex] come before the ones skipping it, and the enumeration
+	 * stops at MAX_ACTION_SETS sets.
 	 */
 	enumerateActionSets(actionIndex, upperBoundValue, tpCost, fireCellGroupMask, actionUses, usesPerItem, actionSets) {
+		if (count(actionSets) >= Brain.MAX_ACTION_SETS) return null
 		if (actionIndex == count(this.possibleActions)) {
 			push(actionSets, new ActionSet(upperBoundValue, tpCost, fireCellGroupMask, actionUses))
 			return null
 		}
-		this.enumerateActionSets(actionIndex + 1, upperBoundValue, tpCost, fireCellGroupMask, actionUses, usesPerItem, actionSets)
 		var me = this.me
 		var action = this.possibleActions[actionIndex]
 		var item = action.item
@@ -478,6 +504,7 @@ class Brain {
 				fireCellGroupMask | (1 << action.fireCellGroupIndex), newActionUses, usesPerItem, actionSets)
 		}
 		usesPerItem[item.index] = usesAlready
+		this.enumerateActionSets(actionIndex + 1, upperBoundValue, tpCost, fireCellGroupMask, actionUses, usesPerItem, actionSets)
 	}
 
 	/**
@@ -685,6 +712,8 @@ class Brain {
 		var endCell = -1
 		var lifeLost = 0
 		var hitsTaken = 0
+		var isEndCellWorthEngaging = false   // standoff: I take there no more than I can deal back next turn
+		var isStandoff = this.isStandoff
 		var comboByEnemy = []            // on the chosen cell: each enemy's Combo (null if dead) ...
 		var shareByEnemy = []            // ... and the share of it its TP left allows (shackles)
 		for (var cell : var entry in endCells) {
@@ -705,8 +734,22 @@ class Brain {
 				push(cellComboByEnemy, combo)
 				push(cellShareByEnemy, share)
 			}
-			if (endCell == -1 || damage < lifeLost || (damage == lifeLost && this.isCloserToEnemies(cell, endCell))) {
+			// Standoff: the nearest cell to the enemies where I take no more than I can deal back next turn
+			var isWorthEngaging = false
+			if (isStandoff) {
+				var bestNextTurnDamage = 0
+				for (var enemyIndex = 0; enemyIndex < enemyCount; enemyIndex++) {
+					if (enemyLifeAfter[enemyIndex] > 0) bestNextTurnDamage = max(bestNextTurnDamage, this.myNextTurnDamageFrom(cell, enemyIndex))
+				}
+				isWorthEngaging = bestNextTurnDamage > 0 && damage <= bestNextTurnDamage
+			}
+			var isBetter = endCell == -1
+			if (!isBetter && isWorthEngaging != isEndCellWorthEngaging) isBetter = isWorthEngaging
+			else if (!isBetter && isWorthEngaging) isBetter = this.isCloserToEnemies(cell, endCell) || (!this.isCloserToEnemies(endCell, cell) && damage < lifeLost)
+			else if (!isBetter) isBetter = damage < lifeLost || (damage == lifeLost && this.isCloserToEnemies(cell, endCell))
+			if (isBetter) {
 				endCell = cell
+				isEndCellWorthEngaging = isWorthEngaging
 				lifeLost = damage
 				hitsTaken = hits
 				comboByEnemy = cellComboByEnemy

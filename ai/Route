@@ -48,6 +48,8 @@ class FiringStep {
 }
 
 class Route {
+	static JUMP_LANDINGS_BUDGET = 4000   // landing cells looked at per action set: fewer jump origins for a long jump
+
 	startCell
 	movementPoints
 	jumpChip                     // teleport Item usable this turn, or null
@@ -56,11 +58,19 @@ class Route {
 	displacementGroupsByEnemy = [:]  // enemy index -> mask of its displacement groups
 	fireCellsCache = [:]         // groupMask * 2 + jumpUsed -> map cell -> RouteEntry
 	reachableCellsCache = [:]    // groupMask * 2 + jumpUsed -> map cell -> RouteEntry
+	landingCellsCache = [:]      // jump origin cell -> cells the jump can land on from it
+	maxJumpOrigins = 0           // jump origins tried per action set, cheapest walks first
 
 	constructor(startCell, movementPoints, jumpChip) {
 		this.startCell = startCell
 		this.movementPoints = movementPoints
 		this.jumpChip = jumpChip
+		if (jumpChip != null) {
+			var maxRange = jumpChip.maxRange
+			var minRange = jumpChip.minRange
+			var landingArea = 2 * maxRange * (maxRange + 1) - 2 * minRange * (minRange - 1)   // cells at minRange..maxRange
+			this.maxJumpOrigins = max(4, floor(Route.JUMP_LANDINGS_BUDGET / max(1, landingArea)))
+		}
 		this.fireCellsCache[0] = [startCell: new RouteEntry(0, -1, -1, -1, -1)]
 		this.fireCellsCache[1] = [:]
 	}
@@ -117,18 +127,42 @@ class Route {
 			startEntries[cell] = new RouteEntry(fireEntry.mpSpent, cell, -1, -1, -1)
 		}
 		if (jumpUsed == 1 && this.jumpChip != null) {
-			var jumpChip = this.jumpChip
-			for (var cell : var walk in this.cellsReachableAfter(groupMask, 0)) {
-				for (var landingCell in Grid.freeCellsWithinRange(cell, jumpChip.minRange, jumpChip.maxRange)) {
-					if (!mapContainsKey(startEntries, landingCell) || startEntries[landingCell].mpSpent > walk.mpSpent) {
-						startEntries[landingCell] = new RouteEntry(walk.mpSpent, walk.previousFireCell, -1, cell, landingCell)
+			// Jump origins by MP spent, cheapest first; a long jump (fewer origins) lands almost anywhere from any of them
+			var walks = this.cellsReachableAfter(groupMask, 0)
+			var originsByMpSpent = []
+			for (var mpSpent = 0; mpSpent <= this.movementPoints; mpSpent++) push(originsByMpSpent, [])
+			for (var cell : var walk in walks) push(originsByMpSpent[walk.mpSpent], cell)
+			var originsLeft = this.maxJumpOrigins
+			for (var origins in originsByMpSpent) {
+				for (var cell in origins) {
+					if (originsLeft-- <= 0) break
+					var walk = walks[cell]
+					for (var landingCell in this.landingCellsFrom(cell)) {
+						if (!mapContainsKey(startEntries, landingCell) || startEntries[landingCell].mpSpent > walk.mpSpent) {
+							startEntries[landingCell] = new RouteEntry(walk.mpSpent, walk.previousFireCell, -1, cell, landingCell)
+						}
 					}
 				}
+				if (originsLeft <= 0) break
 			}
 		}
 		var reachableCells = this.expandByWalking(startEntries)
 		this.reachableCellsCache[cacheKey] = reachableCells
 		return reachableCells
+	}
+
+	/** Cells the jump chip can land on from `originCell` (free, in range, in sight if it needs it), cached for the turn. */
+	landingCellsFrom(originCell) {
+		if (mapContainsKey(this.landingCellsCache, originCell)) return this.landingCellsCache[originCell]
+		var jumpChip = this.jumpChip
+		var landingCells = Grid.freeCellsWithinRange(originCell, jumpChip.minRange, jumpChip.maxRange)
+		if (jumpChip.needsLineOfSight) {
+			var visibleCells = []
+			for (var cell in landingCells) if (lineOfSight(originCell, cell)) push(visibleCells, cell)
+			landingCells = visibleCells
+		}
+		this.landingCellsCache[originCell] = landingCells
+		return landingCells
 	}
 
 	/**
