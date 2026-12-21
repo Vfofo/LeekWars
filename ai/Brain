@@ -1166,33 +1166,32 @@ class Brain {
 	}
 
 	/**
-	 * A ready TP buff whose TP for sure (lowest roll, no critical hit), over the turns it lasts,
-	 * covers its cost is cast before planning: the turn is planned with its TP. A non-stackable
-	 * one replaces its own active effect, whose TP still to come is not counted.
+	 * A ready TP buff whose TP for sure this turn (lowest roll, no critical hit) covers its cost
+	 * is cast before planning: the turn is planned with its TP. A non-stackable one replaces its
+	 * own active effect: only the TP it adds to that effect counts.
 	 */
 	castTpBuffsPayingForThemselves() {
 		var me = this.me
-		var activeTpBuffs = null          // item id -> [TP per turn, turns left] of its active TP buffs
+		var activeTpBuffs = null          // item id -> TP its active TP buffs give
 		for (var item in me.buffItems) {
 			if (item.relativeTpBuffMin <= 0 && item.rawTpBuffMin <= 0) continue
 			if (!item.isReady() || item.cost > me.tp || item.isFiredAtEnemy || !item.canHit(me.cell, me.cell)) continue
-			var tpForSure = item.guaranteedTpGain(me) * item.buffDuration
+			var tpForSure = item.guaranteedTpGain(me)
 			if (!item.isStackable) {
 				if (activeTpBuffs == null) activeTpBuffs = this.activeTpBuffsOnMe()
-				if (mapContainsKey(activeTpBuffs, item.id)) tpForSure -= activeTpBuffs[item.id][0] * activeTpBuffs[item.id][1]
+				if (mapContainsKey(activeTpBuffs, item.id)) tpForSure -= activeTpBuffs[item.id]
 			}
 			if (tpForSure >= item.cost && me.useItemOn(item, me.id) >= 0) me.refreshSnapshot()
 		}
 	}
 
-	/** Item id -> [TP per turn, turns left] of the TP buffs active on me. */
+	/** Item id -> TP the TP buffs of that item active on me give. */
 	activeTpBuffsOnMe() {
 		var buffs = [:]
 		for (var effect in getEffects(this.me.id)) {
 			if (effect[0] != EFFECT_BUFF_TP && effect[0] != EFFECT_RAW_BUFF_TP) continue
 			var itemId = effect[5]
-			if (!mapContainsKey(buffs, itemId)) buffs[itemId] = [0, effect[3]]
-			buffs[itemId][0] += effect[1]
+			buffs[itemId] = (mapContainsKey(buffs, itemId) ? buffs[itemId] : 0) + effect[1]
 		}
 		return buffs
 	}
