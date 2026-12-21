@@ -128,6 +128,10 @@ class Item {
 	// Boss chips (awakening, kill, apocalypse, divine protection, exasperation): left out of the
 	// AI's items (see allItemsOf)
 	static BOSS_CHIP_IDS = [415: true, 417: true, 418: true, 419: true, 425: true]
+	// Area type -> [shape, radius] of the game's area masks (0 circle, 1 plus, 2 X, 3 square); the
+	// other areas (lines, first in line, every enemy or ally) count as their aimed cell only
+	static AREA_SHAPES = [1: [0, 0], 3: [0, 1], 4: [0, 2], 5: [0, 3], 6: [1, 2], 7: [1, 3],
+		8: [2, 1], 9: [2, 2], 10: [2, 3], 11: [3, 1], 12: [3, 2]]
 
 	id
 	index                   // position in its owner's item list, used as a bit in item masks
@@ -140,6 +144,12 @@ class Item {
 	isWeapon = false
 	oncePerFight = false    // chip cooldown -1
 	isFiredAtEnemy = false  // otherwise cast on its owner (buffs, heals, shields) or on a cell (teleport)
+	// Effects on the caster multiplied by the targets in the item's area (covetousness, precipitation,
+	// vampirization): the caster itself is never one of the targets, so cast on itself it gives
+	// nothing. Fired at a cell, and only with 2 targets or more in its area (Brain.perTargetAims)
+	gainsPerTarget = false
+	perTargetFlags = 0      // target flags of those effects: which entities count as targets
+	areaOffsets = []        // [dx, dy] of its area's cells around the aimed cell (only read when gainsPerTarget)
 
 	// Average effect values (before the caster's stats), summed over the effects. Each item is
 	// counted for one turn: one tick of poison (it ticks at the start of each of the target's
@@ -236,6 +246,11 @@ class Item {
 				this.isFiredAtEnemy = true
 			}
 			if (effect[0] == EFFECT_TELEPORT) this.isTeleport = true
+			if (Item.isOnCaster(effect) && (effect[5] & EFFECT_MODIFIER_MULTIPLIED_BY_TARGETS) != 0) {
+				this.gainsPerTarget = true
+				this.isFiredAtEnemy = true
+				this.perTargetFlags = this.perTargetFlags | effect[4]
+			}
 			// A harmful state on enemies (hemorrhage, neutronium) makes the item fired at an enemy too
 			if (effect[0] == EFFECT_ADD_STATE && !Item.isOnCaster(effect) && (effect[4] & EFFECT_TARGET_ENEMIES) != 0
 				&& mapContainsKey(Item.HARMFUL_STATES, round(effect[1]))) this.isFiredAtEnemy = true
@@ -269,9 +284,27 @@ class Item {
 		this.scalingStatMask = mask
 	}
 
-	/** TP this buff gives `caster` per turn for sure (lowest roll, no critical hit; game rounding). */
-	guaranteedTpGain(caster) {
-		return round(this.relativeTpBuffMin * (1 + caster.stats[Stat.SCIENCE] / 100)) + round(this.rawTpBuffMin)
+	/**
+	 * TP this buff gives `caster` per turn for sure (lowest roll, no critical hit; game rounding),
+	 * with `targetCount` targets in its area (1 for a buff cast on itself, see gainsPerTarget).
+	 */
+	guaranteedTpGain(caster, targetCount) {
+		return round(this.relativeTpBuffMin * (1 + caster.stats[Stat.SCIENCE] / 100) * targetCount) + round(this.rawTpBuffMin * targetCount)
+	}
+
+	/** [dx, dy] of the cells of area `areaType` around its aimed cell (game masks, see AREA_SHAPES). */
+	static areaOffsetsOf(areaType) {
+		var shape = mapContainsKey(Item.AREA_SHAPES, areaType) ? Item.AREA_SHAPES[areaType] : [0, 0]
+		var radius = shape[1]
+		var offsets = []
+		for (var dx = -radius; dx <= radius; dx++) {
+			for (var dy = -radius; dy <= radius; dy++) {
+				var isInArea = shape[0] == 0 ? abs(dx) + abs(dy) <= radius
+					: (shape[0] == 1 ? (dx == 0 || dy == 0) : (shape[0] == 2 ? abs(dx) == abs(dy) : true))
+				if (isInArea) push(offsets, [dx, dy])
+			}
+		}
+		return offsets
 	}
 
 	/** Whether this buff raises a stat that scales `item`'s effects. */
@@ -408,8 +441,9 @@ class Item {
 
 	/** Every stat buff: `isRelative` ones scale with the caster's science (damage return: agility). */
 	readStatBuff(effect, stat, isRelative) {
-		// The teleport chips' own agility buff on the caster comes with the jump: not a buff to cast
-		if (this.isFiredAtEnemy || this.isTeleport) return null
+		// The teleport chips' own agility buff on the caster comes with the jump: not a buff to cast.
+		// A gain per target is kept in the same fields, per target (statGained x target count)
+		if ((this.isFiredAtEnemy && !this.gainsPerTarget) || this.isTeleport) return null
 		if (isRelative) this.relativeStatBuff[stat] += Item.averageValue(effect)
 		else this.rawStatBuff[stat] += Item.averageValue(effect)
 		if (stat == Stat.TP) {
@@ -494,13 +528,14 @@ class Item {
 	}
 	/** A stat buff to cast on itself, MP apart (castMpBuffIfWorthIt plans those). */
 	isBuff() {
+		if (this.gainsPerTarget) return false
 		for (var stat = 0; stat < Stat.COUNT; stat++) {
 			if (stat != Stat.MP && (this.relativeStatBuff[stat] > 0 || this.rawStatBuff[stat] > 0)) return true
 		}
 		return false
 	}
 	isShackle() { return this.statShackle[Stat.TP] > 0 || this.statShackle[Stat.MP] > 0 || this.hasStatShackle }
-	isMpBuff() { return this.relativeStatBuff[Stat.MP] > 0 || this.rawStatBuff[Stat.MP] > 0 }
+	isMpBuff() { return !this.gainsPerTarget && (this.relativeStatBuff[Stat.MP] > 0 || this.rawStatBuff[Stat.MP] > 0) }
 	hasVulnerability() { return this.relativeVulnerability > 0 || this.absoluteVulnerability > 0 }
 
 	/**
@@ -514,6 +549,9 @@ class Item {
 
 	/** MP the caster gains (the game rounds it). */
 	mpGained(caster) { return round(this.statGained(caster, Stat.MP)) }
+
+	/** MP the caster of a gain per target gains with `targetCount` targets in its area. */
+	mpGainedOnTargets(caster, targetCount) { return round(this.statGained(caster, Stat.MP) * targetCount) }
 
 	/** How much of `stat` one use takes from its target. */
 	statRemoved(attacker, stat) {
@@ -640,6 +678,7 @@ class Weapon extends Item {
 		super(id, getWeaponCost(id), getWeaponMinRange(id), getWeaponMaxRange(id),
 			getWeaponLaunchType(id), weaponNeedLos(id), getWeaponMaxUses(id), getWeaponEffects(id))
 		this.isWeapon = true
+		if (this.gainsPerTarget) this.areaOffsets = Item.areaOffsetsOf(getWeaponArea(id))
 	}
 
 	useOnEntity(entityId) { return useWeapon(entityId) }
@@ -657,6 +696,7 @@ class Chip extends Item {
 			getChipLaunchType(id), chipNeedLos(id), getChipMaxUses(id), getChipEffects(id))
 		this.ownerId = ownerId
 		this.cooldown = getChipCooldown(id)
+		if (this.gainsPerTarget) this.areaOffsets = Item.areaOffsetsOf(getChipArea(id))
 		if (this.cooldown != 0) this.maxUsesPerTurn = 1
 		this.oncePerFight = this.cooldown < 0
 	}

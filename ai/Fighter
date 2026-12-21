@@ -86,6 +86,7 @@ class Fighter {
 	damageErosion                // expected erosion of its damage and of its poison (critical hits erode more)
 	poisonErosion
 	mpBuffItems = []             // items that give MP to their caster
+	perTargetItems = []          // non-offensive gains per target in the area (Item.gainsPerTarget)
 
 	constructor(id) {
 		this.id = id
@@ -101,6 +102,7 @@ class Fighter {
 			if (item.isSupport()) push(this.supportItems, item)
 			if (item.isBuff()) push(this.buffItems, item)
 			if (item.isMpBuff()) push(this.mpBuffItems, item)
+			if (item.gainsPerTarget && !item.isOffensive()) push(this.perTargetItems, item)
 			if (item.isShackle()) push(this.shackleItems, item)
 			if (item.hasVulnerability()) this.hasVulnerabilityItems = true
 			if (item.isTeleport) this.jumpChip = item
