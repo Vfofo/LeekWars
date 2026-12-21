@@ -64,6 +64,7 @@ class Action {
 	mpRemoved            // MP it takes from the enemy for its next turn
 	landingCell          // displacement: where the enemy ends up (fired from this action's fire cells), else -1
 	firstUseValue        // upper bound of what the first use is worth: damage, prevented damage, my life change
+	aimCellByFireCell = null     // gain per target (Item.gainsPerTarget): fire cell -> cell to aim at, else null
 	nextUseValue         // what each further use adds (a non-stackable effect is replaced, not added)
 
 	constructor(item, enemyIndex, fireCellGroupIndex, outcome, vulnerabilityGain, tpRemoved, mpRemoved, landingCell, instantValue, lastingValue) {
@@ -177,6 +178,7 @@ class Brain {
 	possibleActions                  // Actions of this turn
 	hitGroupMaskByEnemy              // per enemy: mask of the Route groups of actions dealing it direct or life damage
 	groupsNeedingHitOnEnemy          // [group bit, enemy index] of liberations kept only in a set hitting that enemy
+	perTargetAimsByItem = [:]        // item index -> perTargetAims() of the turn
 
 	// Calibration: the threat model assumes each enemy spends all its TP on me; what it really
 	// deals is learnt as threatCalibration = damage taken / damage predicted, over the fight
@@ -256,6 +258,7 @@ class Brain {
 		}
 		for (var allyId in getAliveAllies()) if (allyId != me.id) push(blockedCells, getCell(allyId))
 		Grid.setBlockedCells(blockedCells)
+		this.perTargetAimsByItem = [:]
 		this.measureDamagePerTurn()
 		this.threatOfEnemy = []
 		this.threatCache = [:]
@@ -500,6 +503,113 @@ class Brain {
 				}
 			}
 		}
+		this.collectPerTargetActions(reachableCells)
+	}
+
+	/**
+	 * Gains per target with an instant gain (vampirization: a heal on me per target), V's rule:
+	 * only planned with 2 targets or more in the area. One action per target count, fired from the
+	 * cells that can aim at a cell with at least that many targets (the most targets from each
+	 * cell). TP and MP gains per target are cast before planning, from my cell
+	 * (castTpBuffsPayingForThemselves, castMpBuffIfWorthIt).
+	 */
+	collectPerTargetActions(reachableCells) {
+		var me = this.me
+		var outcome = Brain.outcome
+		for (var item in me.perTargetItems) {
+			if (!item.hasSelfEffects || !item.isReady() || item.cost > me.tp) continue
+			var aims = this.perTargetAims(item)
+			if (count(aims) == 0) continue
+			var bestAimByCell = [:]          // fire cell -> its aim with the most targets
+			var targetCounts = [:]
+			for (var cell : var reachable in reachableCells) {
+				for (var aim in aims) {
+					if (item.canHit(cell, aim[1])) {
+						bestAimByCell[cell] = aim
+						targetCounts[aim[0]] = true
+						break
+					}
+				}
+			}
+			// The item has no effect on its targets: the action's enemy (the first one) only gives it a place in the plan
+			item.evaluateUse(me, this.enemies[0], outcome)
+			var healPerTarget = outcome.selfHeal
+			var absoluteShieldPerTarget = outcome.selfAbsoluteShield
+			var relativeShieldPerTarget = outcome.selfRelativeShield
+			for (var targetCount : var present in targetCounts) {
+				outcome.selfHeal = healPerTarget * targetCount
+				outcome.selfAbsoluteShield = absoluteShieldPerTarget * targetCount
+				outcome.selfRelativeShield = relativeShieldPerTarget * targetCount
+				var lifeGain = min(outcome.selfHeal, me.totalLife - me.life)
+				var shieldValue = outcome.selfAbsoluteShield * 2 + this.enemyDamagePerTurnOnMe[0] * outcome.selfRelativeShield / 100
+				if (lifeGain + shieldValue <= 0) continue
+				var fireCells = [:]
+				var aimCellByFireCell = [:]
+				for (var cell : var aim in bestAimByCell) {
+					if (aim[0] < targetCount) continue
+					fireCells[cell] = true
+					aimCellByFireCell[cell] = aim[1]
+				}
+				var groupIndex = this.route.addFireCellGroup(fireCells, 0, false, false)
+				var action = new Action(item, 0, groupIndex, outcome, [0, 0], 0, 0, -1, lifeGain, shieldValue)
+				action.aimCellByFireCell = aimCellByFireCell
+				push(this.possibleActions, action)
+			}
+		}
+	}
+
+	/**
+	 * Cells to aim gain per target `item` at with 2 targets or more in its area: [target count,
+	 * cell] pairs, the most targets first (cached for the turn). Its targets are the enemies its
+	 * target flags allow (summons or not); I never am one (the game skips the caster).
+	 */
+	perTargetAims(item) {
+		if (mapContainsKey(this.perTargetAimsByItem, item.index)) return this.perTargetAimsByItem[item.index]
+		var flags = item.perTargetFlags
+		var targetCells = []
+		if ((flags & EFFECT_TARGET_ENEMIES) != 0) {
+			for (var enemy in this.enemies) {
+				if (enemy.isAlive() && (flags & (isSummon(enemy.id) ? EFFECT_TARGET_SUMMONS : EFFECT_TARGET_NON_SUMMONS)) != 0) push(targetCells, enemy.cell)
+			}
+		}
+		var aims = []
+		if (count(targetCells) >= 2) {
+			var targetCountByCell = [:]
+			var cellByCoordinates = Grid.CELL_BY_COORDINATES
+			var isObstacle = Grid.IS_OBSTACLE
+			for (var targetCell in targetCells) {
+				var x = Grid.CELL_X[targetCell]
+				var y = Grid.CELL_Y[targetCell]
+				// The area masks are symmetric: a target is in the area of every cell of its own area
+				for (var offset in item.areaOffsets) {
+					var key = Grid.coordinatesKey(x + offset[0], y + offset[1])
+					if (!mapContainsKey(cellByCoordinates, key)) continue
+					var aimCell = cellByCoordinates[key]
+					if (!isObstacle[aimCell]) targetCountByCell[aimCell] = mapContainsKey(targetCountByCell, aimCell) ? targetCountByCell[aimCell] + 1 : 1
+				}
+			}
+			for (var aimCell : var targetCount in targetCountByCell) if (targetCount >= 2) push(aims, [targetCount, aimCell])
+			aims = arraySort(aims, function(aimA, aimB) { return aimB[0] - aimA[0] })
+		}
+		this.perTargetAimsByItem[item.index] = aims
+		return aims
+	}
+
+	/**
+	 * [target count, cell to aim at] of a self gain cast from my cell: [1, -1] for a buff cast on
+	 * myself, the aim with the most targets for a gain per target (2 or more), null if none.
+	 */
+	targetsFromMyCell(item) {
+		var me = this.me
+		if (!item.gainsPerTarget) return item.isFiredAtEnemy || !item.canHit(me.cell, me.cell) ? null : [1, -1]
+		for (var aim in this.perTargetAims(item)) if (item.canHit(me.cell, aim[1])) return aim
+		return null
+	}
+
+	/** Cast `item` on myself, or on `aimCell` unless it is -1 (gain per target). */
+	castOnMeOrCell(item, aimCell) {
+		var me = this.me
+		return aimCell == -1 ? me.useItemOn(item, me.id) : me.useItemOnCell(item, aimCell)
 	}
 
 	/**
@@ -1071,13 +1181,22 @@ class Brain {
 		// One planning with the buff, maybe one more after casting it: only if the operations left allow
 		if (getOperations() * Brain.PLANNINGS_FOR_MP_BUFF > getMaxOperations()) return false
 		var item = null                  // the ready MP buff giving the most MP (the cheapest on a tie)
-		for (var candidate in me.mpBuffItems) {
-			if (!candidate.isReady() || candidate.cost > me.tp || candidate.mpGained(me) <= 0 || !candidate.canHit(me.cell, me.cell)) continue
-			if (item == null || candidate.mpGained(me) > item.mpGained(me)
-				|| (candidate.mpGained(me) == item.mpGained(me) && candidate.cost < item.cost)) item = candidate
+		var mpGained = 0
+		var aimCell = -1                 // gain per target: cell it is aimed at
+		for (var items in [me.mpBuffItems, me.perTargetItems]) {
+			for (var candidate in items) {
+				if (!candidate.isReady() || candidate.cost > me.tp) continue
+				var targets = this.targetsFromMyCell(candidate)
+				if (targets == null) continue
+				var candidateMp = candidate.gainsPerTarget ? candidate.mpGainedOnTargets(me, targets[0]) : candidate.mpGained(me)
+				if (candidateMp > 0 && (item == null || candidateMp > mpGained || (candidateMp == mpGained && candidate.cost < item.cost))) {
+					item = candidate
+					mpGained = candidateMp
+					aimCell = targets[1]
+				}
+			}
 		}
 		if (item != null) {
-			var mpGained = item.mpGained(me)
 			var mp = me.mp
 			var tp = me.tp
 			// planBestTurn() replaces the plan state `turn` refers to: keep it to restore it
@@ -1089,7 +1208,7 @@ class Brain {
 			var buffedTurn = this.planBestTurn()
 			me.mp = mp
 			me.tp = tp
-			if (buffedTurn.isBetterThan(turn) && me.useItemOn(item, me.id) >= 0) {
+			if (buffedTurn.isBetterThan(turn) && this.castOnMeOrCell(item, aimCell) >= 0) {
 				me.refreshSnapshot()
 				return true
 			}
@@ -1168,20 +1287,24 @@ class Brain {
 	/**
 	 * A ready TP buff whose TP for sure this turn (lowest roll, no critical hit) covers its cost
 	 * is cast before planning: the turn is planned with its TP. A non-stackable one replaces its
-	 * own active effect: only the TP it adds to that effect counts.
+	 * own active effect: only the TP it adds to that effect counts. A TP gain per target
+	 * (covetousness) counts the targets in its area from my cell, 2 or more.
 	 */
 	castTpBuffsPayingForThemselves() {
 		var me = this.me
 		var activeTpBuffs = null          // item id -> TP its active TP buffs give
-		for (var item in me.buffItems) {
-			if (item.relativeTpBuffMin <= 0 && item.rawTpBuffMin <= 0) continue
-			if (!item.isReady() || item.cost > me.tp || item.isFiredAtEnemy || !item.canHit(me.cell, me.cell)) continue
-			var tpForSure = item.guaranteedTpGain(me)
-			if (!item.isStackable) {
-				if (activeTpBuffs == null) activeTpBuffs = this.activeTpBuffsOnMe()
-				if (mapContainsKey(activeTpBuffs, item.id)) tpForSure -= activeTpBuffs[item.id]
+		for (var items in [me.buffItems, me.perTargetItems]) {
+			for (var item in items) {
+				if ((item.relativeTpBuffMin <= 0 && item.rawTpBuffMin <= 0) || !item.isReady() || item.cost > me.tp) continue
+				var targets = this.targetsFromMyCell(item)
+				if (targets == null) continue
+				var tpForSure = item.guaranteedTpGain(me, targets[0])
+				if (!item.isStackable) {
+					if (activeTpBuffs == null) activeTpBuffs = this.activeTpBuffsOnMe()
+					if (mapContainsKey(activeTpBuffs, item.id)) tpForSure -= activeTpBuffs[item.id]
+				}
+				if (tpForSure >= item.cost && this.castOnMeOrCell(item, targets[1]) >= 0) me.refreshSnapshot()
 			}
-			if (tpForSure >= item.cost && me.useItemOn(item, me.id) >= 0) me.refreshSnapshot()
 		}
 	}
 
@@ -1395,7 +1518,7 @@ class Brain {
 		var usesByGroup = [:]            // fire-cell group -> [item, enemy, uses, lowers the enemy's shields]
 		for (var actionUse in turn.actionSet.actionUses) {
 			var action = this.possibleActions[actionUse[0]]
-			usesByGroup[action.fireCellGroupIndex] = [action.item, this.enemies[action.enemyIndex], actionUse[1], action.hasVulnerability]
+			usesByGroup[action.fireCellGroupIndex] = [action.item, this.enemies[action.enemyIndex], actionUse[1], action.hasVulnerability, action.aimCellByFireCell]
 		}
 		var estimateBefore = Brain.ESTIMATE_LOG ? this.estimateSnapshot() : null
 		if (groupMask != 0) {
@@ -1470,12 +1593,21 @@ class Brain {
 		return false
 	}
 
-	/** Fire [item, enemy, uses] from my cell (stops when the enemy dies or my TP runs out). */
+	/**
+	 * Fire [item, enemy, uses, lowers its shields, aim cells] from my cell (stops when the enemy
+	 * dies or my TP runs out). A gain per target is aimed at the cell planned for my cell.
+	 */
 	fireUses(uses) {
 		var me = this.me
 		var item = uses[0]
 		var enemy = uses[1]
+		var aimCellByFireCell = uses[4]
 		for (var use = 0; use < uses[2]; use++) {
+			if (aimCellByFireCell != null) {
+				if (me.tp < item.cost || !mapContainsKey(aimCellByFireCell, me.cell)) break
+				me.useItemOnCell(item, aimCellByFireCell[me.cell])
+				continue
+			}
 			if (!enemy.isAlive() || me.tp < item.cost + me.weaponSwapCost(item)) break
 			if (item.pushesTarget || item.attractsTarget) me.useItemOnCell(item, item.landingCell(me.cell, enemy.cell))
 			else me.useItemOn(item, enemy.id)

@@ -85,7 +85,7 @@ def scenario(cfg, seed, ai):
 
 def analyse(d):
 	f = d["fight"]
-	ids = [l["id"] for l in f["leeks"]]
+	ids = sorted(l["id"] for l in f["leeks"])  # generator ids: 0 = side A, 1 = side B, then summons (the list follows turn order)
 	life = {l["id"]: l["life"] for l in f["leeks"]}
 	dealt, healed, used = Counter(), Counter(), {i: Counter() for i in ids}
 	first_damage_turn, turn, current, weapon = None, 0, None, {i: None for i in ids}
