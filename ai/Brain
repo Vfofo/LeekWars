@@ -213,6 +213,7 @@ class Brain {
 		var isCleansed = this.castCleansingIfWorthIt()
 		if (this.castLiberationToSave()) isCleansed = true
 		if (isCleansed) this.refreshFightState()
+		this.castTpBuffsPayingForThemselves()
 		var turn = this.planBestTurn()
 		if (this.castMpBuffIfWorthIt(turn)) turn = this.planBestTurn()
 		// Each buff cast means one more planning: only while the operations left allow it
@@ -1119,7 +1120,7 @@ class Brain {
 			for (var stat = 0; stat < Stat.COUNT; stat++) gains[stat] = item.statGained(me, stat)
 			var tp = me.tp
 			me.addStats(gains, 1)
-			var offenceThisTurn = this.offenceValue(target, tp - item.cost)
+			var offenceThisTurn = this.offenceValue(target, tp - item.cost + gains[Stat.TP])   // TP buffs give their TP at once
 			var offenceNextTurns = gains[Stat.TP] > 0 ? this.offenceValue(target, tp + gains[Stat.TP]) : this.offenceValue(target, tp)
 			var defenceGain = this.buffDefenceValue(turn) - defenceWithoutBuff
 			me.addStats(gains, -1)
@@ -1162,6 +1163,69 @@ class Brain {
 			}
 		}
 		return false
+	}
+
+	/**
+	 * A ready TP buff whose TP for sure (lowest roll, no critical hit), over the turns it lasts,
+	 * covers its cost is cast before planning: the turn is planned with its TP. A non-stackable
+	 * one replaces its own active effect, whose TP still to come is not counted.
+	 */
+	castTpBuffsPayingForThemselves() {
+		var me = this.me
+		var activeTpBuffs = null          // item id -> [TP per turn, turns left] of its active TP buffs
+		for (var item in me.buffItems) {
+			if (item.relativeTpBuffMin <= 0 && item.rawTpBuffMin <= 0) continue
+			if (!item.isReady() || item.cost > me.tp || item.isFiredAtEnemy || !item.canHit(me.cell, me.cell)) continue
+			var tpForSure = item.guaranteedTpGain(me) * item.buffDuration
+			if (!item.isStackable) {
+				if (activeTpBuffs == null) activeTpBuffs = this.activeTpBuffsOnMe()
+				if (mapContainsKey(activeTpBuffs, item.id)) tpForSure -= activeTpBuffs[item.id][0] * activeTpBuffs[item.id][1]
+			}
+			if (tpForSure >= item.cost && me.useItemOn(item, me.id) >= 0) me.refreshSnapshot()
+		}
+	}
+
+	/** Item id -> [TP per turn, turns left] of the TP buffs active on me. */
+	activeTpBuffsOnMe() {
+		var buffs = [:]
+		for (var effect in getEffects(this.me.id)) {
+			if (effect[0] != EFFECT_BUFF_TP && effect[0] != EFFECT_RAW_BUFF_TP) continue
+			var itemId = effect[5]
+			if (!mapContainsKey(buffs, itemId)) buffs[itemId] = [0, effect[3]]
+			buffs[itemId][0] += effect[1]
+		}
+		return buffs
+	}
+
+	/**
+	 * With TP left at the very end of the turn, equip the weapon I will fire first next turn, so
+	 * that the next turn does not pay the swap: the weapon of my best combo from `endCell` (where I
+	 * stand) on the
+	 * enemy I deal the most to (my reach), or with no enemy in reach, of my best combo on the most
+	 * dangerous one.
+	 */
+	equipNextTurnWeapon(endCell) {
+		var me = this.me
+		if (me.tp < 1 || me.isAmputated) return null
+		var tpLeft = me.tp
+		me.tp = getTotalTP(me.id)         // the combos are those of a full turn
+		var bestCombo = null
+		for (var enemyIndex = 0; enemyIndex < count(this.enemies); enemyIndex++) {
+			if (!this.enemies[enemyIndex].isAlive()) continue
+			var combo = this.myReach(enemyIndex).comboFrom(endCell)
+			if (combo.damage > 0 && (bestCombo == null || combo.damage > bestCombo.damage)) bestCombo = combo
+		}
+		if (bestCombo == null) bestCombo = Tactics.comboPerTurn(me, this.mostDangerousEnemy())
+		me.tp = tpLeft
+		for (var item in bestCombo.itemsInFiringOrder) {
+			if (!item.isWeapon) continue
+			if (item.id != me.equippedWeaponId) {
+				setWeapon(item.id)
+				me.equippedWeaponId = item.id
+				me.tp = max(0, getTP(me.id))
+			}
+			return null
+		}
 	}
 
 	/** What my best combo on `target` with `tp` TP is worth: its damage, my life changes, my life steal (wisdom). */
@@ -1393,6 +1457,7 @@ class Brain {
 			}
 			me.moveTo(safestCell)
 		}
+		this.equipNextTurnWeapon(me.cell)
 		this.lifeAtEndOfLastTurn = getLife(me.id)
 		this.damagePredictedAtEndOfLastTurn = this.incomingDamageAt(me.cell, -1) / this.threatCalibration
 	}

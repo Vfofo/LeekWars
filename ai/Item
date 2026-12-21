@@ -179,6 +179,8 @@ class Item {
 	rawRelativeShield = 0
 	relativeStatBuff = []   // per Stat: x science and critical hits (damage return: x agility)
 	rawStatBuff = []        // per Stat: x critical hits
+	relativeTpBuffMin = 0   // TP buff at its lowest roll (no jet, no critical): what it gives for sure
+	rawTpBuffMin = 0
 	buffDuration = 1        // how many turns the buffs last
 	isTeleport = false
 	// Cleansing (group 4)
@@ -265,6 +267,11 @@ class Item {
 			if (this.relativeStatBuff[stat] > 0 || this.rawStatBuff[stat] > 0) this.buffedStatMask |= 1 << stat
 		}
 		this.scalingStatMask = mask
+	}
+
+	/** TP this buff gives `caster` per turn for sure (lowest roll, no critical hit; game rounding). */
+	guaranteedTpGain(caster) {
+		return round(this.relativeTpBuffMin * (1 + caster.stats[Stat.SCIENCE] / 100)) + round(this.rawTpBuffMin)
 	}
 
 	/** Whether this buff raises a stat that scales `item`'s effects. */
@@ -405,6 +412,10 @@ class Item {
 		if (this.isFiredAtEnemy || this.isTeleport) return null
 		if (isRelative) this.relativeStatBuff[stat] += Item.averageValue(effect)
 		else this.rawStatBuff[stat] += Item.averageValue(effect)
+		if (stat == Stat.TP) {
+			if (isRelative) this.relativeTpBuffMin += effect[1]
+			else this.rawTpBuffMin += effect[1]
+		}
 		this.extendBuffDuration(effect)
 	}
 
