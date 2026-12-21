@@ -317,6 +317,9 @@ class Brain {
 		this.possibleActions = arraySort(this.possibleActions, function(actionA, actionB) { return actionB.firstUseValue - actionA.firstUseValue })
 		var actionSets = []
 		this.enumerateActionSets(0, 0, 0, 0, [], [:], actionSets)
+		// The empty set (no action) is the last one listed: the cap can cut it, and it is the one
+		// set always reachable, so planBestTurn always returns a turn
+		if (count(actionSets) == 0 || count(actionSets[count(actionSets) - 1].actionUses) > 0) push(actionSets, new ActionSet(0, 0, 0, []))
 		actionSets = arraySort(actionSets, function(setA, setB) { return setB.upperBoundValue - setA.upperBoundValue })
 
 		var bestTurn = null
@@ -441,7 +444,8 @@ class Brain {
 						displacementValue = item.attractsTarget ? 1 : this.enemyDamagePerTurnOnMe[enemyIndex]
 							* min(1, Grid.distance(landing, enemy.cell) / max(1, enemy.mp + enemy.longestOffensiveRange))
 					} else if (instantGains + lastingGains <= 0) continue
-					var action = new Action(item, enemyIndex, route.addFireCellGroup(fireCells, enemyIndex, landing != -1),
+					var isVulnerability = vulnerabilityGain[0] > 0 || vulnerabilityGain[1] > 0
+					var action = new Action(item, enemyIndex, route.addFireCellGroup(fireCells, enemyIndex, landing != -1, isVulnerability),
 						outcome, vulnerabilityGain, tpRemoved, mpRemoved, landing, instantGains - outcome.selfDamage, lastingGains + displacementValue)
 					if (effectsReducedShare > 0) {
 						action.hasSpecialEffects = true
@@ -1133,10 +1137,10 @@ class Brain {
 		var route = this.route
 		var groupMask = turn.actionSet.fireCellGroupMask
 		var lastWalk = route.cellsReachableAfter(groupMask, turn.jumpUsed)[turn.endCell]
-		var usesByGroup = [:]            // fire-cell group -> [item, enemy, uses]
+		var usesByGroup = [:]            // fire-cell group -> [item, enemy, uses, lowers the enemy's shields]
 		for (var actionUse in turn.actionSet.actionUses) {
 			var action = this.possibleActions[actionUse[0]]
-			usesByGroup[action.fireCellGroupIndex] = [action.item, this.enemies[action.enemyIndex], actionUse[1]]
+			usesByGroup[action.fireCellGroupIndex] = [action.item, this.enemies[action.enemyIndex], actionUse[1], action.hasVulnerability]
 		}
 		var estimateBefore = Brain.ESTIMATE_LOG ? this.estimateSnapshot() : null
 		if (groupMask != 0) {
@@ -1150,26 +1154,18 @@ class Brain {
 				var step = steps[stepIndex]
 				this.walkThenJump(step.jumpFromCell, step.jumpToCell)
 				me.moveTo(step.fireCell)
-				// A later vulnerability step that can be fired from here goes first (as simulated).
-				// Skipping its walk costs no MP (shortest walks); a step with a jump is not moved.
-				for (var laterIndex = stepIndex + 1; laterIndex < stepCount; laterIndex++) {
-					var laterStep = steps[laterIndex]
-					var laterUses = usesByGroup[laterStep.groupIndex]
-					if (laterUses[0].hasVulnerability() && !laterUses[0].isDisplacement && laterStep.jumpFromCell == -1
-						&& laterUses[0].canHit(me.cell, laterUses[1].cell)) {
-						this.fireUses(laterUses)
-						stepFired[laterIndex] = true
-					}
-				}
-				// A later step with the weapon in hand that can be fired from here goes before a weapon swap:
-				// the plan counts one swap per other weapon, not a swap back
-				var stepItem = usesByGroup[step.groupIndex][0]
-				if (stepItem.isWeapon && stepItem.id != me.equippedWeaponId && !stepItem.hasVulnerability()) {
+				// Route fires each enemy's vulnerabilities before its other actions (as simulated), so
+				// the steps keep their order, with one exception: a later step with the weapon in hand
+				// that can be fired from here goes before a weapon swap (the plan counts one swap per
+				// other weapon, not a swap back), unless a vulnerability on its enemy is still to come
+				var stepUses = usesByGroup[step.groupIndex]
+				if (stepUses[0].isWeapon && stepUses[0].id != me.equippedWeaponId && !stepUses[3]) {
 					for (var laterIndex = stepIndex + 1; laterIndex < stepCount; laterIndex++) {
 						var laterStep = steps[laterIndex]
 						var laterUses = usesByGroup[laterStep.groupIndex]
 						if (!stepFired[laterIndex] && laterUses[0].id == me.equippedWeaponId && laterUses[0].isWeapon && !laterUses[0].isDisplacement
-							&& laterStep.jumpFromCell == -1 && laterUses[0].canHit(me.cell, laterUses[1].cell)) {
+							&& !laterUses[3] && laterStep.jumpFromCell == -1 && laterUses[0].canHit(me.cell, laterUses[1].cell)
+							&& !this.hasVulnerabilityStepLeft(steps, stepFired, usesByGroup, stepIndex, laterIndex, laterUses[1])) {
 							this.fireUses(laterUses)
 							stepFired[laterIndex] = true
 						}
@@ -1206,6 +1202,15 @@ class Brain {
 		}
 		this.lifeAtEndOfLastTurn = getLife(me.id)
 		this.damagePredictedAtEndOfLastTurn = this.incomingDamageAt(me.cell, -1) / this.threatCalibration
+	}
+
+	/** Whether a step between `fromIndex` and `beforeIndex` (both excluded), not fired yet, lowers `enemy`'s shields. */
+	hasVulnerabilityStepLeft(steps, stepFired, usesByGroup, fromIndex, beforeIndex, enemy) {
+		for (var index = fromIndex + 1; index < beforeIndex; index++) {
+			var uses = usesByGroup[steps[index].groupIndex]
+			if (!stepFired[index] && uses[3] && uses[1] == enemy) return true
+		}
+		return false
 	}
 
 	/** Fire [item, enemy, uses] from my cell (stops when the enemy dies or my TP runs out). */
