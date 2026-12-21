@@ -12,6 +12,10 @@
  *
  * A displacement action (repel, push, attract) moves its enemy, so it must be the last one fired
  * on that enemy: a group cannot be fired after a displacement group of the same enemy.
+ * A vulnerability action (vulnerability, absolute vulnerability, shields removed by a debuff) must
+ * be the first one fired on its enemy, so that every hit on it benefits: a vulnerability group
+ * cannot be fired after another group of the same enemy (other vulnerability groups excepted).
+ * Actions on other enemies can come before, between or after.
  *
  * Everything is cached for the turn, so action sets share the routes of their subsets.
  */
@@ -56,6 +60,8 @@ class Route {
 	fireCellGroups = []          // group index -> map cell -> true
 	groupEnemyIndex = []         // group index -> index of the enemy it is fired on
 	displacementGroupsByEnemy = [:]  // enemy index -> mask of its displacement groups
+	nonVulnerabilityGroupsByEnemy = [:]  // enemy index -> mask of its groups without vulnerability
+	isVulnerabilityGroup = []    // group index -> true if its action lowers the enemy's shields
 	fireCellsCache = [:]         // groupMask * 2 + jumpUsed -> map cell -> RouteEntry
 	reachableCellsCache = [:]    // groupMask * 2 + jumpUsed -> map cell -> RouteEntry
 	landingCellsCache = [:]      // jump origin cell -> cells the jump can land on from it
@@ -79,15 +85,19 @@ class Route {
 	 * Register a fire-cell group (map cell -> true) of an action on enemy `enemyIndex` and return
 	 * its index (its bit is 1 << index).
 	 */
-	addFireCellGroup(cells, enemyIndex, isDisplacement) {
+	addFireCellGroup(cells, enemyIndex, isDisplacement, isVulnerability) {
 		var groupIndex = count(this.fireCellGroups)
+		var groupBit = 1 << groupIndex
 		push(this.fireCellGroups, cells)
 		push(this.groupEnemyIndex, enemyIndex)
-		if (isDisplacement) {
-			var mask = mapContainsKey(this.displacementGroupsByEnemy, enemyIndex) ? this.displacementGroupsByEnemy[enemyIndex] : 0
-			this.displacementGroupsByEnemy[enemyIndex] = mask | (1 << groupIndex)
-		}
+		push(this.isVulnerabilityGroup, isVulnerability)
+		if (isDisplacement) Route.addToEnemyMask(this.displacementGroupsByEnemy, enemyIndex, groupBit)
+		if (!isVulnerability) Route.addToEnemyMask(this.nonVulnerabilityGroupsByEnemy, enemyIndex, groupBit)
 		return groupIndex
+	}
+
+	static addToEnemyMask(maskByEnemy, enemyIndex, groupBit) {
+		maskByEnemy[enemyIndex] = (mapContainsKey(maskByEnemy, enemyIndex) ? maskByEnemy[enemyIndex] : 0) | groupBit
 	}
 
 	/** Cells where the last group of `groupMask` is fired (see class comment). */
@@ -98,10 +108,14 @@ class Route {
 		for (var groupIndex = 0; groupIndex < count(this.fireCellGroups); groupIndex++) {
 			var groupBit = 1 << groupIndex
 			if ((groupMask & groupBit) == 0) continue
-			// Not after a displacement of the same enemy (fired before it, in groupMask ^ groupBit)
+			// Not after a displacement of the same enemy (fired before it, in groupMask ^ groupBit),
+			// and a vulnerability not after another action on the same enemy
 			var enemyIndex = this.groupEnemyIndex[groupIndex]
+			var firedBefore = groupMask ^ groupBit
 			if (mapContainsKey(this.displacementGroupsByEnemy, enemyIndex)
-				&& ((groupMask ^ groupBit) & this.displacementGroupsByEnemy[enemyIndex]) != 0) continue
+				&& (firedBefore & this.displacementGroupsByEnemy[enemyIndex]) != 0) continue
+			if (this.isVulnerabilityGroup[groupIndex] && mapContainsKey(this.nonVulnerabilityGroupsByEnemy, enemyIndex)
+				&& (firedBefore & this.nonVulnerabilityGroupsByEnemy[enemyIndex]) != 0) continue
 			var reachableBefore = this.cellsReachableAfter(groupMask ^ groupBit, jumpUsed)
 			for (var cell : var inGroup in this.fireCellGroups[groupIndex]) {
 				if (!mapContainsKey(reachableBefore, cell)) continue
