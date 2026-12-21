@@ -5,8 +5,9 @@
  * globals, same operations counter as mine) with getEntity() returning the bulb. So this AI is
  * kept simple and cheap: no planning, a few greedy rules reusing Item, Fighter and Tactics.
  *   1. Heal the most hurt ally it can reach, shield or buff its summoner (or itself).
- *   2. Walk to the reachable cell from which its best offensive item hits the nearest enemy,
- *      and fire its items there, best value per TP first; with no such cell, walk toward it.
+ *   2. Walk to the reachable cell from which its best offensive item hits an enemy, and fire
+ *      its items on it there, best value per TP first; with no such cell, walk to the cell from
+ *      which it can deal the most next turn (Reach), taking the least damage (Threat) on a tie.
  *   3. Support again with the TP left.
  *
  * BULB_CHIPS (from the game's summons.json) lets my AI value a summon before casting it.
@@ -15,6 +16,7 @@ include("Grid")
 include("Item")
 include("Fighter")
 include("Tactics")
+include("Threat")
 class BulbBrain {
 	// Bulb template id -> its chips (game data, summons.json)
 	static BULB_CHIPS = [1: [21, 19, 3, 8], 2: [18, 5, 36, 85], 3: [3, 10, 4, 11], 4: [19, 7, 32, 21],
@@ -24,6 +26,7 @@ class BulbBrain {
 	static brainByBulbId = [:]
 	static fighterById = [:]         // the entities bulbs look at, created once
 	static summonValueByTemplate = [:]
+	static chipsByTemplate = [:]     // template -> its chips (Chip), read once
 
 	bulb
 
@@ -48,9 +51,7 @@ class BulbBrain {
 		if (mapContainsKey(BulbBrain.summonValueByTemplate, template)) return BulbBrain.summonValueByTemplate[template]
 		var bestDamage = 0
 		var bestHeal = 0
-		var chips = BulbBrain.BULB_CHIPS[template]
-		if (chips != null) for (var chipId in chips) {
-			var chip = new Chip(chipId, -1)
+		for (var chip in BulbBrain.chipsOf(template)) {
 			bestDamage = max(bestDamage, chip.damage + chip.poisonPerTurn)
 			bestHeal = max(bestHeal, chip.heal + chip.rawHeal + chip.absoluteShield)
 		}
@@ -59,58 +60,100 @@ class BulbBrain {
 		return value
 	}
 
+	/** The chips of a bulb of `template`, read once (Items of no owner: cooldowns are not read). */
+	static chipsOf(template) {
+		if (mapContainsKey(BulbBrain.chipsByTemplate, template)) return BulbBrain.chipsByTemplate[template]
+		var chips = []
+		var chipIds = BulbBrain.BULB_CHIPS[template]
+		if (chipIds != null) for (var chipId in chipIds) push(chips, new Chip(chipId, -1))
+		BulbBrain.chipsByTemplate[template] = chips
+		return chips
+	}
+
 	constructor(bulbId) { this.bulb = new Me(bulbId) }
 
 	playTurn() {
 		var bulb = this.bulb
 		bulb.refreshSnapshot()
 		var blockedCells = []
-		var nearestEnemy = null
+		var enemies = []
 		for (var enemyId in getAliveEnemies()) {
-			var cell = getCell(enemyId)
-			push(blockedCells, cell)
-			if (nearestEnemy == null || Grid.distance(bulb.cell, cell) < Grid.distance(bulb.cell, nearestEnemy.cell)) {
-				nearestEnemy = BulbBrain.fighter(enemyId)
-				nearestEnemy.cell = cell
-			}
+			var enemy = BulbBrain.fighter(enemyId)
+			enemy.refreshSnapshot()
+			push(enemies, enemy)
+			push(blockedCells, enemy.cell)
 		}
 		for (var allyId in getAliveAllies()) if (allyId != bulb.id) push(blockedCells, getCell(allyId))
 		Grid.setBlockedCells(blockedCells)
 		this.supportAllies()
-		if (nearestEnemy != null && count(bulb.offensiveItems) > 0) {
-			nearestEnemy.refreshSnapshot()
-			this.attack(nearestEnemy)
-		}
+		if (count(enemies) > 0 && count(bulb.offensiveItems) > 0) this.attack(enemies)
 		this.supportAllies()
 	}
 
-	/** Walk to the cell where its best item hits `target`, fire there; else walk toward it. */
-	attack(target) {
+	/**
+	 * Walk to the reachable cell where its best item (value per TP) hits an enemy and fire its
+	 * items on that enemy there. When none can be hit this turn, walk to the cell from which it
+	 * can deal the most next turn (its reach), the least damage taken (the enemies' reach) on a tie.
+	 */
+	attack(enemies) {
 		var bulb = this.bulb
-		var rankedItems = Tactics.rankOffensiveItems(bulb, target)
+		var reachableCells = Grid.cellsReachableWithin(bulb.cell, bulb.mp)
+		var target = null
 		var bestCell = -1
 		var bestValuePerTp = 0
-		for (var cell in Grid.cellsReachableWithin(bulb.cell, bulb.mp)) {
-			for (var item in rankedItems) {
-				if (item.damagePerTp <= bestValuePerTp) break   // ranked: nothing better on this cell
-				if (item.canHit(cell, target.cell)) {
-					bestValuePerTp = item.damagePerTp
-					bestCell = cell
-					break
+		for (var enemy in enemies) {
+			var rankedItems = Tactics.rankOffensiveItems(bulb, enemy)
+			for (var cell in reachableCells) {
+				for (var item in rankedItems) {
+					if (item.damagePerTp <= bestValuePerTp) break   // ranked: nothing better on this cell
+					if (item.canHit(cell, enemy.cell)) {
+						bestValuePerTp = item.damagePerTp
+						bestCell = cell
+						target = enemy
+						break
+					}
 				}
 			}
 		}
 		if (bestCell == -1) {
-			moveToward(target.id)
-			bulb.cell = getCell(bulb.id)
+			this.moveToBestReach(enemies, reachableCells)
 			return null
 		}
 		bulb.moveTo(bestCell)
-		for (var item in rankedItems) {
+		for (var item in Tactics.rankOffensiveItems(bulb, target)) {    // ranked again: the items hold the last enemy's values
 			while (target.isAlive() && item.isReady() && bulb.tp >= item.cost && item.canHit(bulb.cell, target.cell)) {
 				if (bulb.useItemOn(item, target.id) < 0) break
 			}
 		}
+	}
+
+	/** Walk to the cell of `reachableCells` with the most damage dealable next turn, then the least taken. */
+	moveToBestReach(enemies, reachableCells) {
+		var bulb = this.bulb
+		var reaches = []
+		var threats = []
+		for (var enemy in enemies) {
+			push(reaches, new Reach(bulb, enemy, bulb.mpAtTurnStart))
+			push(threats, new Threat(enemy, bulb, enemy.cell, enemy.mp, enemy.tp, false, !enemy.isAmputated))
+		}
+		var bestCell = -1
+		var bestDamageDealt = 0
+		var bestDamageTaken = 0
+		for (var cell in reachableCells) {
+			var damageDealt = 0
+			var damageTaken = 0
+			for (var enemyIndex = 0; enemyIndex < count(enemies); enemyIndex++) {
+				damageDealt += reaches[enemyIndex].comboFrom(cell).damage
+				damageTaken += threats[enemyIndex].comboAgainstMeAt(cell).damage
+			}
+			// Breadth-first order: the fewest MP on a full tie
+			if (bestCell == -1 || damageDealt > bestDamageDealt || (damageDealt == bestDamageDealt && damageTaken < bestDamageTaken)) {
+				bestCell = cell
+				bestDamageDealt = damageDealt
+				bestDamageTaken = damageTaken
+			}
+		}
+		bulb.moveTo(bestCell)
 	}
 
 	/** Heals on the most hurt ally in range; shields and buffs on its summoner, else itself. */

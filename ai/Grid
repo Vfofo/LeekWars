@@ -155,16 +155,27 @@ class Grid {
 	 * (breadth-first order). Grid.MP_COST[cell] holds the MP cost afterwards.
 	 * Uses the blocked cells given to the last setBlockedCells() call.
 	 */
-	static cellsReachableWithin(fromCell, movementPoints) {
+	static cellsReachableWithin(fromCell, movementPoints) { return Grid.cellsReachableFromAny([fromCell], movementPoints) }
+
+	/**
+	 * Multi-source version: cells within `movementPoints` MP of any of `fromCells` (each start
+	 * cell must be free), in breadth-first order. Walking is symmetric, so started from the
+	 * cells where an item hits a target, it gives every cell from which a walk leads to a shot.
+	 */
+	static cellsReachableFromAny(fromCells, movementPoints) {
 		var visitStamp = ++Grid.currentVisitStamp
 		var blockStamp = Grid.currentBlockStamp
 		var visitedStamp = Grid.VISITED_STAMP
 		var blockedStamp = Grid.BLOCKED_STAMP
 		var mpCost = Grid.MP_COST
 		var walkableNeighbours = Grid.WALKABLE_NEIGHBOURS
-		visitedStamp[fromCell] = visitStamp
-		mpCost[fromCell] = 0
-		var reachedCells = [fromCell]
+		var reachedCells = []
+		for (var fromCell in fromCells) {
+			if (visitedStamp[fromCell] == visitStamp) continue
+			visitedStamp[fromCell] = visitStamp
+			mpCost[fromCell] = 0
+			push(reachedCells, fromCell)
+		}
 		var nextIndex = 0
 		while (nextIndex < count(reachedCells)) {
 			var cell = reachedCells[nextIndex++]

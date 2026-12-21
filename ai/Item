@@ -185,6 +185,7 @@ class Item {
 	curesPoison = false     // antidote: removes every poison of its target
 	removesShackles = false // removes every shackle of its target
 	debuffPercent = 0       // reduces every reducible effect of its target by this % (liberation)
+	effectDuration = 0      // turns its longest effect lasts
 	canTargetEnemies = false    // a debuff that may be cast on an enemy as well as on its owner
 	// Rare effects (group 5)
 	summonTemplate = 0      // bulb template id summoned (0: none)
@@ -234,7 +235,10 @@ class Item {
 			if (effect[0] == EFFECT_ADD_STATE && !Item.isOnCaster(effect) && (effect[4] & EFFECT_TARGET_ENEMIES) != 0
 				&& mapContainsKey(Item.HARMFUL_STATES, round(effect[1]))) this.isFiredAtEnemy = true
 		}
-		for (var effect in effects) this.readEffect(effect)
+		for (var effect in effects) {
+			this.readEffect(effect)
+			if (effect[3] > this.effectDuration) this.effectDuration = effect[3]
+		}
 	}
 
 	/** Generic effect reader: hands `effect` to the reader of its type (unknown types ignored). */
@@ -473,6 +477,9 @@ class Item {
 		return this.statShackle[stat] * attacker.shackleMultiplier + this.rawStatShackle[stat] * attacker.criticalMultiplier
 	}
 
+	/** Its effect lasts at least its cooldown: cast as soon as ready, it never lapses. Overridden by Chip. */
+	isKeptUp() { return false }
+
 	/** Usable on the owner's next action turn (cooldown). Overridden by Chip. */
 	isReady() { return true }
 
@@ -620,6 +627,8 @@ class Chip extends Item {
 	}
 
 	isReady() { return this.readyThisTurn }
+
+	isKeptUp() { return this.cooldown > 0 && this.effectDuration >= this.cooldown }
 
 	useOnEntity(entityId) {
 		var result = useChip(this.id, entityId)
