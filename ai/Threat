@@ -94,3 +94,73 @@ class Threat {
 		return combo
 	}
 }
+
+/**
+ * Reach: what `attacker` can do to `target` on its next turn, depending on the cell it starts
+ * from, walking only (its MP, no jump or displacement): its reach map.
+ *
+ * For each of its ready offensive items, the cells that hit the target's cell (range, shape,
+ * line of sight) are found once, then one breadth-first search outward from them marks every
+ * cell within the attacker's MP of a shot with the item's bit. The best combo per mask of items
+ * in reach is cached, so a query per cell is two lookups. Used instead of any distance test.
+ */
+class Reach {
+	attacker
+	target
+	rankedItems              // the attacker's ready offensive items ranked on the target
+	itemMaskByCell = []      // cell -> mask of the items it can fire on the target after walking
+	comboByItemMask = [:]
+	allFireCells = []        // cells from which at least one item hits the target
+	mpToFireByCell = null    // cell -> MP to walk to a shot (any MP), built when first needed
+	static UNREACHABLE = 999
+
+	constructor(attacker, target, movementPoints) {
+		this.attacker = attacker
+		this.target = target
+		this.rankedItems = Tactics.rankOffensiveItems(attacker, target)
+		var itemMaskByCell = this.itemMaskByCell
+		fill(itemMaskByCell, 0, Grid.CELL_COUNT)
+		var targetCell = target.cell
+		var hasLineOfSightFrom = [:]      // shared by the items
+		var ignoredEntities = [attacker.id]   // it will have walked away from its cell
+		for (var item in this.rankedItems) {
+			var fireCells = []
+			for (var cell in Grid.freeCellsWithinRange(targetCell, item.minRange, item.maxRange)) {
+				if (!Grid.matchesLaunchType(item.launchType, cell, targetCell)) continue
+				if (item.needsLineOfSight) {
+					if (!mapContainsKey(hasLineOfSightFrom, cell)) hasLineOfSightFrom[cell] = lineOfSight(cell, targetCell, ignoredEntities)
+					if (!hasLineOfSightFrom[cell]) continue
+				}
+				push(fireCells, cell)
+				push(this.allFireCells, cell)
+			}
+			var itemBit = 1 << item.index
+			for (var cell in Grid.cellsReachableFromAny(fireCells, movementPoints)) itemMaskByCell[cell] = itemMaskByCell[cell] | itemBit
+		}
+	}
+
+	/**
+	 * MP the attacker must walk from `cell` to reach a cell where one of its items hits the
+	 * target (Reach.UNREACHABLE if none): how many turns of walking a shot is away.
+	 */
+	mpToFire(cell) {
+		if (this.mpToFireByCell == null) {
+			var mpToFireByCell = []
+			fill(mpToFireByCell, Reach.UNREACHABLE, Grid.CELL_COUNT)
+			for (var reachedCell in Grid.cellsReachableFromAny(this.allFireCells, Reach.UNREACHABLE)) mpToFireByCell[reachedCell] = Grid.MP_COST[reachedCell]
+			this.mpToFireByCell = mpToFireByCell
+		}
+		return this.mpToFireByCell[cell]
+	}
+
+	/** Best Combo the attacker can land on the target next turn when it starts from `cell`. */
+	comboFrom(cell) {
+		var itemMask = this.itemMaskByCell[cell]
+		if (mapContainsKey(this.comboByItemMask, itemMask)) return this.comboByItemMask[itemMask]
+		// The items' per-use fields hold the last target they were ranked on: rank them on this one again
+		this.rankedItems = Tactics.rankOffensiveItems(this.attacker, this.target)
+		var combo = Tactics.bestCombo(Tactics.itemsInMask(this.rankedItems, itemMask), this.attacker, this.target, this.attacker.tp)
+		this.comboByItemMask[itemMask] = combo
+		return combo
+	}
+}
