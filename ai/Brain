@@ -162,7 +162,6 @@ class Brain {
 	static STANDOFF_TURNS = 3        // my turns in a row with no life lost by anyone before I engage (standoff breaker)
 	static PLANNING_OPERATIONS_SHARE = 0.8   // planning stops trying action sets past this share of the turn's operations
 	static MAX_ACTION_SETS = 2000    // enumeration cap (many cheap long-range items would make it explode)
-	static LIBERATION_SHARP_CUT = 0.25   // liberation on an enemy without a hit on it: only if it cuts this share of its damage on me
 
 	me
 	fighterById = [:]                // entity id -> Fighter, created once and refreshed each turn
@@ -486,8 +485,8 @@ class Brain {
 				}
 				var isVulnerability = vulnerabilityGain[0] > 0 || vulnerabilityGain[1] > 0
 				var dealsHit = outcome.directDamage + outcome.lifeDamage > 0
-				// Liberation on an enemy only in a set that also hits it, unless it sharply cuts its damage on me
-				var needsHitOnEnemy = isDebuffOnEnemy && preventedDamage < Brain.LIBERATION_SHARP_CUT * this.enemyDamagePerTurnOnMe[enemyIndex]
+				// Liberation on an enemy only in a set that also deals it direct or life damage (V)
+				var needsHitOnEnemy = isDebuffOnEnemy
 				for (var landing : var fireCells in fireCellsByLanding) {
 					if (landing == -1 && instantGains + lastingGains <= 0) continue
 					var groupIndex = route.addFireCellGroup(fireCells, enemyIndex, landing != -1, isVulnerability)
@@ -990,20 +989,41 @@ class Brain {
 			var bestItem = null
 			var bestBoost = null         // buff cast first: it raises the stat scaling bestItem (max life)
 			var bestLifeSavedPerTp = 0
+			var bestLifeSaved = 0
+			var bestPureHeal = null      // the non-cleansing item saving the most life, with its boost
+			var bestPureHealBoost = null
+			var bestPureHealSaved = 0
 			for (var item in me.supportItems) {
 				if (mapContainsKey(alreadyPicked, item.index) || !item.isReady() || item.cost > tpLeft || mapContainsKey(this.vitalityBlocked, item.index)) continue
 				var boost = mapContainsKey(this.vitalityBoost, item.index) ? this.vitalityBoost[item.index] : null
 				if (boost != null && mapContainsKey(alreadyPicked, boost.index)) boost = null
 				if (boost != null && item.cost + boost.cost > tpLeft) continue
 				var lifeSaved = this.lifeSavedBy(item, lifeLost, hitsTaken, lifeHealed, healOverTime, maxLifeGained)[4]
-				if (item.curesPoison) lifeSaved += myPoisonTick
+				// What an antidote is worth: every poison tick its cure removes (none when I am not poisoned), plus its heal
+				if (item.curesPoison) lifeSaved += me.poisonLeft
 				// A once-per-fight item waits until all of it counts, unless I would not survive
 				if (item.oncePerFight && lifeSaved < item.heal * me.healMultiplier && me.life + lifeHealed > lifeLost) continue
-				if (lifeSaved / item.cost > bestLifeSavedPerTp) {
+				if (lifeSaved <= 0) continue
+				if (!item.curesPoison && (lifeSaved > bestPureHealSaved
+					|| (lifeSaved == bestPureHealSaved && item.cooldownTurns() < bestPureHeal.cooldownTurns()))) {
+					bestPureHeal = item
+					bestPureHealBoost = boost
+					bestPureHealSaved = lifeSaved
+				}
+				// Best life saved per TP; the same life saved: the shorter cooldown (long ones stay ready)
+				if (lifeSaved / item.cost > bestLifeSavedPerTp
+					|| (bestItem != null && abs(lifeSaved - bestLifeSaved) < 1 && item.cooldownTurns() < bestItem.cooldownTurns())) {
 					bestLifeSavedPerTp = lifeSaved / item.cost
+					bestLifeSaved = lifeSaved
 					bestItem = item
 					bestBoost = boost
 				}
+			}
+			// A pure heal saving as much as the antidote (its poison tick included) goes instead
+			if (bestItem != null && bestItem.curesPoison && bestPureHeal != null
+				&& bestPureHealSaved >= this.lifeSavedBy(bestItem, lifeLost, hitsTaken, lifeHealed, healOverTime, maxLifeGained)[4] + myPoisonTick) {
+				bestItem = bestPureHeal
+				bestBoost = bestPureHealBoost
 			}
 			if (bestItem != null) {
 				if (bestBoost != null) {

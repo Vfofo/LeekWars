@@ -558,6 +558,9 @@ class Item {
 		return this.statShackle[stat] * attacker.shackleMultiplier + this.rawStatShackle[stat] * attacker.criticalMultiplier
 	}
 
+	/** Turns before it can be used again after a use (a once-per-fight chip: 99). Overridden by Chip. */
+	cooldownTurns() { return 0 }
+
 	/** Its effect lasts at least its cooldown: cast as soon as ready, it never lapses. Overridden by Chip. */
 	isKeptUp() { return false }
 
@@ -712,6 +715,8 @@ class Chip extends Item {
 	isReady() { return this.readyThisTurn }
 
 	isKeptUp() { return this.cooldown > 0 && this.effectDuration >= this.cooldown }
+
+	cooldownTurns() { return this.cooldown < 0 ? 99 : this.cooldown }
 
 	useOnEntity(entityId) {
 		var result = useChip(this.id, entityId)
