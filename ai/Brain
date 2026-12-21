@@ -771,19 +771,23 @@ class Brain {
 		var comboByEnemy = []            // on the chosen cell: each enemy's Combo (null if dead) ...
 		var shareByEnemy = []            // ... and the share of it its TP left allows (shackles)
 		// Shields act at once: the cells are compared with the ready shields the TP left pays (cheapest
-		// first) lowering the direct damage of each hit (not poison). Nothing forces them afterwards:
-		// self care below picks them if they save the most life per TP on the chosen cell
+		// first) lowering the direct damage of each hit (not poison). If they were needed to pick the
+		// end cell (it takes more than the least damage any cell takes without them), they are part of
+		// the turn and cast; otherwise self care below picks them only on their value
+		var assumedShields = []
 		var assumedShieldTp = 0
 		var assumedAbsoluteShield = 0
 		var assumedRelativeShield = 0
 		for (var item in this.readyShieldItems) {
 			if (assumedShieldTp + item.cost > tpLeft) continue
+			push(assumedShields, item)
 			assumedShieldTp += item.cost
 			assumedAbsoluteShield += item.absoluteShield * me.shieldMultiplier + item.rawAbsoluteShield * me.criticalMultiplier
 			assumedRelativeShield += item.relativeShield * me.shieldMultiplier + item.rawRelativeShield * me.criticalMultiplier
 		}
 		var relativeShieldKept = 1 - assumedRelativeShield / max(1, 100 - me.relativeShield)
 		var endCellShieldedDamage = 0
+		var leastDamageWithoutShields = -1
 		for (var cell : var entry in endCells) {
 			var damage = 0
 			var directDamage = 0
@@ -804,6 +808,7 @@ class Brain {
 				push(cellComboByEnemy, combo)
 				push(cellShareByEnemy, share)
 			}
+			if (leastDamageWithoutShields == -1 || damage < leastDamageWithoutShields) leastDamageWithoutShields = damage
 			var shieldedDamage = damage
 			if (assumedShieldTp > 0) shieldedDamage = damage - directDamage + max(0, directDamage * max(0, relativeShieldKept) - assumedAbsoluteShield * hits)
 			// Standoff: prefer the cells where I take no more than I can deal back next turn, the most I can deal first
@@ -859,6 +864,15 @@ class Brain {
 		var summonHeal = 0
 		var selfCareItems = []
 		var alreadyPicked = [:]
+		if (assumedShieldTp > 0 && lifeLost > leastDamageWithoutShields) {
+			for (var item in assumedShields) {
+				var saved = this.lifeSavedBy(item, lifeLost, hitsTaken, lifeHealed, healOverTime, maxLifeGained)
+				alreadyPicked[item.index] = true
+				push(selfCareItems, item)
+				tpLeft -= item.cost
+				lifeLost -= saved[2]
+			}
+		}
 		var picked = true
 		while (picked) {
 			picked = false
