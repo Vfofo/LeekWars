@@ -199,6 +199,9 @@ class Item {
 	// Flags of evaluateUse (set by the readers)
 	hasTargetDamage = false     // damage or life damage on the target
 	hasSelfEffects = false
+	// Stat synergies (bits 1 << Stat), set once by the constructor
+	scalingStatMask = 0     // caster stats that scale its effects (game formulas)
+	buffedStatMask = 0      // stats it buffs on its owner
 
 	lastEffectType = 0      // type of the effect read before the current one (steal life)
 	lastEffectValue = 0     // and its average value (steal absolute shield)
@@ -239,7 +242,36 @@ class Item {
 			this.readEffect(effect)
 			if (effect[3] > this.effectDuration) this.effectDuration = effect[3]
 		}
+		this.readStatMasks()
 	}
+
+	/**
+	 * Which caster stats scale its effects, and which stats it buffs: a buff "boosts" an item
+	 * when the masks meet. Game formulas: damage x strength, poison and shackles x magic, heals
+	 * and vitality x wisdom, shields x resistance, relative buffs, aftereffect and nova x science
+	 * (damage return buffs x agility), damage, life damage, poison and nova x power.
+	 */
+	readStatMasks() {
+		var mask = 0
+		if (this.damage > 0) mask |= 1 << Stat.STRENGTH
+		if (this.poisonPerTurn > 0) mask |= 1 << Stat.MAGIC
+		if (this.heal > 0 || this.vitality > 0) mask |= 1 << Stat.WISDOM
+		if (this.absoluteShield > 0 || this.relativeShield > 0) mask |= 1 << Stat.RESISTANCE
+		if (this.aftereffectPerTurn > 0 || this.novaDamage > 0 || this.novaVitality > 0) mask |= 1 << Stat.SCIENCE
+		if (this.damage > 0 || this.lifeDamagePercent > 0 || this.poisonPerTurn > 0 || this.novaDamage > 0) mask |= 1 << Stat.POWER
+		for (var stat = 0; stat < Stat.COUNT; stat++) {
+			if (this.statShackle[stat] > 0) mask |= 1 << Stat.MAGIC
+			if (this.relativeStatBuff[stat] > 0) mask |= 1 << (stat == Stat.DAMAGE_RETURN ? Stat.AGILITY : Stat.SCIENCE)
+			if (this.relativeStatBuff[stat] > 0 || this.rawStatBuff[stat] > 0) this.buffedStatMask |= 1 << stat
+		}
+		this.scalingStatMask = mask
+	}
+
+	/** Whether this buff raises a stat that scales `item`'s effects. */
+	boosts(item) { return (this.buffedStatMask & item.scalingStatMask) != 0 }
+
+	/** Whether it is a self shield (any kind). */
+	isShield() { return this.absoluteShield > 0 || this.relativeShield > 0 || this.rawAbsoluteShield > 0 || this.rawRelativeShield > 0 }
 
 	/** Generic effect reader: hands `effect` to the reader of its type (unknown types ignored). */
 	readEffect(effect) {
