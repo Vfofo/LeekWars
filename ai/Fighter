@@ -60,6 +60,7 @@ class Fighter {
 	wisdom                       // life steal: wisdom / 1000 of the direct damage dealt
 	damageReturnPercent          // share of the raw direct damage it takes that hits back the attacker
 	poisonEffects                // active poisons: [item id, damage of the next tick]
+	poisonLeft                   // damage all its active poisons still deal (every tick left): what an antidote removes
 	activeVulnerabilityByItemId  // item id -> [relative, absolute] vulnerability it has from that item
 	healOverTimeNextTurn         // heal its active heals over time give at the start of its next turn
 	// Reducible active effects (not IRREDUCTIBLE), for debuffs and remove shackles
@@ -187,6 +188,7 @@ class Fighter {
 	 */
 	readActiveEffects() {
 		this.poisonEffects = []
+		this.poisonLeft = 0
 		this.healOverTimeNextTurn = 0
 		this.activeVulnerabilityByItemId = [:]
 		fill(this.shackledStats, 0, Stat.COUNT)
@@ -207,7 +209,10 @@ class Fighter {
 				if (kind != null) this.addReducibleEffect(kind[0], kind[1], effect[1])
 			}
 			if (effect[3] == 0) continue
-			if (effectType == EFFECT_POISON) push(this.poisonEffects, [effect[5], effect[1]])
+			if (effectType == EFFECT_POISON) {
+				push(this.poisonEffects, [effect[5], effect[1]])
+				this.poisonLeft += effect[1] * effect[3]
+			}
 			else if (effectType == EFFECT_HEAL) this.healOverTimeNextTurn += effect[1]
 		}
 		this.isUnhealable = false
