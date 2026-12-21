@@ -771,14 +771,13 @@ class Brain {
 		var comboByEnemy = []            // on the chosen cell: each enemy's Combo (null if dead) ...
 		var shareByEnemy = []            // ... and the share of it its TP left allows (shackles)
 		// Shields act at once: the cells are compared with the ready shields the TP left pays (cheapest
-		// first) lowering the direct damage of each hit (not poison)
-		var assumedShields = []
+		// first) lowering the direct damage of each hit (not poison). Nothing forces them afterwards:
+		// self care below picks them if they save the most life per TP on the chosen cell
 		var assumedShieldTp = 0
 		var assumedAbsoluteShield = 0
 		var assumedRelativeShield = 0
 		for (var item in this.readyShieldItems) {
 			if (assumedShieldTp + item.cost > tpLeft) continue
-			push(assumedShields, item)
 			assumedShieldTp += item.cost
 			assumedAbsoluteShield += item.absoluteShield * me.shieldMultiplier + item.rawAbsoluteShield * me.criticalMultiplier
 			assumedRelativeShield += item.relativeShield * me.shieldMultiplier + item.rawRelativeShield * me.criticalMultiplier
@@ -860,31 +859,25 @@ class Brain {
 		var summonHeal = 0
 		var selfCareItems = []
 		var alreadyPicked = [:]
-		// The shields the end cell was chosen with come first, if they changed its damage
-		var forcedItems = endCellShieldedDamage < lifeLost ? assumedShields : []
-		var forcedIndex = 0
 		var picked = true
 		while (picked) {
 			picked = false
 			var bestItem = null
 			var bestBoost = null         // buff cast first: it raises the stat scaling bestItem (max life)
-			if (forcedIndex < count(forcedItems)) bestItem = forcedItems[forcedIndex++]
-			else {
-				var bestLifeSavedPerTp = 0
-				for (var item in me.supportItems) {
-					if (mapContainsKey(alreadyPicked, item.index) || !item.isReady() || item.cost > tpLeft || mapContainsKey(this.vitalityBlocked, item.index)) continue
-					var boost = mapContainsKey(this.vitalityBoost, item.index) ? this.vitalityBoost[item.index] : null
-					if (boost != null && mapContainsKey(alreadyPicked, boost.index)) boost = null
-					if (boost != null && item.cost + boost.cost > tpLeft) continue
-					var lifeSaved = this.lifeSavedBy(item, lifeLost, hitsTaken, lifeHealed, healOverTime, maxLifeGained)[4]
-					if (item.curesPoison) lifeSaved += myPoisonTick
-					// A once-per-fight item waits until all of it counts, unless I would not survive
-					if (item.oncePerFight && lifeSaved < item.heal * me.healMultiplier && me.life + lifeHealed > lifeLost) continue
-					if (lifeSaved / item.cost > bestLifeSavedPerTp) {
-						bestLifeSavedPerTp = lifeSaved / item.cost
-						bestItem = item
-						bestBoost = boost
-					}
+			var bestLifeSavedPerTp = 0
+			for (var item in me.supportItems) {
+				if (mapContainsKey(alreadyPicked, item.index) || !item.isReady() || item.cost > tpLeft || mapContainsKey(this.vitalityBlocked, item.index)) continue
+				var boost = mapContainsKey(this.vitalityBoost, item.index) ? this.vitalityBoost[item.index] : null
+				if (boost != null && mapContainsKey(alreadyPicked, boost.index)) boost = null
+				if (boost != null && item.cost + boost.cost > tpLeft) continue
+				var lifeSaved = this.lifeSavedBy(item, lifeLost, hitsTaken, lifeHealed, healOverTime, maxLifeGained)[4]
+				if (item.curesPoison) lifeSaved += myPoisonTick
+				// A once-per-fight item waits until all of it counts, unless I would not survive
+				if (item.oncePerFight && lifeSaved < item.heal * me.healMultiplier && me.life + lifeHealed > lifeLost) continue
+				if (lifeSaved / item.cost > bestLifeSavedPerTp) {
+					bestLifeSavedPerTp = lifeSaved / item.cost
+					bestItem = item
+					bestBoost = boost
 				}
 			}
 			if (bestItem != null) {
