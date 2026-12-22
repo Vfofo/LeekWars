@@ -8,8 +8,8 @@
  * plus the life the attacker gains (steal life) or loses (its own item hitting it).
  *
  * Two totals (V's definitions), for my Tactics and for the enemies' answer:
- *   direct damage = hits + one tick of each poison: decides who dies
- *   full damage = direct damage + nova damage: the situation left for later
+ *   real damage = hits + one tick of each poison: decides who dies and the life left
+ *   total damage = real damage + nova damage, which only lowers max life (never life)
  * A poison always counts for one tick.
  *
  * When the attacker has vulnerability items, each candidate combo is evaluated hit by hit,
