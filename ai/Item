@@ -635,7 +635,7 @@ class Item {
 		outcome.poisonDamage = this.poisonPerTurn * attacker.magicMultiplier + this.aftereffectPerTurn * attacker.buffMultiplier
 		// Superinfection: a share of the poisons already on the target, at once (counted with poison: no shield, poison erosion)
 		if (this.superinfectionPercent > 0) {
-			outcome.poisonDamage += min(1, this.superinfectionPercent * attacker.criticalMultiplier / 100) * target.poisonNextTurn([:])
+			outcome.poisonDamage += min(1, this.superinfectionPercent * attacker.criticalMultiplier / 100) * target.poisonTick
 		}
 		outcome.novaDamage = this.novaDamage * attacker.novaMultiplier
 		outcome.relativeVulnerability = this.relativeVulnerability

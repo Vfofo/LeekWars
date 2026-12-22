@@ -4,7 +4,8 @@
  * Every turn is chosen by simulating the situation at the start of my next turn: my actions,
  * then the enemies' answer (Threat: their own items, stats, reach and line of sight), each item
  * counted for one turn only (one tick of poison or heal over time, direct damage once), since
- * nobody knows who will reach whom after that. The situation is judged by
+ * nobody knows who will reach whom after that. This direct damage decides who dies. The lives of
+ * the survivors then also lose the nova damage (full damage). The situation is judged by
  *     lifeRatio = my life then / the enemies' total life then
  *     my life then  = my life + life steal on my hits + heals I cast + my heals over time
  *                     - poison on me - their attack on my end cell (after my shields and
@@ -168,8 +169,11 @@ class EnemyAnswer {
 	directDamage = 0         // on me, before the shields of this turn (calibrated)
 	otherDamage = 0          // on me, not reduced by shields
 	hits = 0
+	directErosion = 0        // max life directDamage takes from me
+	otherErosion = 0         // and otherDamage
 	novaDamage = 0
-	enemiesLife = 0          // the enemies' life at the start of my next turn
+	enemiesLife = 0          // the enemies' life at the start of my next turn, after my direct damage: 0 = all killed
+	enemiesFutureLife = 0    // the same after my full damage, at least 1 per enemy alive
 }
 
 /** What a Tactic leads to, at the start of my next turn: Tactics are compared on this only. */
@@ -587,7 +591,7 @@ class Brain {
 			if (mapContainsKey(this.vitalityBoost, item.index) && !inArray(boostChoice.buffs, this.vitalityBoost[item.index])) continue
 			var cast = SelfCast.of(item, me)
 			var isUseful = cast.maxLife > 0 || cast.absoluteShield > 0 || cast.relativeShield > 0 || cast.healOverTime > 0
-				|| (cast.instantHeal > 0 && me.life < me.totalLife) || (cast.curesPoison && me.poisonLeft > 0)
+				|| (cast.instantHeal > 0 && me.life < me.totalLife) || (cast.curesPoison && me.poisonTick > 0)
 			if (isUseful) push(single, cast)
 		}
 		// Max life first: the heals after it have more room
@@ -797,7 +801,7 @@ class Brain {
 		var instantGains = outcome.directDamage + outcome.lifeDamage + nova + item.stolenLife(outcome.directDamage, nova) + outcome.selfHeal
 		var lastingGains = outcome.poisonDamage + preventedDamage + vulnerabilityValue
 		// States, debuff and propagation (ranking only: the simulation measures them)
-		if (effectsReducedShare > 0) lastingGains += effectsReducedShare * (enemy.healOverTimeNextTurn - enemy.poisonNextTurn([:]))
+		if (effectsReducedShare > 0) lastingGains += effectsReducedShare * (enemy.healOverTimeNextTurn - enemy.poisonTick)
 		if (item.putsState(Item.STATE_AMPUTATED)) lastingGains += this.enemyDamagePerTurnOnMe[enemyIndex] / 2
 		if (item.putsState(Item.STATE_UNHEALABLE)) {
 			lastingGains += enemy.healOverTimeNextTurn + this.enemyDamagePerTurnOnMe[enemyIndex] * enemy.wisdom / 1000
@@ -1075,7 +1079,7 @@ class Brain {
 		}
 		// The enemies after my hits and the poison ticking at the start of their turn
 		var enemyLifeAfter = []
-		var enemyTotalLifeAfter = []     // max life after my nova damage
+		var enemyTotalLifeAfter = []     // max life after the erosion of my hits (nova damage lowers the future life itself)
 		var result = new AttackResult()
 		var mostDamage = 0
 		var areAllAlive = true
@@ -1097,7 +1101,7 @@ class Brain {
 			poisonTick += newPoison[enemyIndex]
 			push(enemyLifeAfter, enemy.life - hitsDealt - poisonTick)
 			if (enemy.life - hitsDealt - poisonTick <= 0) areAllAlive = false
-			push(enemyTotalLifeAfter, enemy.totalLife - hitsDealt * me.damageErosion - novaDealt[enemyIndex])
+			push(enemyTotalLifeAfter, enemy.totalLife - hitsDealt * me.damageErosion)
 			predictedMaxLifeDamage += hitsDealt * me.damageErosion + novaDealt[enemyIndex]
 			if (hitsDealt + poisonTick > mostDamage) {
 				mostDamage = hitsDealt + poisonTick
@@ -1161,6 +1165,9 @@ class Brain {
 				answer.directDamage += combo.directDamage * directShare
 				answer.otherDamage += (combo.damage - combo.directDamage) * share
 				answer.hits += count(combo.itemsInFiringOrder)
+				answer.directErosion += combo.directDamage * directShare * enemy.damageErosion
+				answer.otherErosion += ((combo.damage - combo.directDamage - combo.poisonDamage) * enemy.damageErosion
+					+ combo.poisonDamage * enemy.poisonErosion) * share
 				answer.novaDamage += combo.novaDamage * share
 				// The enemy at the start of my next turn
 				var enemyWisdom = anyStatRemoved ? max(0, enemy.wisdom - wisdomRemoved[enemyIndex]) : enemy.wisdom
@@ -1173,8 +1180,12 @@ class Brain {
 					} else enemyHealOverTime *= 1 - effectsReducedShare[enemyIndex]
 				}
 				// My damage return hits it back on its raw direct damage
-				answer.enemiesLife += min(enemyTotalLifeAfter[enemyIndex], enemyLifeAfter[enemyIndex] + enemyHealOverTime + enemyLifeGained)
+				var enemyLife = min(enemyTotalLifeAfter[enemyIndex], enemyLifeAfter[enemyIndex] + enemyHealOverTime + enemyLifeGained)
 					- combo.rawDirectDamage * directShare * me.damageReturnPercent / 100
+				if (enemyLife > 0) {
+					answer.enemiesLife += enemyLife
+					answer.enemiesFutureLife += max(1, enemyLife - novaDealt[enemyIndex])
+				}
 			}
 			push(result.answers, answer)
 		}
@@ -1294,9 +1305,10 @@ class Brain {
 	/**
 	 * The Situation at the start of my next turn after the attacks of `result`, `selfCast` and the
 	 * enemies' `answer`, with my stats raised by the current boost. Shields lower the direct damage
-	 * of the answer, so they gain exactly the damage they prevent; the poison still on me counts in
-	 * full. The later turns of my shields and boosts only split equal lives (readiness). Returns null when a
-	 * once-per-fight heal would be partly wasted while I survive without it.
+	 * of the answer, so they gain exactly the damage they prevent; the poison on me counts for one
+	 * tick. Direct damage decides who dies, full damage (nova damage added) gives the ratio. The
+	 * later turns of my shields and boosts only split equal lives (readiness).
+	 * Returns null when a once-per-fight heal would be partly wasted while I survive without it.
 	 */
 	situationAfter(result, answer, selfCast) {
 		var me = this.me
@@ -1310,18 +1322,18 @@ class Brain {
 		var lifeLost = directDamage + answer.otherDamage
 		var lifeTaken = result.mySelfDamage + result.damageReturned + lifeLost
 		// Instant gains are capped during my turn; heals over time tick after their attack, under my max life then
-		var totalLife = me.totalLife + selfCast.maxLife - lifeTaken * Fighter.EROSION_DAMAGE
-		totalLife -= min(answer.novaDamage, totalLife - max(0, me.life - lifeTaken))
+		var totalLife = me.totalLife + selfCast.maxLife - (result.mySelfDamage + result.damageReturned) * me.damageErosion - answer.otherErosion
+		if (directDamage > 0) totalLife -= answer.directErosion * directDamage / answer.directDamage
+		var novaDamage = min(answer.novaDamage, max(0, totalLife - max(0, me.life - lifeTaken)))
 		var lifeWithHeals = me.life + result.lifeGained + selfCast.instantHeal
-		var poisonTick = selfCast.curesPoison ? 0 : me.poisonNextTurn([:])
+		var poisonTick = selfCast.curesPoison ? 0 : me.poisonTick
 		var myLife = min(totalLife, min(totalLife, lifeWithHeals) - lifeTaken + selfCast.healOverTime + me.healOverTimeNextTurn + selfCast.summonHeal) - poisonTick
 		if (selfCast.oncePerFightHeal > 0 && lifeWithHeals > me.totalLife + selfCast.maxLife && myLife > selfCast.oncePerFightHeal) return null
 		var enemiesLife = answer.enemiesLife - selfCast.summonDamage
 		if (enemiesLife <= 0) situation.lifeRatio = Brain.OUTRIGHT + myLife          // all killed: win
 		else if (myLife <= 0) situation.lifeRatio = -Brain.OUTRIGHT - enemiesLife    // I die: lose
 		else {
-			if (!selfCast.curesPoison) myLife = max(1, myLife - (me.poisonLeft - poisonTick))
-			situation.lifeRatio = myLife / enemiesLife
+			situation.lifeRatio = max(1, myLife - novaDamage) / max(1, answer.enemiesFutureLife - selfCast.summonDamage)
 		}
 		// Equal lives: what I hold for later. Shields and boosts against the enemies' usual turn
 		var readiness = answer.cellGroup.nextTurnDamage + selfCast.maxLife
@@ -1654,7 +1666,7 @@ class Brain {
 				if (!item.isReady() || item.cost > me.tp) return cast
 				var entity = entityId == me.id ? me : this.fighter(entityId)
 				if (entity != me) entity.refreshSnapshot()
-				var harm = entity.poisonNextTurn([:]) - (entity.isUnhealable ? 0 : entity.healOverTimeNextTurn)
+				var harm = entity.poisonTick - (entity.isUnhealable ? 0 : entity.healOverTimeNextTurn)
 				var share = min(1, item.debuffPercent / 100)     // critical hits not counted: it must save for sure
 				if (harm < entity.life || harm * (1 - share) >= entity.life || !item.canHit(me.cell, entity.cell)) continue
 				if (entity == me && this.canSaveMyselfOtherwise(harm - me.life + 1)) continue
