@@ -533,8 +533,16 @@ class Brain {
 					}
 				}
 				if (dominated) continue
-				push(simulatedVariants, [tpSpent, mpLeft])
 				var turn = this.simulateTurn(actionSet, actions, jumpUsed, endCells, tp - tpSpent, selfCasts)
+				var unpaidSwaps = this.unpaidWeaponSwaps(turn)
+				if (unpaidSwaps > 0 && tpSpent + unpaidSwaps + turn.selfCast.tpCost > tp) {
+					// Again with the TP really left; dropped if it still cannot pay for every swap
+					tpSpent += unpaidSwaps
+					if (tpSpent > tp) continue
+					turn = this.simulateTurn(actionSet, actions, jumpUsed, endCells, tp - tpSpent, selfCasts)
+					if (this.unpaidWeaponSwaps(turn) > unpaidSwaps) continue
+				}
+				push(simulatedVariants, [tpSpent, mpLeft])
 				if (turn.isBetterThan(bestHere)) bestHere = turn
 			}
 		}
@@ -1697,42 +1705,12 @@ class Brain {
 		for (var buff in turn.boostChoice.buffs) me.useItemOn(buff, me.id)
 		var groupMask = turn.actionSet.fireCellGroupMask
 		var lastWalk = route.cellsReachableAfter(groupMask, turn.jumpUsed)[turn.endCell]
-		var usesByGroup = [:]            // fire-cell group -> [item, enemy, uses, lowers the enemy's shields]
-		for (var actionUse in turn.actionSet.actionUses) {
-			var action = turn.actions[actionUse[0]]
-			usesByGroup[action.fireCellGroupIndex] = [action.item, this.enemies[action.enemyIndex], actionUse[1], action.hasVulnerability, action.aimCellByFireCell]
-		}
 		var estimateBefore = Brain.ESTIMATE_LOG ? this.estimateSnapshot() : null
-		if (groupMask != 0) {
-			var jumpUsedBeforeLastFire = lastWalk.jumpFromCell != -1 ? 0 : turn.jumpUsed
-			var steps = route.firingSteps(groupMask, jumpUsedBeforeLastFire, lastWalk.previousFireCell)
-			var stepCount = count(steps)
-			var stepFired = []
-			fill(stepFired, false, stepCount)
-			for (var stepIndex = 0; stepIndex < stepCount; stepIndex++) {
-				if (stepFired[stepIndex]) continue
-				var step = steps[stepIndex]
-				this.walkThenJump(step.jumpFromCell, step.jumpToCell)
-				me.moveTo(step.fireCell)
-				// Route fires each enemy's vulnerabilities before its other actions (as simulated), so
-				// the steps keep their order, with one exception: a later step with the weapon in hand
-				// that can be fired from here goes before a weapon swap (the plan counts one swap per
-				// other weapon, not a swap back), unless a vulnerability on its enemy is still to come
-				var stepUses = usesByGroup[step.groupIndex]
-				if (stepUses[0].isWeapon && stepUses[0].id != me.equippedWeaponId && !stepUses[3]) {
-					for (var laterIndex = stepIndex + 1; laterIndex < stepCount; laterIndex++) {
-						var laterStep = steps[laterIndex]
-						var laterUses = usesByGroup[laterStep.groupIndex]
-						if (!stepFired[laterIndex] && laterUses[0].id == me.equippedWeaponId && laterUses[0].isWeapon && !laterUses[0].isDisplacement
-							&& !laterUses[3] && laterStep.jumpFromCell == -1 && laterUses[0].canHit(me.cell, laterUses[1].cell)
-							&& !this.hasVulnerabilityStepLeft(steps, stepFired, usesByGroup, stepIndex, laterIndex, laterUses[1])) {
-							this.fireUses(laterUses)
-							stepFired[laterIndex] = true
-						}
-					}
-				}
-				this.fireUses(usesByGroup[step.groupIndex])
-			}
+		for (var firing in this.firingOrder(turn)) {
+			var step = firing[0]
+			this.walkThenJump(step.jumpFromCell, step.jumpToCell)
+			me.moveTo(step.fireCell)
+			for (var uses in firing[1]) this.fireUses(uses)
 		}
 		if (estimateBefore != null) this.logEstimate(turn, estimateBefore)
 		var summonItem = null
@@ -1743,7 +1721,6 @@ class Brain {
 		}
 		this.walkThenJump(lastWalk.jumpFromCell, lastWalk.jumpToCell)
 		if (summonItem == null) {        // its TP is kept
-			this.spendLeftoverTp()
 			this.castLeftoverSelfItems()
 		}
 		var deadEnemyIndex = -1
@@ -1770,6 +1747,84 @@ class Brain {
 		this.equipNextTurnWeapon(me.cell)
 		this.lifeAtEndOfLastTurn = getLife(me.id)
 		this.damagePredictedAtEndOfLastTurn = this.incomingDamageAt(me.cell, -1) * turn.situation.shieldedShare / this.threatCalibration
+	}
+
+	/**
+	 * What `turn` fires, in order: [FiringStep, uses fired from its cell], each use being
+	 * [item, enemy, uses, lowers the enemy's shields, aim cells]. Route fires each enemy's
+	 * vulnerabilities before its other actions (as simulated), so the steps keep their order, with
+	 * one exception: a later step with the weapon in hand that can be fired from the cell of a
+	 * step goes before its weapon swap, unless a vulnerability on its enemy is still to come (this one included).
+	 */
+	firingOrder(turn) {
+		var order = []
+		var groupMask = turn.actionSet.fireCellGroupMask
+		if (groupMask == 0) return order
+		var usesByGroup = [:]            // fire-cell group -> uses
+		for (var actionUse in turn.actionSet.actionUses) {
+			var action = turn.actions[actionUse[0]]
+			usesByGroup[action.fireCellGroupIndex] = [action.item, this.enemies[action.enemyIndex], actionUse[1], action.hasVulnerability, action.aimCellByFireCell]
+		}
+		var lastWalk = this.route.cellsReachableAfter(groupMask, turn.jumpUsed)[turn.endCell]
+		var steps = this.route.firingSteps(groupMask, lastWalk.jumpFromCell != -1 ? 0 : turn.jumpUsed, lastWalk.previousFireCell)
+		var stepCount = count(steps)
+		var stepFired = []
+		fill(stepFired, false, stepCount)
+		var weaponIdInHand = this.me.equippedWeaponId
+		for (var stepIndex = 0; stepIndex < stepCount; stepIndex++) {
+			if (stepFired[stepIndex]) continue
+			var step = steps[stepIndex]
+			var stepUses = usesByGroup[step.groupIndex]
+			var usesFromCell = []
+			if (stepUses[0].isWeapon && stepUses[0].id != weaponIdInHand) {
+				for (var laterIndex = stepIndex + 1; laterIndex < stepCount; laterIndex++) {
+					if (stepFired[laterIndex]) continue
+					var laterStep = steps[laterIndex]
+					var laterUses = usesByGroup[laterStep.groupIndex]
+					if (laterUses[0].id == weaponIdInHand && laterUses[0].isWeapon && !laterUses[0].isDisplacement
+						&& !laterUses[3] && !(stepUses[3] && stepUses[1] == laterUses[1]) && laterStep.jumpFromCell == -1 && laterUses[0].canHit(step.fireCell, laterUses[1].cell)
+						&& !this.hasVulnerabilityStepLeft(steps, stepFired, usesByGroup, stepIndex, laterIndex, laterUses[1])) {
+						push(usesFromCell, laterUses)
+						stepFired[laterIndex] = true
+					}
+				}
+				weaponIdInHand = stepUses[0].id
+			}
+			push(usesFromCell, stepUses)
+			push(order, [step, usesFromCell])
+		}
+		return order
+	}
+
+	/**
+	 * Weapon swaps of `turn` its action set does not pay for: the set counts one swap per weapon
+	 * that is not in hand, but coming back to a weapon (after a vulnerability fired first, or from
+	 * another cell) costs one more. 0 at once when the set cannot come back to a weapon.
+	 */
+	unpaidWeaponSwaps(turn) {
+		var me = this.me
+		var weaponUses = 0               // actions fired with a weapon
+		var weaponIds = [:]
+		for (var actionUse in turn.actionSet.actionUses) {
+			var item = turn.actions[actionUse[0]].item
+			if (!item.isWeapon) continue
+			weaponUses++
+			weaponIds[item.id] = true
+		}
+		var paidSwaps = mapSize(weaponIds)
+		if (paidSwaps < 2) return 0
+		if (mapContainsKey(weaponIds, me.equippedWeaponId)) paidSwaps--
+		else if (weaponUses == paidSwaps) return 0
+		var swaps = 0
+		var weaponIdInHand = me.equippedWeaponId
+		for (var firing in this.firingOrder(turn)) {
+			for (var uses in firing[1]) {
+				if (!uses[0].isWeapon || uses[0].id == weaponIdInHand) continue
+				weaponIdInHand = uses[0].id
+				swaps++
+			}
+		}
+		return swaps - paidSwaps
 	}
 
 	/** Whether a step between `fromIndex` and `beforeIndex` (both excluded), not fired yet, lowers `enemy`'s shields. */
@@ -1879,25 +1934,5 @@ class Brain {
 		if (jumpFromCell == -1 || !me.jumpChip.isReady() || me.tp < me.jumpChip.cost) return null
 		me.moveTo(jumpFromCell)
 		me.jumpTo(me.jumpChip, jumpToCell)
-	}
-
-	/** Spend TP the plan did not use (early kill, estimate off) on whatever can still be hit. */
-	spendLeftoverTp() {
-		var me = this.me
-		var fired = true
-		while (fired) {
-			fired = false
-			for (var enemy in this.enemies) {
-				if (!enemy.isAlive()) continue
-				for (var item in me.offensiveItems) {
-					if (item.isReady() && !item.permutes && !(item.isWeapon && me.isAmputated) && me.tp >= item.cost + me.weaponSwapCost(item)
-						&& item.canHit(me.cell, enemy.cell) && me.useItemOn(item, enemy.id) >= 0) {
-						fired = true
-						break
-					}
-				}
-				if (fired) break
-			}
-		}
 	}
 }
