@@ -33,7 +33,18 @@ class Fighter {
 		EFFECT_VULNERABILITY: [4, 0], EFFECT_ABSOLUTE_VULNERABILITY: [5, 0]
 	]
 
+	// Entity types (getType): leek, bulb, turret, chest, mob, plant. Bulbs and plants are summoned:
+	// they die with their summoner. Plants and turrets can never be moved by an item
+	static SUMMONED_TYPES = [ENTITY_BULB: true, ENTITY_PLANT: true]
+	static IMMOVABLE_TYPES = [ENTITY_PLANT: true, ENTITY_TURRET: true]
+
 	id
+	entityType                   // ENTITY_*, read once
+	isSummoned                   // a bulb or a plant: its life does not count in the Situation (V's rule)
+	isImmovable
+	summonerId = -1              // of a summoned entity
+	summonerIndex = -1           // of a summoned enemy: its summoner's index in Brain.enemies
+	isNeededToWin                // the fight cannot be won while it lives
 	items                        // its weapons and chips (Item.allItemsOf), read once
 	offensiveItems = []
 	supportItems = []            // heals, vitality and shields
@@ -92,9 +103,14 @@ class Fighter {
 	mpBuffItems = []             // items that give MP to their caster
 	perTargetItems = []          // non-offensive gains per target in the area (Item.gainsPerTarget)
 
-	/** `items`: its weapons and chips when it is not an entity of the fight (BulbForecast), else null. */
-	constructor(id, items = null) {
+	/** `items` and `entityType`: given when it is not an entity of the fight yet (BulbForecast), else null. */
+	constructor(id, items = null, entityType = null) {
 		this.id = id
+		this.entityType = entityType == null ? getType(id) : entityType
+		this.isSummoned = mapContainsKey(Fighter.SUMMONED_TYPES, this.entityType)
+		this.isImmovable = mapContainsKey(Fighter.IMMOVABLE_TYPES, this.entityType)
+		this.isNeededToWin = !this.isSummoned && (this.entityType != ENTITY_CHEST || getFightType() == FIGHT_TYPE_CHEST_HUNT)
+		if (this.isSummoned && entityType == null) this.summonerId = getSummoner(id)
 		fill(this.stats, 0, Stat.COUNT)
 		fill(this.shackledStats, 0, Stat.COUNT)
 		fill(this.buffedStats, 0, Stat.COUNT)

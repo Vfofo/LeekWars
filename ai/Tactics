@@ -42,7 +42,7 @@ class Tactics {
 		var outcome = Tactics.outcome
 		var missingLife = target.totalLife - target.life
 		for (var item in attacker.offensiveItems) {
-			if (!item.isReady() || item.cost > attacker.tp) continue
+			if (!item.isReady() || item.cost > attacker.tp || !item.canAffect(target)) continue
 			item.evaluateUse(attacker, target, outcome)
 			var nova = min(outcome.novaDamage, missingLife + outcome.directDamage + outcome.lifeDamage)
 			item.damagePerUse = outcome.lifeLoss()

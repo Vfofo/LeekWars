@@ -63,6 +63,11 @@ opponent written for these tests: the site's Expert bot is server-side and not p
 - Cleansing: antidote (self care worth my next poison tick), remove shackles and debuff on myself (cast at the start
   of the turn when what they give back beats their TP), debuff on an enemy (an action: its shields, buffs, poisons
   and heals over time lose the debuff's share).
+- Entity types: every `Fighter` has an `entityType` (`getType`: leek, bulb, turret, chest, mob, plant). Bulbs and plants
+  are summoned: their life does not count in the situation, only what attacking them changes for me (damage they no
+  longer deal, life I steal), and they die with their summoner. My leek only uses on them the items that harm nothing
+  else (burning) and those with a cooldown of 0 or 1 turn (`Item.isAllowedOn`). Killing a turret wins; a chest is only
+  needed to win in a chest hunt.
 - Summons: a bulb is one of the items a Tactic can hold. `BulbForecast` plays its first turn before I cast the chip
   (stats from the game's formula, reach from the cells I can summon it on): its shields, heals and max life count before
   the enemies' answer, its damage on them, its buffs and next turns in the readiness of the situation. So a bulb is
