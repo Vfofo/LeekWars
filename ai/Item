@@ -38,7 +38,6 @@ class UseOutcome {
 	rawLifeDamage = 0        // damage from a share of the attacker's life, before shields
 	lifeDamage = 0           // after shields: no life steal on it
 	poisonDamage = 0         // one tick (poison and aftereffect)
-	laterPoisonDamage = 0    // its second tick, one turn later
 	novaDamage = 0           // max life taken, before the cap (target's max life - life)
 	selfDamage = 0           // damage the attacker takes from its own item, after its shields
 	relativeVulnerability = 0    // relative shield the target loses, after the hit
@@ -160,7 +159,6 @@ class Item {
 	damage = 0              // x strength and power
 	lifeDamagePercent = 0   // % of the caster's life, x power
 	poisonPerTurn = 0       // x magic and power
-	laterPoisonPerTurn = 0  // the part of it that ticks a second time
 	aftereffectPerTurn = 0  // x science and critical hits: one tick, counted like poison
 	novaDamage = 0          // x science and power, capped by the target's max life - life
 	relativeVulnerability = 0    // not scaled by any stat
@@ -227,7 +225,6 @@ class Item {
 	rawLifeDamagePerUse = 0
 	lifeDamagePerUse = 0
 	poisonDamagePerUse = 0
-	laterPoisonDamagePerUse = 0
 	novaDamagePerUse = 0
 	selfLifeChangePerUse = 0
 	damagePerTp = 0
@@ -378,11 +375,7 @@ class Item {
 		}
 	}
 
-	readPoison(effect) {
-		var tick = Item.averageValue(effect)
-		this.poisonPerTurn += tick
-		if (effect[3] > 1) this.laterPoisonPerTurn += tick
-	}
+	readPoison(effect) { this.poisonPerTurn += Item.averageValue(effect) }
 
 	readAftereffect(effect) { if (this.isFiredAtEnemy) this.aftereffectPerTurn += Item.averageValue(effect) }
 
@@ -640,10 +633,9 @@ class Item {
 			outcome.lifeDamage = 0
 		}
 		outcome.poisonDamage = this.poisonPerTurn * attacker.magicMultiplier + this.aftereffectPerTurn * attacker.buffMultiplier
-		outcome.laterPoisonDamage = this.laterPoisonPerTurn * attacker.magicMultiplier
 		// Superinfection: a share of the poisons already on the target, at once (counted with poison: no shield, poison erosion)
 		if (this.superinfectionPercent > 0) {
-			outcome.poisonDamage += min(1, this.superinfectionPercent * attacker.criticalMultiplier / 100) * target.poisonNextTurn([:])
+			outcome.poisonDamage += min(1, this.superinfectionPercent * attacker.criticalMultiplier / 100) * target.poisonTick
 		}
 		outcome.novaDamage = this.novaDamage * attacker.novaMultiplier
 		outcome.relativeVulnerability = this.relativeVulnerability

@@ -9,7 +9,7 @@ class Fighter {
 	static EROSION_DAMAGE = 0.05     // share of direct and life damage also taken from max life (erosion)
 	static EROSION_POISON = 0.10     // same for poison
 	static EROSION_CRITICAL_BONUS = 0.10 // added to both on a critical hit
-	static EROSION_CRITICAL_AGILITY = 400    // critical hits erode more only from this agility on: below, they are too unlikely
+	static CRITICAL_MIN_AGILITY = 400    // below, critical hits are too unlikely: no estimate counts them
 	// Active effect type -> [kind, Stat]: what cleansing (debuff, remove shackles) can take away
 	static KIND_SHACKLE = 0
 	static KIND_BUFF = 1
@@ -61,8 +61,8 @@ class Fighter {
 	agility
 	wisdom                       // life steal: wisdom / 1000 of the direct damage dealt
 	damageReturnPercent          // share of the raw direct damage it takes that hits back the attacker
-	poisonEffects                // active poisons: [item id, damage of one tick, ticks left]
-	poisonLeft                   // damage all its active poisons still deal (every tick left): what an antidote removes
+	poisonEffects                // active poisons: [item id, damage of the next tick]
+	poisonTick                   // damage of the next tick of all its active poisons
 	activeVulnerabilityByItemId  // item id -> [relative, absolute] vulnerability it has from that item
 	activeItemIds                // item id -> true for each item with an effect active on it
 	healOverTimeNextTurn         // heal its active heals over time give at the start of its next turn
@@ -76,7 +76,7 @@ class Fighter {
 	isUnhealable = false         // states (getStates)
 	isAmputated = false          // cannot use its weapon
 	// Multipliers of its effects (game formulas; expected critical hits included in all but science)
-	criticalMultiplier           // raw effects: 1 + 0.3 x critical chance (agility / 1000)
+	criticalMultiplier           // raw effects: 1 + 0.3 x critical chance (see criticalChance)
 	powerMultiplier              // life damage: power
 	strengthMultiplier           // damage: strength (at least 0) and power
 	magicMultiplier              // poison: magic and power
@@ -87,7 +87,7 @@ class Fighter {
 	healMultiplier               // heals and vitality: wisdom (no power)
 	shieldMultiplier             // shields: resistance (no power)
 	shackleMultiplier            // shackles: magic (at least 0), no power
-	damageErosion                // expected erosion of its damage and of its poison (critical hits: see EROSION_CRITICAL_AGILITY)
+	damageErosion                // expected erosion of its damage and of its poison (critical hits erode more)
 	poisonErosion
 	mpBuffItems = []             // items that give MP to their caster
 	perTargetItems = []          // non-offensive gains per target in the area (Item.gainsPerTarget)
@@ -156,7 +156,7 @@ class Fighter {
 		this.damageReturnPercent = stats[Stat.DAMAGE_RETURN]
 		var criticalChance = Fighter.criticalChance(this.agility)
 		var criticalMultiplier = 1 + Fighter.CRITICAL_BONUS * criticalChance
-		var criticalErosion = this.agility >= Fighter.EROSION_CRITICAL_AGILITY ? Fighter.EROSION_CRITICAL_BONUS * criticalChance : 0
+		var criticalErosion = Fighter.EROSION_CRITICAL_BONUS * criticalChance
 		this.damageErosion = Fighter.EROSION_DAMAGE + criticalErosion
 		this.poisonErosion = Fighter.EROSION_POISON + criticalErosion
 		var powerMultiplier = (1 + stats[Stat.POWER] / 100) * criticalMultiplier
@@ -173,8 +173,8 @@ class Fighter {
 		this.shackleMultiplier = (1 + max(0, stats[Stat.MAGIC]) / 100) * criticalMultiplier
 	}
 
-	/** Critical hit chance for `agility` (game rule: agility / 1000, between 0 and 1). */
-	static criticalChance(agility) { return max(0, min(1, agility / 1000)) }
+	/** Critical hit chance counted for `agility`: 0 below CRITICAL_MIN_AGILITY, then the game rule (agility / 1000, at most 1). */
+	static criticalChance(agility) { return agility < Fighter.CRITICAL_MIN_AGILITY ? 0 : min(1, agility / 1000) }
 
 	/**
 	 * Add (`sign` 1) or remove (-1) the stats `gains` (per Stat, Item.statGained) and rebuild the
@@ -193,7 +193,7 @@ class Fighter {
 	 */
 	readActiveEffects() {
 		this.poisonEffects = []
-		this.poisonLeft = 0
+		this.poisonTick = 0
 		this.healOverTimeNextTurn = 0
 		this.activeVulnerabilityByItemId = [:]
 		this.activeItemIds = [:]
@@ -217,8 +217,8 @@ class Fighter {
 			}
 			if (effect[3] == 0) continue
 			if (effectType == EFFECT_POISON) {
-				push(this.poisonEffects, [effect[5], effect[1], effect[3]])
-				this.poisonLeft += effect[1] * effect[3]
+				push(this.poisonEffects, [effect[5], effect[1]])
+				this.poisonTick += effect[1]
 			}
 			else if (effectType == EFFECT_HEAL) this.healOverTimeNextTurn += effect[1]
 		}
@@ -260,15 +260,6 @@ class Fighter {
 		var poison = 0
 		for (var poisonEffect in this.poisonEffects) {
 			if (!mapContainsKey(recastItemIds, poisonEffect[0])) poison += poisonEffect[1]
-		}
-		return poison
-	}
-
-	/** Same, for the tick after that one: only the poisons that last long enough. */
-	poisonFollowingTurn(recastItemIds) {
-		var poison = 0
-		for (var poisonEffect in this.poisonEffects) {
-			if (poisonEffect[2] > 1 && !mapContainsKey(recastItemIds, poisonEffect[0])) poison += poisonEffect[1]
 		}
 		return poison
 	}
