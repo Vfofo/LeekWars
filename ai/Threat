@@ -108,7 +108,7 @@ class Reach {
 	attacker
 	target
 	rankedItems              // the attacker's ready offensive items ranked on the target
-	itemMaskByCell = []      // cell -> mask of the items it can fire on the target after walking
+	itemMaskByCell           // cell -> mask of the items it can fire on the target after walking
 	comboByItemMask = [:]
 	allFireCells = []        // cells from which at least one item hits the target
 	mpToFireByCell = null    // cell -> MP to walk to a shot (any MP), built when first needed
@@ -118,12 +118,22 @@ class Reach {
 		this.attacker = attacker
 		this.target = target
 		this.rankedItems = Tactics.rankOffensiveItems(attacker, target)
-		var itemMaskByCell = this.itemMaskByCell
+		var itemBits = []
+		for (var item in this.rankedItems) push(itemBits, 1 << item.index)
+		// The attacker will have walked away from its cell: ignored by the line of sight
+		this.itemMaskByCell = Reach.itemMasks(this.rankedItems, itemBits, target.cell, movementPoints, [attacker.id], this.allFireCells)
+	}
+
+	/**
+	 * Cell -> mask of the `items` (bit of each in `itemBits`) that hit `targetCell` after walking
+	 * at most `movementPoints` MP from there. Their fire cells are added to `allFireCells` unless null.
+	 */
+	static itemMasks(items, itemBits, targetCell, movementPoints, ignoredEntities, allFireCells) {
+		var itemMaskByCell = []
 		fill(itemMaskByCell, 0, Grid.CELL_COUNT)
-		var targetCell = target.cell
 		var hasLineOfSightFrom = [:]      // shared by the items
-		var ignoredEntities = [attacker.id]   // it will have walked away from its cell
-		for (var item in this.rankedItems) {
+		for (var position = 0; position < count(items); position++) {
+			var item = items[position]
 			var fireCells = []
 			for (var cell in Grid.freeCellsWithinRange(targetCell, item.minRange, item.maxRange)) {
 				if (!Grid.matchesLaunchType(item.launchType, cell, targetCell)) continue
@@ -132,11 +142,12 @@ class Reach {
 					if (!hasLineOfSightFrom[cell]) continue
 				}
 				push(fireCells, cell)
-				push(this.allFireCells, cell)
+				if (allFireCells != null) push(allFireCells, cell)
 			}
-			var itemBit = 1 << item.index
+			var itemBit = itemBits[position]
 			for (var cell in Grid.cellsReachableFromAny(fireCells, movementPoints)) itemMaskByCell[cell] = itemMaskByCell[cell] | itemBit
 		}
+		return itemMaskByCell
 	}
 
 	/**

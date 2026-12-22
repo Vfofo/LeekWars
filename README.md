@@ -13,6 +13,7 @@ A LeekScript v4 AI for [Leek Wars](https://leekwars.com), written from scratch (
 | `Tactics` | Best TP split over a set of items on one target (`Combo`), for me and for the enemies. |
 | `Threat` | What one enemy can deal me next turn depending on the cell I end on. |
 | `Route` | Fewest MP to fire a set of actions in any order, walking and jumping (subset dynamic programming over fire-cell groups). |
+| `Bulb` | The turns my bulbs play (`BulbBrain`), the rules they follow (`BulbTurnRules`) and what a bulb I could summon would do (`BulbForecast`). |
 | `Boost` | What I cast on myself in a Tactic: stat buffs cast first (`BoostChoice`), shields, heals, max life and summon cast after the attacks (`SelfCast`). |
 | `Brain` | Turn flow: keep the item and enemy pairs allowed and possible, combine them without repetition, keep the combinations a route can fire, try their repetitions with my boosts, shields, heals and end cells, play the Tactic leading to the best situation. |
 
@@ -35,7 +36,7 @@ sides, with vulnerability, nova, life damage and steal life items), `mirror_1v2.
 `mirror_movement.json` / `mirror_movement_1v2.json` (MP buffs, MP shackles, repel, push, attract, with 200 magic),
 `mirror_stats.json` / `mirror_stats_1v2.json` (stat buffs, stat shackles, damage return, j_laser, sword,
 enhanced lightninger, destroyer), `mirror_stats_life*.json` (prism, vaccine, vitality, nova vitality, shields, heals),
-`mirror_summon*.json` (bulbs and plants), `mirror_cleanse*.json` (liberation, antidote, manumission, hemorrhage,
+`mirror_summon*.json` (attack bulbs and plants; `mirror_summon_support*.json`: savant, tactician, wizard, healer, metallic), `mirror_cleanse*.json` (liberation, antidote, manumission, hemorrhage,
 covid, superinfection, sabers). The test leeks have 10 RAM: the generator equips 10 chips at most.
 The summary also compares what the AI predicted for its own actions with what happened (hits, max life lost, its own
 life change, MP taken by shackles, enemies' landing cells) and shows the most operations used in one turn.
@@ -62,10 +63,23 @@ opponent written for these tests: the site's Expert bot is server-side and not p
 - Cleansing: antidote (self care worth my next poison tick), remove shackles and debuff on myself (cast at the start
   of the turn when what they give back beats their TP), debuff on an enemy (an action: its shields, buffs, poisons
   and heals over time lose the debuff's share).
-- Rare effects: summons (a bulb with the TP left, valued by one turn of its best damage and heal chips; my bulbs play
-  `ai/Bulb`, a cheap greedy AI), resurrection (a dead ally, non-summons first), states (unhealable: no heal for the
+- Summons: a bulb is one of the items a Tactic can hold. `BulbForecast` plays its first turn before I cast the chip
+  (stats from the game's formula, reach from the cells I can summon it on): its shields, heals and max life count before
+  the enemies' answer, its damage on them, its buffs and next turns in the readiness of the situation. So a bulb is
+  summoned only when that situation is better. See "My bulbs" below.
+- Rare effects: resurrection (a dead ally, non-summons first), states (unhealable: no heal for the
   enemy next turn; amputated: its answer without weapons), propagation (the poison also counts on the other enemies
   near the target), superinfection (a share of the poisons on the target, at once).
+
+### My bulbs
+
+A bulb plays four phases, each on its targets in priority order: heal (most life missing, a bulb counts for a third),
+shield (highest strength or science), attack (leeks before bulbs, strong ones first; puny and rocky bulbs are ignored),
+boost (like shield, itself last). On each target it fires the combination worth the most it can reach, moving between
+the shots. An effect still active is not cast again, and chips with a cooldown over 3 turns are not spent on bulbs. After
+a kill it starts again with the TP left. Then support bulbs (healer, savant, metallic, tactician) and bulbs under 1200
+life retreat 4 to 7 MP from the closest allied leek, as far as possible from the enemy leek; the others take the safe
+cell closest to the enemy leek. With a TP left, a bulb says one of its sentences.
 
 Effects marked "on caster" (for example the damage Dark Katana deals its wielder, or the shield the j_laser gives)
 count for the caster. An effect whose target flags cannot reach the entity the item is fired at (summons only,

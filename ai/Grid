@@ -12,6 +12,7 @@ class Grid {
 	static CELL_X = []               // CELL_X[cell] -> x coordinate
 	static CELL_Y = []               // CELL_Y[cell] -> y coordinate
 	static WALKABLE_NEIGHBOURS = []  // WALKABLE_NEIGHBOURS[cell] -> array of walkable neighbour cells
+	static UNLIMITED = 1000000000    // no limit on a value
 	static CELL_COUNT = 0            // number of cells on the map
 	static IS_OBSTACLE = []          // IS_OBSTACLE[cell] -> true for an obstacle
 	static CELL_BY_COORDINATES = [:] // coordinatesKey(x, y) -> cell

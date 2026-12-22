@@ -1,34 +1,240 @@
 /**
- * Bulb: the AI of my summons (bulbs and plants).
+ * Bulb: the AI of my summons, and the forecast that tells Brain what summoning one is worth.
+ *
+ * BulbTurnRules holds what both share: the four phases of a bulb's turn, which of its items belong
+ * to each, how targets are ranked and which combination of items is fired on a target.
+ *   1. HEAL    allies missing life, the most hurt first (bulbs count for a third)
+ *   2. SHIELD  my summoner and the strong allies, the highest strength or science first
+ *   3. ATTACK  enemies, leeks before bulbs, strong ones first
+ *   4. BOOST   like SHIELD, itself last
+ * BulbBrain plays the turn: after a kill it starts again from phase 1 with the TP left. Then it
+ * takes its end cell (retreat near an allied leek for support or weak bulbs, otherwise the safe
+ * cell closest to the enemy leek), and says something with a TP left.
+ * BulbForecast plays the first turn of a bulb I have not summoned yet, for Brain.
  *
  * summon() runs the function it is given on each of the bulb's turns, inside my own AI (same
- * globals, same operations counter as mine) with getEntity() returning the bulb. So this AI is
- * kept simple and cheap: no planning, a few greedy rules reusing Item, Fighter and Tactics.
- *   1. Heal the most hurt ally it can reach, shield or buff its summoner (or itself).
- *   2. Walk to the reachable cell from which its best offensive item hits an enemy, and fire
- *      its items on it there, best value per TP first; with no such cell, walk to the cell from
- *      which it can deal the most next turn (Reach), taking the least damage (Threat) on a tie.
- *   3. Support again with the TP left.
- *
- * BULB_CHIPS (from the game's summons.json) lets my AI value a summon before casting it.
+ * globals, same operations counter as mine) with getEntity() returning the bulb.
  */
 include("Grid")
 include("Item")
 include("Fighter")
 include("Tactics")
 include("Threat")
+include("Route")
+
+/** Items fired on one target. */
+class BulbCombination {
+	items = []
+	uses = []                // of each item
+	value = 0
+	tpCost = 0
+	groupMask = 0            // Route groups to visit (0 without a route)
+}
+
+/** One item a bulb may fire on the target looked at. */
+class BulbCandidate {
+	item
+	valuePerUse
+	groupBit                 // its Route group (0 without a route)
+
+	constructor(item, valuePerUse, groupBit) {
+		this.item = item
+		this.valuePerUse = valuePerUse
+		this.groupBit = groupBit
+	}
+}
+
+class BulbTurnRules {
+	static HEAL = 0
+	static SHIELD = 1
+	static ATTACK = 2
+	static BOOST = 3
+	static PHASE_COUNT = 4
+	static NO_PHASE = -1
+	static SHACKLE_VALUE = 11                // a TP or MP shackle, before the bulb's magic
+	static SUMMONED_ALLY_HEAL_SHARE = 1 / 3  // how much the missing life of a bulb counts
+	static SUMMON_MAX_COOLDOWN = 3           // chips with a longer cooldown are kept for the leeks
+	static outcome = new UseOutcome()        // scratch of Item.evaluateUse
+
+	/** The phase `item` is used in, NO_PHASE for the displacements, teleports and gains per target. */
+	static phaseOf(item) {
+		if (item.isTeleport || item.permutes || item.isDisplacement || item.gainsPerTarget) return BulbTurnRules.NO_PHASE
+		if (item.isFiredAtEnemy) {
+			return item.isOffensive() || item.statShackle[Stat.TP] > 0 || item.statShackle[Stat.MP] > 0 ? BulbTurnRules.ATTACK : BulbTurnRules.NO_PHASE
+		}
+		if (item.heal > 0 || item.rawHeal > 0 || item.vitality > 0 || item.curesPoison) return BulbTurnRules.HEAL
+		if (item.isShield()) return BulbTurnRules.SHIELD
+		return item.isBuff() || item.isMpBuff() || item.novaVitality > 0 ? BulbTurnRules.BOOST : BulbTurnRules.NO_PHASE
+	}
+
+	/** Phase -> items of `bulb` used in it. */
+	static itemsByPhase(bulb) {
+		var itemsByPhase = [[], [], [], []]
+		for (var item in bulb.items) {
+			var phase = BulbTurnRules.phaseOf(item)
+			if (phase != BulbTurnRules.NO_PHASE) push(itemsByPhase[phase], item)
+		}
+		return itemsByPhase
+	}
+
+	/** Priority of `target` in `phase` for bulb `bulbId` (0: not a target). */
+	static targetScore(phase, target, bulbId) {
+		var stats = target.stats
+		var isSummoned = isSummon(target.id)
+		if (phase == BulbTurnRules.HEAL) {
+			var missingLife = target.totalLife - target.life
+			if (!isSummoned) return missingLife
+			if (getName(target.id) == "puny_bulb") return 0
+			missingLife *= BulbTurnRules.SUMMONED_ALLY_HEAL_SHARE
+			return target.id == bulbId ? min(1, missingLife) : missingLife
+		}
+		var strongestStat = max(stats[Stat.SCIENCE], stats[Stat.STRENGTH])
+		if (phase == BulbTurnRules.SHIELD) return !isSummoned || stats[Stat.STRENGTH] > 150 || stats[Stat.WISDOM] > 150 ? strongestStat : 0
+		if (phase == BulbTurnRules.BOOST) {
+			if (target.id == bulbId) return 1
+			return !isSummoned || stats[Stat.STRENGTH] > 400 || stats[Stat.WISDOM] > 400 || stats[Stat.POWER] >= 20 ? strongestStat : 0
+		}
+		if (isSummoned && !BulbTurnRules.isWorthAttacking(target)) return 0
+		var score = isSummoned ? 1 : 2
+		if (stats[Stat.STRENGTH] > 300) score++
+		if (stats[Stat.MAGIC] > 300) score++
+		var type = getType(target.id)
+		if (type == ENTITY_MOB && getFightType() == FIGHT_TYPE_BOSS) score += 3
+		if (type == ENTITY_CHEST && getFightContext() != FIGHT_CONTEXT_TOURNAMENT) score += 5
+		return score
+	}
+
+	/** Weak enemy bulbs are ignored: puny and rocky ones, and iced ones in team fights. */
+	static isWorthAttacking(summonedEnemy) {
+		var name = getName(summonedEnemy.id)
+		if (summonedEnemy.stats[Stat.STRENGTH] >= 300) return true
+		var isAloneFight = getFightType() == FIGHT_TYPE_SOLO || getFightType() == FIGHT_TYPE_BATTLE_ROYALE
+		if (isAloneFight && summonedEnemy.stats[Stat.POWER] >= 16) return true
+		return name != "puny_bulb" && name != "rocky_bulb" && (isAloneFight || name != "iced_bulb")
+	}
+
+	/** `fighters` with a priority in `phase`, the highest first. */
+	static rankTargets(phase, fighters, bulbId) {
+		var ranked = []
+		var scores = []
+		for (var fighter in fighters) {
+			var score = BulbTurnRules.targetScore(phase, fighter, bulbId)
+			if (score <= 0) continue
+			var position = count(ranked)
+			push(ranked, fighter)
+			push(scores, score)
+			while (position > 0 && scores[position - 1] < score) {
+				ranked[position] = ranked[position - 1]
+				scores[position] = scores[position - 1]
+				position--
+			}
+			ranked[position] = fighter
+			scores[position] = score
+		}
+		return ranked
+	}
+
+	/** An effect already active on an ally is not cast again, and long cooldowns are kept for the leeks. */
+	static isAllowedOn(phase, item, target) {
+		if (phase == BulbTurnRules.ATTACK) return true
+		if (mapContainsKey(target.activeItemIds, item.id)) return false
+		return item.cooldownTurns() <= BulbTurnRules.SUMMON_MAX_COOLDOWN || !isSummon(target.id)
+	}
+
+	/** What one use of `item` by `bulb` on `target` is worth in `phase`. */
+	static useValue(phase, item, bulb, target) {
+		if (phase == BulbTurnRules.HEAL) {
+			return (item.heal + item.vitality) * bulb.healMultiplier + item.rawHeal * bulb.criticalMultiplier + (item.curesPoison ? target.poisonTick : 0)
+		}
+		if (phase == BulbTurnRules.SHIELD) {
+			return (item.absoluteShield + item.relativeShield) * bulb.shieldMultiplier
+				+ (item.rawAbsoluteShield + item.rawRelativeShield) * bulb.criticalMultiplier
+		}
+		if (phase == BulbTurnRules.BOOST) {
+			var gained = item.novaVitality * bulb.buffMultiplier
+			for (var stat = 0; stat < Stat.COUNT; stat++) gained += item.statGained(bulb, stat)
+			return gained
+		}
+		var outcome = BulbTurnRules.outcome
+		item.evaluateUse(bulb, target, outcome)
+		var shackleCount = (item.statShackle[Stat.TP] > 0 ? 1 : 0) + (item.statShackle[Stat.MP] > 0 ? 1 : 0)
+		return outcome.lifeLoss() + min(outcome.novaDamage, target.totalLife - target.life + outcome.directDamage)
+			+ shackleCount * BulbTurnRules.SHACKLE_VALUE * bulb.shackleMultiplier
+	}
+
+	/**
+	 * The combination of `candidates` worth the most for `tp` TP (the cheapest on a tie), null if
+	 * none. `mostValue` caps it (a target cannot lose more than its life). With a `route`, only
+	 * those it can fire in some order, moving between the shots.
+	 */
+	static bestCombination(candidates, tp, mostValue, route) {
+		var best = new BulbCombination()
+		BulbTurnRules.extendCombination(candidates, 0, tp, new BulbCombination(), best, mostValue, route)
+		return best.value > 0 ? best : null
+	}
+
+	/** Try every number of uses of the candidates from the `position`-th on, after `current`. */
+	static extendCombination(candidates, position, tpLeft, current, best, mostValue, route) {
+		if (position == count(candidates)) {
+			var value = min(current.value, mostValue)
+			if (value > best.value || (value == best.value && current.tpCost < best.tpCost)) {
+				best.value = value
+				best.tpCost = current.tpCost
+				best.groupMask = current.groupMask
+				best.items = []
+				best.uses = []
+				for (var item in current.items) push(best.items, item)
+				for (var uses in current.uses) push(best.uses, uses)
+			}
+			return null
+		}
+		BulbTurnRules.extendCombination(candidates, position + 1, tpLeft, current, best, mostValue, route)
+		var candidate = candidates[position]
+		var item = candidate.item
+		var mostUses = min(floor(tpLeft / item.cost), item.maxUsesPerTurn)
+		var maskBefore = current.groupMask
+		var maskWithItem = maskBefore | candidate.groupBit
+		if (mostUses <= 0 || (route != null && maskWithItem != maskBefore && mapIsEmpty(route.fireCellsAfter(maskWithItem, 0)))) return null
+		push(current.items, item)
+		push(current.uses, 0)
+		current.groupMask = maskWithItem
+		for (var uses = 1; uses <= mostUses; uses++) {
+			current.uses[count(current.uses) - 1] = uses
+			current.tpCost += item.cost
+			current.value += candidate.valuePerUse
+			BulbTurnRules.extendCombination(candidates, position + 1, tpLeft - uses * item.cost, current, best, mostValue, route)
+		}
+		current.tpCost -= mostUses * item.cost
+		current.value -= mostUses * candidate.valuePerUse
+		current.groupMask = maskBefore
+		pop(current.items)
+		pop(current.uses)
+	}
+}
+
+/** Plays the turns of one bulb. */
 class BulbBrain {
-	// Bulb template id -> its chips (game data, summons.json)
-	static BULB_CHIPS = [1: [21, 19, 3, 8], 2: [18, 5, 36, 85], 3: [3, 10, 4, 11], 4: [19, 7, 32, 21],
-		5: [2, 30, 31, 28], 6: [1, 6, 33, 25], 7: [20, 22, 23, 13], 8: [97, 98, 94, 92], 9: [446, 447],
-		10: [444, 445], 11: [59, 68, 144, 120, 162, 163], 12: [141, 159, 16, 100], 13: []]
-	static HEAL_WORTH_CASTING = 0.5  // a heal is cast when the ally misses at least this share of it
+	static SUPPORT_BULB_NAMES = ["healer_bulb": true, "savant_bulb": true, "metallic_bulb": true, "tactician_bulb": true]
+	static RETREAT_LIFE = 1200               // below, any bulb retreats like a support bulb
+	static RETREAT_MIN_DISTANCE = 4          // MP between its retreat cell and the closest allied leek
+	static RETREAT_MAX_DISTANCE = 7
+	static SUMMONER_DISTANCE = 3             // without a retreat cell, it stays about this close to its summoner
+	static MAX_ROUTE_GROUPS = 50             // a route holds its groups in the bits of an integer
+	static SENTENCES = ["C'est un combat rude, dis donc.", "C'est donc un combat, dis Ruud.", "Invocateuuuur ?", "Invocateur !",
+		"J'ai l'impression que tu vas perdre.", "Après...", "Bon...", "Je préfèrerais mon ancien maître...",
+		"Je suis le bulbe qu'il te fallait !", "Un jour, ce sera moi le poireau..."]
 	static brainByBulbId = [:]
-	static fighterById = [:]         // the entities bulbs look at, created once
-	static summonValueByTemplate = [:]
-	static chipsByTemplate = [:]     // template -> its chips (Chip), read once
+	static fighterById = [:]                 // every entity but me, created once, shared with Brain
+	static forecastTurn = null               // Brain.ESTIMATE_LOG: BulbTurnForecast of the bulb just summoned
 
 	bulb
+	summonerId
+	itemsByPhase
+	isSupportBulb
+	allies                                   // Fighters, the bulb included
+	enemies
+	route = null                             // from its current cell, null once it has moved or fired
+	expectedTurn                             // compared with its first turn (estimate log), then null
 
 	/** Entry point of every bulb turn (the function given to summon()). */
 	static play() {
@@ -42,142 +248,502 @@ class BulbBrain {
 		return BulbBrain.fighterById[entityId]
 	}
 
-	/**
-	 * What one turn of a bulb of `template` is worth, before its stats (unknown before it
-	 * exists): its best damage chip plus its best heal chip, raw average values. A lower bound,
-	 * cached per template.
-	 */
-	static summonValue(template) {
-		if (mapContainsKey(BulbBrain.summonValueByTemplate, template)) return BulbBrain.summonValueByTemplate[template]
-		var bestDamage = 0
-		var bestHeal = 0
-		for (var chip in BulbBrain.chipsOf(template)) {
-			bestDamage = max(bestDamage, chip.damage + chip.poisonPerTurn)
-			bestHeal = max(bestHeal, chip.heal + chip.rawHeal + chip.absoluteShield)
-		}
-		var value = [bestDamage, bestHeal]
-		BulbBrain.summonValueByTemplate[template] = value
-		return value
+	constructor(bulbId) {
+		this.bulb = new Me(bulbId)
+		this.summonerId = getSummoner(bulbId)
+		this.itemsByPhase = BulbTurnRules.itemsByPhase(this.bulb)
+		this.isSupportBulb = mapContainsKey(BulbBrain.SUPPORT_BULB_NAMES, getName(bulbId))
+		this.expectedTurn = BulbBrain.forecastTurn
+		BulbBrain.forecastTurn = null
 	}
 
-	/** The chips of a bulb of `template`, read once (Items of no owner: cooldowns are not read). */
+	playTurn() {
+		this.refreshState()
+		var before = this.expectedTurn == null ? null : this.lifeTotals()
+		while (this.playPhases()) this.refreshState()    // a kill: again with the TP left
+		if (before != null) this.logEstimate(before)
+		this.moveToEndCell()
+		if (this.bulb.tp >= 1) say(BulbBrain.SENTENCES[randInt(0, count(BulbBrain.SENTENCES))])
+	}
+
+	/** Refresh every entity and block their cells. */
+	refreshState() {
+		var bulb = this.bulb
+		bulb.refreshSnapshot()
+		this.route = null
+		this.allies = [bulb]
+		this.enemies = []
+		var blockedCells = []
+		for (var allyId in getAliveAllies()) if (allyId != bulb.id) this.addFighter(allyId, this.allies, blockedCells)
+		for (var enemyId in getAliveEnemies()) this.addFighter(enemyId, this.enemies, blockedCells)
+		Grid.setBlockedCells(blockedCells)
+	}
+
+	addFighter(entityId, fighters, blockedCells) {
+		var fighter = BulbBrain.fighter(entityId)
+		fighter.refreshSnapshot()
+		push(fighters, fighter)
+		push(blockedCells, fighter.cell)
+	}
+
+	/** The four phases, on each target in priority order. Returns true as soon as an enemy dies. */
+	playPhases() {
+		var bulb = this.bulb
+		for (var phase = 0; phase < BulbTurnRules.PHASE_COUNT; phase++) {
+			var isAttack = phase == BulbTurnRules.ATTACK
+			if (!this.hasReadyItem(phase)) continue
+			for (var target in BulbTurnRules.rankTargets(phase, isAttack ? this.enemies : this.allies, bulb.id)) {
+				if (!this.hasReadyItem(phase)) break
+				var candidates = this.candidatesOn(phase, target)
+				if (count(candidates) == 0) continue
+				var combination = BulbTurnRules.bestCombination(candidates, bulb.tp, isAttack ? target.life : Grid.UNLIMITED, this.route)
+				if (combination == null) continue
+				this.fire(combination, target)
+				if (isAttack && !target.isAlive()) return count(getAliveEnemies()) > 0
+			}
+		}
+		return false
+	}
+
+	hasReadyItem(phase) {
+		for (var item in this.itemsByPhase[phase]) if (item.isReady() && item.cost <= this.bulb.tp) return true
+		return false
+	}
+
+	/** The items of `phase` the bulb can fire on `target` this turn, each with its Route group. */
+	candidatesOn(phase, target) {
+		var bulb = this.bulb
+		if (this.route == null || count(this.route.fireCellGroups) > BulbBrain.MAX_ROUTE_GROUPS) this.route = new Route(bulb.cell, bulb.mp, null)
+		var route = this.route
+		var reachableCells = target == bulb ? [bulb.cell: true] : route.cellsReachableAfter(0, 0)
+		var candidates = []
+		for (var item in this.itemsByPhase[phase]) {
+			if (!item.isReady() || item.cost > bulb.tp || !BulbTurnRules.isAllowedOn(phase, item, target)) continue
+			var fireCells = [:]
+			for (var cell : var reachable in reachableCells) if (item.canHit(cell, target.cell)) fireCells[cell] = true
+			if (mapIsEmpty(fireCells)) continue
+			var value = BulbTurnRules.useValue(phase, item, bulb, target)
+			if (value > 0) push(candidates, new BulbCandidate(item, value, 1 << route.addFireCellGroup(fireCells, 0, false, false)))
+		}
+		return candidates
+	}
+
+	/** Fire `combination` on `target`, along the route spending the fewest MP. */
+	fire(combination, target) {
+		var bulb = this.bulb
+		var route = this.route
+		var lastFireCell = -1
+		var fewestMp = 0
+		for (var cell : var entry in route.fireCellsAfter(combination.groupMask, 0)) {
+			if (lastFireCell != -1 && entry.mpSpent >= fewestMp) continue
+			lastFireCell = cell
+			fewestMp = entry.mpSpent
+		}
+		// Groups are numbered in the order of the candidates, the combination keeps that order
+		var usesPosition = 0
+		var usesPositionByGroup = [:]
+		for (var groupIndex = 0; groupIndex < count(route.fireCellGroups); groupIndex++) {
+			if ((combination.groupMask & (1 << groupIndex)) != 0) usesPositionByGroup[groupIndex] = usesPosition++
+		}
+		for (var step in route.firingSteps(combination.groupMask, 0, lastFireCell)) {
+			bulb.moveTo(step.fireCell)
+			var position = usesPositionByGroup[step.groupIndex]
+			for (var use = 0; use < combination.uses[position]; use++) {
+				if (!target.isAlive() || bulb.useItemOn(combination.items[position], target.id) < 0) break
+			}
+		}
+		this.route = null
+	}
+
+	/** Support and weak bulbs retreat, the others stay as close to the enemy leek as they safely can. */
+	moveToEndCell() {
+		var bulb = this.bulb
+		if (bulb.mp <= 0) return null
+		var enemyLeek = this.closestLeek(this.enemies)
+		var reachableCells = Grid.cellsReachableWithin(bulb.cell, bulb.mp)
+		var endCell = -1
+		if (enemyLeek != null) {
+			endCell = this.isSupportBulb || getLife(bulb.id) < BulbBrain.RETREAT_LIFE ? this.retreatCell(reachableCells, enemyLeek)
+				: this.closestSafeCell(reachableCells, enemyLeek)
+		}
+		if (endCell != -1) {
+			bulb.moveTo(endCell)
+			return null
+		}
+		var distance = Grid.distance(bulb.cell, getCell(this.summonerId))
+		if (distance > BulbBrain.SUMMONER_DISTANCE) moveToward(this.summonerId, distance - BulbBrain.SUMMONER_DISTANCE)
+		else moveAwayFrom(this.summonerId, BulbBrain.SUMMONER_DISTANCE + 1 - distance)
+	}
+
+	/** The closest leek (no summon) of `fighters`, null if none. */
+	closestLeek(fighters) {
+		var closest = null
+		var fewestCells = 0
+		for (var fighter in fighters) {
+			if (isSummon(fighter.id)) continue
+			var distance = Grid.distance(this.bulb.cell, fighter.cell)
+			if (closest != null && distance >= fewestCells) continue
+			closest = fighter
+			fewestCells = distance
+		}
+		return closest
+	}
+
+	/**
+	 * The cell the furthest from `enemyLeek` among those RETREAT_MIN_DISTANCE to
+	 * RETREAT_MAX_DISTANCE MP away from the closest allied leek, -1 if none is reachable.
+	 */
+	retreatCell(reachableCells, enemyLeek) {
+		var allyLeek = this.closestLeek(this.allies)
+		if (allyLeek == null) return -1
+		var isNearAlly = [:]
+		for (var cell in Grid.cellsReachableWithin(allyLeek.cell, BulbBrain.RETREAT_MAX_DISTANCE)) {
+			if (Grid.MP_COST[cell] >= BulbBrain.RETREAT_MIN_DISTANCE) isNearAlly[cell] = true
+		}
+		var bestCell = -1
+		var mostCells = 0
+		for (var cell in reachableCells) {
+			if (!mapContainsKey(isNearAlly, cell)) continue
+			var distance = Grid.distance(cell, enemyLeek.cell)
+			if (distance <= mostCells) continue
+			bestCell = cell
+			mostCells = distance
+		}
+		return bestCell
+	}
+
+	/** The cell closest to `enemyLeek` where it cannot hurt the bulb next turn, -1 if none. */
+	closestSafeCell(reachableCells, enemyLeek) {
+		var threat = new Threat(enemyLeek, this.bulb, enemyLeek.cell, enemyLeek.mp, enemyLeek.tp, false, !enemyLeek.isAmputated)
+		// Closest first, so that the search stops at the first safe cell
+		var cells = arraySort(reachableCells, function(cellA, cellB) { return Grid.distance(cellA, enemyLeek.cell) - Grid.distance(cellB, enemyLeek.cell) })
+		for (var cell in cells) if (threat.comboAgainstMeAt(cell).damage <= 0) return cell
+		return -1
+	}
+
+	/** [life of the enemies, life of my summoner, its max life]. */
+	lifeTotals() {
+		var enemiesLife = 0
+		for (var enemy in this.enemies) enemiesLife += getLife(enemy.id)
+		return [enemiesLife, getLife(this.summonerId), getTotalLife(this.summonerId)]
+	}
+
+	/** One debug line, forecast then real, for the first turn of the bulb. */
+	logEstimate(before) {
+		var after = this.lifeTotals()
+		var expected = this.expectedTurn
+		debug("ESTIMATE bulbhits " + round(sum(expected.hitDamageByEnemy)) + " " + (before[0] - after[0])
+			+ " bulbheal " + round(min(expected.heal, before[2] - before[1])) + " " + (after[1] - before[1])
+			+ " bulbmaxlife " + round(expected.maxLife) + " " + (after[2] - before[2])
+			+ " bulbabsshield " + round(expected.absoluteShield) + " " + (getAbsoluteShield(this.summonerId) - expected.absoluteShieldBefore)
+			+ " bulbrelshield " + round(expected.relativeShield) + " " + (getRelativeShield(this.summonerId) - expected.relativeShieldBefore))
+		this.expectedTurn = null
+	}
+}
+
+/** What the first turn of a bulb does, forecast before summoning it. */
+class BulbTurnForecast {
+	summonCells = []             // where to summon it for this turn (all as good)
+	hitDamageByEnemy = []        // at once, before the enemies' answer
+	damageByEnemy = []           // with one tick of its poisons
+	novaDamage = 0
+	enemyDamagePreventedShare = 0    // by the TP it takes from the enemies
+	heal = 0                     // on me, at once
+	healOverTime = 0
+	maxLife = 0
+	absoluteShield = 0
+	relativeShield = 0
+	absoluteShieldLater = 0      // shield x turns it still lasts after the enemies' next turn
+	relativeShieldLater = 0
+	damageReturnPercent = 0
+	boost = new BulbBoost()      // on me (0 turns: none)
+	absoluteShieldBefore         // mine when it was forecast (estimate log)
+	relativeShieldBefore
+}
+
+/** Stat buffs a bulb casts on me: they last for my next turns. */
+class BulbBoost {
+	gains = []                   // per Stat
+	turns = 0
+	offenceGain = -1             // what they add to one turn of mine, computed when first needed
+
+	constructor() { fill(this.gains, 0, Stat.COUNT) }
+
+	add(item, bulb) {
+		for (var stat = 0; stat < Stat.COUNT; stat++) this.gains[stat] += item.statGained(bulb, stat)
+		this.turns = max(this.turns, item.buffDuration)
+	}
+}
+
+/**
+ * A bulb I could summon with `summonItem`: a Fighter with the stats it will have (game formula:
+ * they grow with my level up to 300; a critical summon, 20% stronger, is not counted). It plays
+ * right after me, before the enemies.
+ */
+class BulbForecast extends Fighter {
+	// Bulb template id -> its chips (game data, summons.json)
+	static BULB_CHIPS = [1: [21, 19, 3, 8], 2: [18, 5, 36, 85], 3: [3, 10, 4, 11], 4: [19, 7, 32, 21],
+		5: [2, 30, 31, 28], 6: [1, 6, 33, 25], 7: [20, 22, 23, 13], 8: [97, 98, 94, 92], 9: [446, 447],
+		10: [444, 445], 11: [59, 68, 144, 120, 162, 163], 12: [141, 159, 16, 100], 13: []]
+	// Bulb template id -> stats at level 0, then at level 300: strength, agility, wisdom, resistance, magic, science, TP, MP, life
+	static BULB_STATS = [
+		1: [[0, 0, 0, 0, 0, 0, 4, 3, 50], [100, 100, 100, 100, 0, 100, 7, 5, 300]],
+		2: [[0, 0, 0, 0, 0, 0, 4, 3, 300], [300, 100, 200, 0, 0, 0, 9, 5, 500]],
+		3: [[0, 0, 0, 0, 0, 0, 4, 3, 300], [0, 100, 300, 0, 0, 0, 8, 6, 400]],
+		4: [[0, 0, 0, 0, 0, 0, 4, 2, 400], [200, 100, 0, 200, 0, 0, 8, 3, 600]],
+		5: [[0, 0, 0, 0, 0, 0, 5, 3, 300], [300, 100, 0, 0, 0, 200, 8, 4, 500]],
+		6: [[0, 0, 0, 0, 0, 0, 6, 4, 400], [400, 100, 0, 0, 0, 200, 10, 6, 600]],
+		7: [[0, 0, 0, 0, 0, 0, 5, 1, 800], [0, 100, 0, 300, 0, 200, 9, 2, 1100]],
+		8: [[0, 0, 0, 0, 0, 0, 5, 4, 300], [0, 100, 0, 0, 240, 0, 8, 7, 600]],
+		9: [[0, 0, 0, 0, 0, 0, 4, 0, 100], [0, 0, 400, 0, 0, 0, 6, 0, 900]],
+		10: [[0, 0, 0, 0, 0, 0, 4, 0, 100], [400, 0, 0, 0, 200, 0, 7, 0, 900]],
+		11: [[0, 0, 0, 0, 0, 0, 6, 6, 400], [0, 200, 0, 0, 0, 0, 6, 6, 500]],
+		12: [[0, 0, 0, 0, 0, 0, 6, 4, 400], [0, 200, 0, 0, 0, 300, 8, 6, 600]],
+		13: [[0, 0, 0, 0, 0, 0, 0, 0, 300], [0, 0, 0, 0, 0, 0, 0, 0, 1300]]]
+	static BULB_STAT_ORDER = [Stat.STRENGTH, Stat.AGILITY, Stat.WISDOM, Stat.RESISTANCE, Stat.MAGIC, Stat.SCIENCE, Stat.TP, Stat.MP]
+	static FULL_LEVEL = 300                  // bulbs stop growing at this level of their summoner
+	static PLANT_TEMPLATES = [9: true, 10: true, 13: true]   // they play when an entity walks near them, not on their turn
+	static MAX_ENEMIES = 8                   // enemies it looks at, the first in priority
+
+	summonItem
+	summoner                     // Me
+	isPlant
+	itemsByPhase
+	attackBits = []              // 1 << position of each attack item
+	// Per turn (startTurn)
+	enemies = []                 // in priority order
+	enemyIndexes = []            // their indexes in Brain.enemies
+	enemyCount                   // of Brain.enemies
+	reachMaskByCell = []         // per enemy: cell -> mask of the attack items the bulb can fire on it from there
+	laterValue                   // laterTurnValue(), null until needed
+	turnByKey = [:]              // end cell, whether I am hurt, living enemies -> BulbTurnForecast
+
+	constructor(summonItem, summoner) {
+		super(summoner.id, BulbForecast.chipsOf(summonItem.summonTemplate))
+		this.summonItem = summonItem
+		this.summoner = summoner
+		this.isPlant = mapContainsKey(BulbForecast.PLANT_TEMPLATES, summonItem.summonTemplate)
+		var weakest = BulbForecast.BULB_STATS[summonItem.summonTemplate][0]
+		var strongest = BulbForecast.BULB_STATS[summonItem.summonTemplate][1]
+		var growth = min(BulbForecast.FULL_LEVEL, getLevel(summoner.id)) / BulbForecast.FULL_LEVEL
+		for (var position = 0; position < count(BulbForecast.BULB_STAT_ORDER); position++) {
+			this.stats[BulbForecast.BULB_STAT_ORDER[position]] = weakest[position] + floor((strongest[position] - weakest[position]) * growth)
+		}
+		this.tp = this.stats[Stat.TP]
+		this.mp = this.stats[Stat.MP]
+		this.totalLife = weakest[8] + floor((strongest[8] - weakest[8]) * growth)
+		this.life = this.totalLife
+		this.relativeShield = 0
+		this.absoluteShield = 0
+		this.computeMultipliers()
+		this.itemsByPhase = BulbTurnRules.itemsByPhase(this)
+		for (var position = 0; position < count(this.itemsByPhase[BulbTurnRules.ATTACK]); position++) push(this.attackBits, 1 << position)
+	}
+
+	/** Whether the stats and chips of bulb `template` are known. */
+	static isKnown(template) { return mapContainsKey(BulbForecast.BULB_CHIPS, template) }
+
+	/** The chips of a bulb of `template` (Items of no owner: always ready). */
 	static chipsOf(template) {
-		if (mapContainsKey(BulbBrain.chipsByTemplate, template)) return BulbBrain.chipsByTemplate[template]
 		var chips = []
-		var chipIds = BulbBrain.BULB_CHIPS[template]
-		if (chipIds != null) for (var chipId in chipIds) push(chips, new Chip(chipId, -1))
-		BulbBrain.chipsByTemplate[template] = chips
+		for (var chipId in BulbForecast.BULB_CHIPS[template]) push(chips, new Chip(chipId, -1))
+		for (var index = 0; index < count(chips); index++) chips[index].index = index
 		return chips
 	}
 
-	constructor(bulbId) { this.bulb = new Me(bulbId) }
-
-	playTurn() {
-		var bulb = this.bulb
-		bulb.refreshSnapshot()
-		var blockedCells = []
-		var enemies = []
-		for (var enemyId in getAliveEnemies()) {
-			var enemy = BulbBrain.fighter(enemyId)
-			enemy.refreshSnapshot()
-			push(enemies, enemy)
-			push(blockedCells, enemy.cell)
+	/** Look at `enemies` (Brain's, just refreshed) before the forecasts of this turn. */
+	startTurn(enemies) {
+		this.turnByKey = [:]
+		this.laterValue = null
+		this.enemies = []
+		this.enemyIndexes = []
+		this.enemyCount = count(enemies)
+		this.reachMaskByCell = []
+		if (this.isPlant || count(this.attackBits) == 0) return null
+		for (var enemy in BulbTurnRules.rankTargets(BulbTurnRules.ATTACK, enemies, this.id)) {
+			if (count(this.enemies) == BulbForecast.MAX_ENEMIES) break
+			push(this.enemies, enemy)
+			push(this.enemyIndexes, search(enemies, enemy))
+			push(this.reachMaskByCell, null)
 		}
-		for (var allyId in getAliveAllies()) if (allyId != bulb.id) push(blockedCells, getCell(allyId))
-		Grid.setBlockedCells(blockedCells)
-		this.supportAllies()
-		if (count(enemies) > 0 && count(bulb.offensiveItems) > 0) this.attack(enemies)
-		this.supportAllies()
+	}
+
+	/** Cell -> mask of the attack items the bulb can fire on its `position`-th enemy after walking from there. */
+	reachMasksOn(position) {
+		var masks = this.reachMaskByCell[position]
+		if (masks == null) {
+			masks = Reach.itemMasks(this.itemsByPhase[BulbTurnRules.ATTACK], this.attackBits, this.enemies[position].cell, this.mp, [this.id], null)
+			this.reachMaskByCell[position] = masks
+		}
+		return masks
 	}
 
 	/**
-	 * Walk to the reachable cell where its best item (value per TP) hits an enemy and fire its
-	 * items on that enemy there. When none can be hit this turn, walk to the cell from which it
-	 * can deal the most next turn (its reach), the least damage taken (the enemies' reach) on a tie.
+	 * First turn of the bulb when I summon it from `myCell`, hurt or not. `enemyLives` holds the
+	 * life of each of Brain's enemies then (0 or less: dead). Null when it has no free cell.
 	 */
-	attack(enemies) {
-		var bulb = this.bulb
-		var reachableCells = Grid.cellsReachableWithin(bulb.cell, bulb.mp)
-		var target = null
-		var bestCell = -1
-		var bestValuePerTp = 0
-		for (var enemy in enemies) {
-			var rankedItems = Tactics.rankOffensiveItems(bulb, enemy)
-			for (var cell in reachableCells) {
-				for (var item in rankedItems) {
-					if (item.damagePerTp <= bestValuePerTp) break   // ranked: nothing better on this cell
-					if (item.canHit(cell, enemy.cell)) {
-						bestValuePerTp = item.damagePerTp
-						bestCell = cell
-						target = enemy
-						break
-					}
-				}
-			}
+	turnFrom(myCell, isHurt, enemyLives) {
+		var livingMask = 0
+		for (var position = 0; position < count(this.enemies); position++) {
+			if (enemyLives[this.enemyIndexes[position]] > 0) livingMask |= 1 << position
 		}
-		if (bestCell == -1) {
-			this.moveToBestReach(enemies, reachableCells)
-			return null
-		}
-		bulb.moveTo(bestCell)
-		for (var item in Tactics.rankOffensiveItems(bulb, target)) {    // ranked again: the items hold the last enemy's values
-			while (target.isAlive() && item.isReady() && bulb.tp >= item.cost && item.canHit(bulb.cell, target.cell)) {
-				if (bulb.useItemOn(item, target.id) < 0) break
-			}
-		}
+		var key = (myCell * 2 + (isHurt ? 1 : 0)) * 256 + livingMask
+		if (mapContainsKey(this.turnByKey, key)) return this.turnByKey[key]
+		var turn = this.isPlant ? [this.emptyTurn(), this.tp] : this.playOnMe(isHurt)
+		var forecast = this.placeAndAttack(turn[0], myCell, livingMask, this.tp - turn[1])
+		this.turnByKey[key] = forecast
+		return forecast
 	}
 
-	/** Walk to the cell of `reachableCells` with the most damage dealable next turn, then the least taken. */
-	moveToBestReach(enemies, reachableCells) {
-		var bulb = this.bulb
-		var reaches = []
-		var threats = []
-		for (var enemy in enemies) {
-			push(reaches, new Reach(bulb, enemy, bulb.mpAtTurnStart))
-			push(threats, new Threat(enemy, bulb, enemy.cell, enemy.mp, enemy.tp, false, !enemy.isAmputated))
-		}
-		var bestCell = -1
-		var bestDamageDealt = 0
-		var bestDamageTaken = 0
-		for (var cell in reachableCells) {
-			var damageDealt = 0
-			var damageTaken = 0
-			for (var enemyIndex = 0; enemyIndex < count(enemies); enemyIndex++) {
-				damageDealt += reaches[enemyIndex].comboFrom(cell).damage
-				damageTaken += threats[enemyIndex].comboAgainstMeAt(cell).damage
-			}
-			// Breadth-first order: the fewest MP on a full tie
-			if (bestCell == -1 || damageDealt > bestDamageDealt || (damageDealt == bestDamageDealt && damageTaken < bestDamageTaken)) {
-				bestCell = cell
-				bestDamageDealt = damageDealt
-				bestDamageTaken = damageTaken
-			}
-		}
-		bulb.moveTo(bestCell)
+	emptyTurn() {
+		var forecast = new BulbTurnForecast()
+		fill(forecast.hitDamageByEnemy, 0, this.enemyCount)
+		fill(forecast.damageByEnemy, 0, this.enemyCount)
+		forecast.absoluteShieldBefore = this.summoner.absoluteShield
+		forecast.relativeShieldBefore = this.summoner.relativeShield
+		return forecast
 	}
 
-	/** Heals on the most hurt ally in range; shields and buffs on its summoner, else itself. */
-	supportAllies() {
-		var bulb = this.bulb
-		var summonerId = getSummoner(bulb.id)
-		for (var item in bulb.items) {
-			if (item.isFiredAtEnemy || !item.isReady() || bulb.tp < item.cost || (!item.isSupport() && !item.isBuff())) continue
-			var isHeal = item.heal > 0 || item.rawHeal > 0
-			var bestAllyId = -1
-			var bestNeed = 0
-			for (var allyId in getAliveAllies()) {
-				if (!item.canHit(bulb.cell, getCell(allyId))) continue
-				var need
-				if (isHeal) need = getTotalLife(allyId) - getLife(allyId)
-				else need = allyId == summonerId ? 2 : (allyId == bulb.id ? 1 : 0)
-				if (need > bestNeed) {
-					bestNeed = need
-					bestAllyId = allyId
-				}
-			}
-			if (bestAllyId == -1) continue
-			if (isHeal && bestNeed < BulbBrain.HEAL_WORTH_CASTING * (item.heal * bulb.healMultiplier + item.rawHeal)) continue
-			bulb.useItemOn(item, bestAllyId)
-		}
+	/** [forecast with its heals and shields on me, TP they cost]. */
+	playOnMe(isHurt) {
+		var forecast = this.emptyTurn()
+		var tpSpent = isHurt ? this.supportMe(BulbTurnRules.HEAL, this.tp, forecast) : 0
+		tpSpent += this.supportMe(BulbTurnRules.SHIELD, this.tp - tpSpent, forecast)
+		return [forecast, tpSpent]
 	}
+
+	/** Its items of `phase` on me with `tp` TP, added to `forecast`. Returns the TP they cost. */
+	supportMe(phase, tp, forecast) {
+		var me = this.summoner
+		if (count(this.itemsByPhase[phase]) == 0 || (phase != BulbTurnRules.HEAL && BulbTurnRules.targetScore(phase, me, -1) <= 0)) return 0
+		var candidates = []
+		for (var item in this.itemsByPhase[phase]) {
+			if (item.cost <= tp && BulbTurnRules.isAllowedOn(phase, item, me)) push(candidates, new BulbCandidate(item, BulbTurnRules.useValue(phase, item, this, me), 0))
+		}
+		var combination = BulbTurnRules.bestCombination(candidates, tp, Grid.UNLIMITED, null)
+		if (combination == null) return 0
+		for (var item in combination.items) {        // support chips have a cooldown: one use each
+			var heal = me.isUnhealable ? 0 : item.heal * this.healMultiplier + item.rawHeal * this.criticalMultiplier
+			var vitality = item.vitality * this.healMultiplier
+			if (item.healIsOverTime) forecast.healOverTime += heal
+			else forecast.heal += heal
+			forecast.heal += vitality
+			forecast.maxLife += vitality + item.novaVitality * this.buffMultiplier
+			if (item.isShield()) {
+				var absoluteShield = item.absoluteShield * this.shieldMultiplier + item.rawAbsoluteShield * this.criticalMultiplier
+				var relativeShield = item.relativeShield * this.shieldMultiplier + item.rawRelativeShield * this.criticalMultiplier
+				forecast.absoluteShield += absoluteShield
+				forecast.relativeShield += relativeShield
+				forecast.absoluteShieldLater += absoluteShield * (item.buffDuration - 1)
+				forecast.relativeShieldLater += relativeShield * (item.buffDuration - 1)
+			}
+			if (item.isBuff() || item.isMpBuff()) {
+				forecast.boost.add(item, this)
+				forecast.damageReturnPercent += item.statGained(this, Stat.DAMAGE_RETURN)
+			}
+		}
+		return combination.tpCost
+	}
+
+	/**
+	 * Complete `forecast` with the bulb's attack from the cells around `myCell` where it is worth
+	 * the most, then its boosts on me with the TP left. Null when I have no free cell to summon it on.
+	 */
+	placeAndAttack(forecast, myCell, livingMask, tp) {
+		var summonItem = this.summonItem
+		var bestAttack = null
+		var attackByMasks = [:]              // same items in reach of each enemy: same attack
+		for (var cell in Grid.freeCellsWithinRange(myCell, summonItem.minRange, summonItem.maxRange)) {
+			if (!Grid.matchesLaunchType(summonItem.launchType, myCell, cell)) continue
+			var key = 0
+			var masks = []
+			for (var position = 0; position < count(this.enemies); position++) {
+				var mask = (livingMask & (1 << position)) == 0 ? 0 : this.reachMasksOn(position)[cell]
+				push(masks, mask)
+				key = key * 64 + mask
+			}
+			if (!mapContainsKey(attackByMasks, key)) attackByMasks[key] = this.attackWith(masks, tp)
+			var attack = attackByMasks[key]
+			if (bestAttack != null && attack.value < bestAttack.value) continue
+			if (summonItem.needsLineOfSight && !lineOfSight(myCell, cell, [this.id])) continue
+			if (bestAttack == null || attack.value > bestAttack.value) {
+				bestAttack = attack
+				forecast.summonCells = []
+			}
+			push(forecast.summonCells, cell)
+		}
+		if (bestAttack == null) return null
+		forecast.hitDamageByEnemy = bestAttack.hitDamageByEnemy
+		forecast.damageByEnemy = bestAttack.damageByEnemy
+		forecast.novaDamage = bestAttack.novaDamage
+		forecast.enemyDamagePreventedShare = bestAttack.enemyDamagePreventedShare
+		if (!this.isPlant) this.supportMe(BulbTurnRules.BOOST, tp - bestAttack.tpSpent, forecast)
+		return forecast
+	}
+
+	/** Its attack with `tp` TP when it can fire the items of `masks` (one per enemy). */
+	attackWith(masks, tp) {
+		var attack = new BulbAttack()
+		fill(attack.hitDamageByEnemy, 0, this.enemyCount)
+		fill(attack.damageByEnemy, 0, this.enemyCount)
+		var items = this.itemsByPhase[BulbTurnRules.ATTACK]
+		var usedMask = 0
+		for (var position = 0; position < count(masks); position++) {
+			if (masks[position] == 0) continue
+			var enemy = this.enemies[position]
+			var candidates = []
+			for (var itemPosition = 0; itemPosition < count(items); itemPosition++) {
+				var itemBit = 1 << itemPosition
+				if ((masks[position] & itemBit & ~usedMask) == 0 || items[itemPosition].cost > tp) continue
+				push(candidates, new BulbCandidate(items[itemPosition], BulbTurnRules.useValue(BulbTurnRules.ATTACK, items[itemPosition], this, enemy), itemBit))
+			}
+			var combination = BulbTurnRules.bestCombination(candidates, tp, enemy.life, null)
+			if (combination == null) continue
+			tp -= combination.tpCost
+			attack.tpSpent += combination.tpCost
+			attack.value += combination.value
+			usedMask |= combination.groupMask        // about one enemy per item: the rare second target of a repeatable item is left out
+			this.addDamage(attack, combination, enemy, this.enemyIndexes[position])
+		}
+		return attack
+	}
+
+	addDamage(attack, combination, enemy, enemyIndex) {
+		var outcome = BulbTurnRules.outcome
+		var missingLife = enemy.totalLife - enemy.life
+		var tpRemoved = 0
+		for (var position = 0; position < count(combination.items); position++) {
+			var item = combination.items[position]
+			var uses = combination.uses[position]
+			item.evaluateUse(this, enemy, outcome)
+			var hits = outcome.directDamage + outcome.lifeDamage
+			attack.hitDamageByEnemy[enemyIndex] += uses * hits
+			attack.damageByEnemy[enemyIndex] += uses * hits + outcome.poisonDamage
+			attack.novaDamage += min(uses * outcome.novaDamage, missingLife + hits)
+			tpRemoved += (item.isStackable ? uses : 1) * outcome.tpShackle
+		}
+		attack.hitDamageByEnemy[enemyIndex] = min(attack.hitDamageByEnemy[enemyIndex], enemy.life)
+		if (enemy.tp > 0) attack.enemyDamagePreventedShare += min(1, tpRemoved / enemy.tp) / this.enemyCount
+	}
+
+	/** Damage and heal of one of its later turns, with every enemy in reach: what it holds for later. */
+	laterTurnValue() {
+		if (this.laterValue != null) return this.laterValue
+		this.laterValue = 0
+		if (this.isPlant) return 0
+		var turn = this.playOnMe(true)
+		var attack = this.attackWith(count(this.enemies) == 0 ? [] : [(1 << count(this.attackBits)) - 1], this.tp - turn[1])
+		this.laterValue = turn[0].heal + turn[0].healOverTime + sum(attack.damageByEnemy) + attack.novaDamage
+		return this.laterValue
+	}
+}
+
+/** The attack phase of a forecast turn. */
+class BulbAttack {
+	value = 0
+	tpSpent = 0
+	hitDamageByEnemy = []
+	damageByEnemy = []
+	novaDamage = 0
+	enemyDamagePreventedShare = 0
 }

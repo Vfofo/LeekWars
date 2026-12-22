@@ -92,12 +92,13 @@ class Fighter {
 	mpBuffItems = []             // items that give MP to their caster
 	perTargetItems = []          // non-offensive gains per target in the area (Item.gainsPerTarget)
 
-	constructor(id) {
+	/** `items`: its weapons and chips when it is not an entity of the fight (BulbForecast), else null. */
+	constructor(id, items = null) {
 		this.id = id
 		fill(this.stats, 0, Stat.COUNT)
 		fill(this.shackledStats, 0, Stat.COUNT)
 		fill(this.buffedStats, 0, Stat.COUNT)
-		this.items = Item.allItemsOf(id)
+		this.items = items == null ? Item.allItemsOf(id) : items
 		for (var item in this.items) {
 			if (item.isOffensive()) {
 				push(this.offensiveItems, item)

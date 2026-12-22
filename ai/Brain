@@ -160,6 +160,7 @@ class AttackResult {
 	mySelfDamage = 0
 	cooldownTurns = 0            // turns its items are unavailable, in all
 	maxLifeRemoved = 0       // by my nova damage, from the enemies
+	enemyLives               // per enemy: its life after my attacks and its poisons (0 or less: dead)
 	damageReturned = 0
 	lifeGained = 0           // life steal, steal life effects and raw heals on me
 	myRelativeShieldChange = 0   // shields its items give or take from me
@@ -175,6 +176,7 @@ class EnemyAnswer {
 	hits = 0
 	directErosion = 0        // max life directDamage takes from me
 	otherErosion = 0         // and otherDamage
+	rawDirectDamage = 0      // directDamage before my shields: what my damage return applies to
 	novaDamage = 0
 	enemiesLife = 0          // the enemies' life at the start of my next turn, under the max life my nova damage leaves: 0 = all killed
 }
@@ -234,7 +236,8 @@ class Brain {
 	static MAX_ACTION_SETS = 2000    // enumeration cap (many cheap long-range items would make it explode)
 
 	me
-	fighterById = [:]                // entity id -> Fighter, created once and refreshed each turn
+	fighterById                      // entity id -> Fighter, created once and refreshed each turn (shared with my bulbs)
+	bulbForecasts = [:]              // summon item index -> BulbForecast, created once
 
 	// Per-turn state
 	enemies
@@ -248,6 +251,8 @@ class Brain {
 	possibleActions                  // Actions of this turn
 	hitGroupMaskByEnemy              // per enemy: mask of the Route groups of actions dealing it direct or life damage
 	groupsNeedingHitOnEnemy          // [group bit, enemy index] of liberations kept only in a set hitting that enemy
+	forecastByItem = [:]             // summon item index -> its BulbForecast, once ready for the turn
+	canSummon                        // my team is under the game's limit of summons
 	perTargetAimsByItem = [:]        // item index -> perTargetAims() of the turn
 
 	// Calibration: the threat model assumes each enemy spends all its TP on me; what it really
@@ -275,6 +280,7 @@ class Brain {
 	constructor() {
 		Grid.init()
 		this.me = new Me(getEntity())
+		this.fighterById = BulbBrain.fighterById
 		this.ownedScalingMask = (1 << Stat.AGILITY) | (1 << Stat.TP) | (1 << Stat.DAMAGE_RETURN)
 		for (var item in this.me.items) {
 			this.ownedScalingMask |= item.scalingStatMask
@@ -332,7 +338,14 @@ class Brain {
 			push(this.enemies, enemy)
 			push(blockedCells, enemy.cell)
 		}
-		for (var allyId in getAliveAllies()) if (allyId != me.id) push(blockedCells, getCell(allyId))
+		var summonCount = 0
+		for (var allyId in getAliveAllies()) {
+			if (allyId == me.id) continue
+			push(blockedCells, getCell(allyId))
+			if (isSummon(allyId)) summonCount++
+		}
+		this.canSummon = summonCount < SUMMON_LIMIT
+		this.forecastByItem = [:]
 		Grid.setBlockedCells(blockedCells)
 		this.perTargetAimsByItem = [:]
 		this.measureDamagePerTurn()
@@ -614,9 +627,7 @@ class Brain {
 		// Max life first: the heals after it have more room
 		single = arraySort(single, function(castA, castB) { return castB.maxLife - castA.maxLife })
 		for (var item in me.summonItems) {
-			if (!item.isReady() || item.cost > tp) continue
-			var cast = SelfCast.of(item, me)
-			if (cast.summonDamage + cast.summonHeal > 0) push(single, cast)     // a bulb without attack nor heal is worth nothing yet
+			if (this.canSummon && item.isReady() && item.cost <= tp && BulbForecast.isKnown(item.summonTemplate)) push(single, SelfCast.of(item, me))
 		}
 		var first = new SelfCast()
 		if (boostChoice.ownCast != null) first = first.plus(boostChoice.ownCast)
@@ -628,11 +639,11 @@ class Brain {
 			var cheapestLeft = 999       // of the items a set must take when they fit: not the once-per-fight ones, nor summons
 			for (var index = 0; index < singleCount; index++) {
 				var other = single[index]
-				if (other.oncePerFightHeal > 0 || other.summonDamage + other.summonHeal > 0 || other.tpCost >= cheapestLeft) continue
+				if (other.oncePerFightHeal > 0 || other.summonItem != null || other.tpCost >= cheapestLeft) continue
 				if (!inArray(cast.items, other.items[0])) cheapestLeft = other.tpCost
 			}
 			cast.tpLimit = cast.tpCost + cheapestLeft
-			if (cast.summonDamage + cast.summonHeal > 0) continue        // summons are last: one per set
+			if (cast.summonItem != null) continue        // summons are last: one per set
 			for (var index = lastIndexes[position] + 1; index < singleCount && count(casts) < Brain.MAX_SELF_CASTS; index++) {
 				if (cast.tpCost + single[index].tpCost > tp) continue
 				push(casts, cast.plus(single[index]))
@@ -1182,6 +1193,7 @@ class Brain {
 				var directShare = anyStatRemoved ? share * directDamageFactorOf[enemyIndex] : share
 				answer.directDamage += combo.directDamage * directShare
 				answer.otherDamage += (combo.damage - combo.directDamage) * share
+				answer.rawDirectDamage += combo.rawDirectDamage * directShare
 				answer.hits += count(combo.itemsInFiringOrder)
 				answer.directErosion += combo.directDamage * directShare * enemy.damageErosion
 				answer.otherErosion += ((combo.damage - combo.directDamage - combo.poisonDamage) * enemy.damageErosion
@@ -1211,6 +1223,7 @@ class Brain {
 		}
 		if (!this.isStandoff) result.answers = Brain.leastDamagingAnswers(result.answers)
 		for (var actionUse in actionSet.actionUses) result.cooldownTurns += actions[actionUse[0]].item.cooldownTurns()
+		result.enemyLives = enemyLifeAfter
 		result.mySelfDamage = mySelfDamage
 		result.damageReturned = damageReturned
 		result.lifeGained = myLifeSteal + myStolenLife
@@ -1345,24 +1358,39 @@ class Brain {
 		var situation = new Situation()
 		var relativeShieldRoom = max(1, 100 - me.relativeShield)
 		var directDamage = answer.directDamage
-		var relativeShield = result.myRelativeShieldChange + selfCast.relativeShield
-		if (relativeShield != 0) directDamage *= max(0, 1 - relativeShield / relativeShieldRoom)
-		directDamage = max(0, directDamage - (result.myAbsoluteShieldGain + selfCast.absoluteShield) * answer.hits)
-		var lifeLost = directDamage + answer.otherDamage
-		var lifeTaken = result.mySelfDamage + result.damageReturned + lifeLost
-		// Instant gains are capped during my turn; heals over time tick after their attack, under my max life then
-		var totalLife = me.totalLife + selfCast.maxLife - (result.mySelfDamage + result.damageReturned) * me.damageErosion - answer.otherErosion
-		if (directDamage > 0) totalLife -= answer.directErosion * directDamage / answer.directDamage
+		// Instant gains are capped during my turn
 		var lifeAfterAttacks = me.life + result.lifeGained
 		if (!maxLifeFirst) lifeAfterAttacks = min(lifeAfterAttacks, me.totalLife + this.boostMaxLife())
 		var lifeWithHeals = lifeAfterAttacks + selfCast.instantHeal
+		// The bulb I summon plays right after me: its shields, heals and attacks come before their answer
+		var bulbTurn = null
+		if (selfCast.summonItem != null) {
+			var isHurt = min(me.totalLife + selfCast.maxLife, lifeWithHeals) - result.mySelfDamage - result.damageReturned < me.totalLife + selfCast.maxLife
+			bulbTurn = this.forecastOf(selfCast.summonItem).turnFrom(answer.cellGroup.bestCell, isHurt, result.enemyLives)
+			if (bulbTurn == null) return null            // no free cell for it
+		}
+		var relativeShield = result.myRelativeShieldChange + selfCast.relativeShield + (bulbTurn == null ? 0 : bulbTurn.relativeShield)
+		if (relativeShield != 0) directDamage *= max(0, 1 - relativeShield / relativeShieldRoom)
+		directDamage = max(0, directDamage - (result.myAbsoluteShieldGain + selfCast.absoluteShield + (bulbTurn == null ? 0 : bulbTurn.absoluteShield)) * answer.hits)
+		var otherDamage = answer.otherDamage
+		if (bulbTurn != null && bulbTurn.enemyDamagePreventedShare > 0) {
+			directDamage *= 1 - bulbTurn.enemyDamagePreventedShare
+			otherDamage *= 1 - bulbTurn.enemyDamagePreventedShare
+		}
+		var lifeLost = directDamage + otherDamage
+		// Heals over time tick after their attack, under my max life then
+		var totalLife = me.totalLife + selfCast.maxLife - (result.mySelfDamage + result.damageReturned) * me.damageErosion - answer.otherErosion
+		if (directDamage > 0) totalLife -= answer.directErosion * directDamage / answer.directDamage
+		if (bulbTurn != null) totalLife += bulbTurn.maxLife
 		var poisonTick = selfCast.curesPoison ? 0 : me.poisonTick
-		var lifeAfterAnswer = min(totalLife, lifeWithHeals) - lifeTaken
+		var lifeBeforeAnswer = min(totalLife, lifeWithHeals) - result.mySelfDamage - result.damageReturned
+		if (bulbTurn != null) lifeBeforeAnswer = min(totalLife, lifeBeforeAnswer + bulbTurn.heal)
+		var lifeAfterAnswer = lifeBeforeAnswer - lifeLost
 		// Their nova damage lowers my max life, down to my life at most: the heals after it have less room
 		var novaDamage = min(answer.novaDamage, max(0, totalLife - max(0, lifeAfterAnswer)))
-		var myLife = min(totalLife - novaDamage, lifeAfterAnswer + selfCast.healOverTime + me.healOverTimeNextTurn + selfCast.summonHeal) - poisonTick
+		var myLife = min(totalLife - novaDamage, lifeAfterAnswer + selfCast.healOverTime + me.healOverTimeNextTurn + (bulbTurn == null ? 0 : bulbTurn.healOverTime)) - poisonTick
 		if (selfCast.oncePerFightHeal > 0 && lifeWithHeals > me.totalLife + selfCast.maxLife && myLife > selfCast.oncePerFightHeal) return null
-		var enemiesLife = answer.enemiesLife - selfCast.summonDamage
+		var enemiesLife = answer.enemiesLife - (bulbTurn == null ? 0 : this.bulbDamage(bulbTurn, result, answer))
 		if (enemiesLife <= 0) situation.lifeRatio = Brain.OUTRIGHT + myLife          // all killed: win
 		else if (myLife <= 0) situation.lifeRatio = -Brain.OUTRIGHT - enemiesLife    // I die: lose
 		else situation.lifeRatio = max(1, myLife) / max(1, enemiesLife)
@@ -1371,6 +1399,12 @@ class Brain {
 		var readiness = answer.cellGroup.nextTurnDamage + selfCast.maxLife + result.maxLifeRemoved - novaDamage
 		readiness += this.enemiesDamagePerTurn * (selfCast.relativeShield + selfCast.relativeShieldLater) / 100
 			+ (selfCast.absoluteShield + selfCast.absoluteShieldLater) * Brain.MAX_HITS_PER_TURN
+		if (bulbTurn != null) {
+			readiness += bulbTurn.maxLife + bulbTurn.novaDamage + this.forecastOf(selfCast.summonItem).laterTurnValue()
+				+ this.enemiesDamagePerTurn * (bulbTurn.relativeShield + bulbTurn.relativeShieldLater) / 100
+				+ (bulbTurn.absoluteShield + bulbTurn.absoluteShieldLater) * Brain.MAX_HITS_PER_TURN
+			if (bulbTurn.boost.turns > 0) readiness += this.bulbBoostGain(bulbTurn.boost) * bulbTurn.boost.turns
+		}
 		if (boost.turnsLeftAfter > 0) readiness += this.boostOffenceGain(boost, this.mostDangerousEnemyIndex()) * boost.turnsLeftAfter
 		situation.readiness = readiness
 		situation.cooldownTurns = result.cooldownTurns + selfCast.cooldownTurns + boost.cooldownTurns
@@ -1379,6 +1413,15 @@ class Brain {
 		situation.shieldedShare = unshieldedDamage > 0 ? lifeLost / unshieldedDamage : 1
 		situation.isWorthEngaging = this.isStandoff && answer.cellGroup.nextTurnDamage > 0 && lifeLost <= answer.cellGroup.nextTurnDamage
 		return situation
+	}
+
+	/** Life the enemies lose to the first turn of my bulb: its damage, and the damage return it gives me on their answer. */
+	bulbDamage(bulbTurn, result, answer) {
+		var damage = answer.rawDirectDamage * bulbTurn.damageReturnPercent / 100
+		for (var enemyIndex = 0; enemyIndex < count(result.enemyLives); enemyIndex++) {
+			if (result.enemyLives[enemyIndex] > 0) damage += min(bulbTurn.damageByEnemy[enemyIndex], result.enemyLives[enemyIndex])
+		}
+		return damage
 	}
 
 	/** Max life given by the buffs of the current boost, always cast before the attacks. */
@@ -1395,13 +1438,19 @@ class Brain {
 		var tp = me.tp
 		if (!mapContainsKey(this.offencePerTurn, enemyIndex)) {
 			me.addStats(boost.gains, -1)
-			this.offencePerTurn[enemyIndex] = this.offenceValue(enemy, me.tpAtTurnStart)
+			this.offenceWithoutBoost(enemyIndex)
 			me.addStats(boost.gains, 1)
 		}
 		var gain = max(0, this.offenceValue(enemy, me.tpAtTurnStart + boost.tpGained) - this.offencePerTurn[enemyIndex])
 		me.tp = tp
 		boost.offenceGainByEnemy[enemyIndex] = gain
 		return gain
+	}
+
+	/** What one full turn of mine on enemy `enemyIndex` is worth, my stats being without any boost tried (cached). */
+	offenceWithoutBoost(enemyIndex) {
+		if (!mapContainsKey(this.offencePerTurn, enemyIndex)) this.offencePerTurn[enemyIndex] = this.offenceValue(this.enemies[enemyIndex], this.me.tpAtTurnStart)
+		return this.offencePerTurn[enemyIndex]
 	}
 
 	/** Leave out of `turn` the self casts whose absence leads to a situation as good: they stay ready. */
@@ -1600,36 +1649,65 @@ class Brain {
 	}
 
 	/**
-	 * Summon a bulb with `item` on a free cell in range: for an attacking bulb, the one from which
-	 * most of its attack chips hit `target` without moving, then the safest; for a healing bulb,
-	 * the safest (least damage the enemies' reach lands there). The bulb then plays BulbBrain.
+	 * Summon a bulb with `item` where its forecast first turn is worth the most, on the safest of
+	 * these cells (least damage the enemies' reach lands there). It then plays BulbBrain.
 	 */
-	castSummon(item, target) {
+	castSummon(item) {
 		var me = this.me
-		var value = BulbBrain.summonValue(item.summonTemplate)
-		var attackChips = []
-		if (value[0] >= value[1]) {
-			for (var chip in BulbBrain.chipsOf(item.summonTemplate)) if (chip.damage > 0 || chip.poisonPerTurn > 0) push(attackChips, chip)
+		var enemyLives = []
+		var hasEnemyMoved = false
+		for (var enemy in this.enemies) {
+			push(enemyLives, enemy.isAlive() ? enemy.life : 0)
+			if (enemy.life > 0 && enemy.cell != getCell(enemy.id)) hasEnemyMoved = true
 		}
+		if (hasEnemyMoved) this.refreshFightState()      // its forecast must know their cells
+		me.life = getLife(me.id)
+		var forecast = this.forecastOf(item).turnFrom(me.cell, me.life < getTotalLife(me.id), enemyLives)
+		if (forecast == null) return USE_FAILED
 		var bestCell = -1
-		var bestHits = 0
 		var bestDamage = 0
-		for (var cell in Grid.freeCellsWithinRange(me.cell, item.minRange, item.maxRange)) {
-			if (getCellContent(cell) != CELL_EMPTY || (item.needsLineOfSight && !lineOfSight(me.cell, cell))) continue
-			var hits = 0
-			for (var chip in attackChips) if (chip.canHit(cell, target.cell)) hits++
+		for (var cell in forecast.summonCells) {
+			if (getCellContent(cell) != CELL_EMPTY) continue
 			var damage = this.incomingDamageAt(cell, -1)
-			if (bestCell == -1 || hits > bestHits || (hits == bestHits && damage < bestDamage)) {
-				bestCell = cell
-				bestHits = hits
-				bestDamage = damage
-			}
+			if (bestCell != -1 && damage >= bestDamage) continue
+			bestCell = cell
+			bestDamage = damage
+			if (damage == 0) break
 		}
 		if (bestCell == -1) return USE_FAILED
 		var result = summon(item.id, bestCell, function() { BulbBrain.play() })
-		if (result > 0 && item.cooldown != 0) item.readyThisTurn = false
+		if (result > 0) {
+			if (item.cooldown != 0) item.readyThisTurn = false
+			if (Brain.ESTIMATE_LOG) BulbBrain.forecastTurn = forecast
+		}
 		me.tp = max(0, getTP(me.id))
 		return result
+	}
+
+	/** The BulbForecast of the bulb `item` summons, ready for this turn. */
+	forecastOf(item) {
+		if (mapContainsKey(this.forecastByItem, item.index)) return this.forecastByItem[item.index]
+		if (!mapContainsKey(this.bulbForecasts, item.index)) this.bulbForecasts[item.index] = new BulbForecast(item, this.me)
+		var forecast = this.bulbForecasts[item.index]
+		forecast.startTurn(this.enemies)
+		this.forecastByItem[item.index] = forecast
+		return forecast
+	}
+
+	/** What the buffs `boost` a bulb casts on me add to one full turn of mine on the most dangerous enemy. */
+	bulbBoostGain(boost) {
+		if (boost.offenceGain >= 0) return boost.offenceGain
+		var me = this.me
+		var enemyIndex = this.mostDangerousEnemyIndex()
+		var tp = me.tp
+		me.addStats(this.currentBoost.gains, -1)
+		var offence = this.offenceWithoutBoost(enemyIndex)
+		me.addStats(boost.gains, 1)
+		boost.offenceGain = max(0, this.offenceValue(this.enemies[enemyIndex], me.tpAtTurnStart + round(boost.gains[Stat.TP])) - offence)
+		me.addStats(boost.gains, -1)
+		me.addStats(this.currentBoost.gains, 1)
+		me.tp = tp
+		return boost.offenceGain
 	}
 
 	hasEnemyAlive() {
@@ -1777,7 +1855,7 @@ class Brain {
 			me.moveTo(safestCell)
 		}
 		if (summonItem != null && me.tp >= summonItem.cost && this.hasEnemyAlive()) {
-			this.castSummon(summonItem, turn.mainTarget != null && turn.mainTarget.isAlive() ? turn.mainTarget : this.mostDangerousEnemy())
+			this.castSummon(summonItem)
 		}
 		this.equipNextTurnWeapon(me.cell)
 		this.lifeAtEndOfLastTurn = getLife(me.id)
