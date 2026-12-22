@@ -13,7 +13,10 @@
  *                     and new) + their heals over time + their life steal on their attack
  * With unchanged damage per turn on both sides, this ratio is how much longer I last than
  * them, so the turn with the highest one is the best (a kill wins outright, my death loses).
- * Equal ratios are split by what I hold for later: damage in reach from my end cell, active shields and boosts.
+ * When I hit an enemy or have one in my reach next turn, the ratio also counts what the boosts
+ * and shields cast now bring over their later turns (lifeRatioWithLaterTurns): a boost can so be worth more than the
+ * attack it replaces, and is kept for the exchange when nobody is in reach.
+ * Equal ratios are split by what I hold for later: damage in reach from my end cell, active shields.
  *
  * Candidates are action sets, not cells: an Action is an item fired on an enemy. A Tactic is
  * built in this order, each step leaving fewer candidates to the next one:
@@ -26,7 +29,7 @@
  *      already simulated costs no more TP and leaves at least as many MP (it was worth more)
  *   4. my buffs cast first (BoostChoice), shields, heals and summon cast after (SelfCast), and
  *      the end cell, all judged together: the best Situation wins. Nothing cast on myself has a
- *      value of its own. At equal lives, the situation with more shields and boosts active wins
+ *      value of its own. At equal lives, the situation with more shields active wins
  */
 include("Grid")
 include("Fighter")
@@ -147,6 +150,7 @@ class EndCellGroup {
 	entryByCell = [:]        // cell -> RouteEntry
 	bestCell = -1            // chosen when first needed (Brain.chooseCellOf)
 	nextTurnDamage = 0       // damage I can deal next turn from bestCell, without my boosts
+	nextTurnTarget = -1      // enemy taking the most of it
 
 	constructor(comboByEnemy) { this.comboByEnemy = comboByEnemy }
 }
@@ -176,7 +180,7 @@ class EnemyAnswer {
 class Situation {
 	isWorthEngaging = false  // standoff: I take no more than I can deal back next turn
 	lifeRatio                // my life / the enemies' life (see Brain)
-	readiness                // what I hold for later, in life points: damage in reach next turn, active shields and boosts
+	readiness                // what I hold for later, in life points: damage in reach next turn, active shields
 	cooldownTurns            // items spent
 	lifeLost
 	shieldedShare            // share of their direct and other damage left by this turn's shields
@@ -1160,7 +1164,7 @@ class Brain {
 				var directShare = anyStatRemoved ? share * directDamageFactorOf[enemyIndex] : share
 				answer.directDamage += combo.directDamage * directShare
 				answer.otherDamage += (combo.damage - combo.directDamage) * share
-				answer.hits += count(combo.itemsInFiringOrder)
+				answer.hits += count(combo.itemsInFiringOrder) * share      // as many as the damage counted
 				answer.novaDamage += combo.novaDamage * share
 				// The enemy at the start of my next turn
 				var enemyWisdom = anyStatRemoved ? max(0, enemy.wisdom - wisdomRemoved[enemyIndex]) : enemy.wisdom
@@ -1289,14 +1293,23 @@ class Brain {
 			bestMpToFire = mpToFire
 			bestMpSpent = entry.mpSpent
 		}
+		if (cellGroup.nextTurnDamage <= 0) return null
+		var mostDamage = 0
+		for (var enemyIndex = 0; enemyIndex < count(enemyLifeAfter); enemyIndex++) {
+			var damage = enemyLifeAfter[enemyIndex] > 0 ? this.myNextTurnDamageFrom(cellGroup.bestCell, enemyIndex) : 0
+			if (damage > mostDamage) {
+				mostDamage = damage
+				cellGroup.nextTurnTarget = enemyIndex
+			}
+		}
 	}
 
 	/**
 	 * The Situation at the start of my next turn after the attacks of `result`, `selfCast` and the
 	 * enemies' `answer`, with my stats raised by the current boost. Shields lower the direct damage
 	 * of the answer, so they gain exactly the damage they prevent; the poison still on me counts in
-	 * full. The later turns of my shields and boosts only split equal lives (readiness). Returns null when a
-	 * once-per-fight heal would be partly wasted while I survive without it.
+	 * full. Their later turns count too when an enemy is within my reach (lifeRatioWithLaterTurns). Returns null
+	 * when a once-per-fight heal would be partly wasted while I survive without it.
 	 */
 	situationAfter(result, answer, selfCast) {
 		var me = this.me
@@ -1321,13 +1334,12 @@ class Brain {
 		else if (myLife <= 0) situation.lifeRatio = -Brain.OUTRIGHT - enemiesLife    // I die: lose
 		else {
 			if (!selfCast.curesPoison) myLife = max(1, myLife - (me.poisonLeft - poisonTick))
-			situation.lifeRatio = myLife / enemiesLife
+			situation.lifeRatio = this.lifeRatioWithLaterTurns(myLife, enemiesLife, result, answer, selfCast)
 		}
-		// Equal lives: what I hold for later. Shields and boosts against the enemies' usual turn
+		// Equal lives: what I hold for later. Shields against the enemies' usual turn
 		var readiness = answer.cellGroup.nextTurnDamage + selfCast.maxLife
 		readiness += this.enemiesDamagePerTurn * (selfCast.relativeShield + selfCast.relativeShieldLater) / 100
 			+ (selfCast.absoluteShield + selfCast.absoluteShieldLater) * Brain.MAX_HITS_PER_TURN
-		if (boost.turnsLeftAfter > 0) readiness += this.boostOffenceGain(boost, this.mostDangerousEnemyIndex()) * boost.turnsLeftAfter
 		situation.readiness = readiness
 		situation.cooldownTurns = selfCast.cooldownTurns + boost.cooldownTurns
 		situation.lifeLost = lifeLost
@@ -1335,6 +1347,30 @@ class Brain {
 		situation.shieldedShare = unshieldedDamage > 0 ? lifeLost / unshieldedDamage : 1
 		situation.isWorthEngaging = this.isStandoff && answer.cellGroup.nextTurnDamage > 0 && lifeLost <= answer.cellGroup.nextTurnDamage
 		return situation
+	}
+
+	/**
+	 * `myLife` / `enemiesLife` once the current boost and the shields of `selfCast` have run out:
+	 * what they bring on the turns after the enemies' next one. Counted only when the exchange goes
+	 * on: I have a living enemy in reach next turn from my end cell (reach map), or I hit it this turn.
+	 */
+	lifeRatioWithLaterTurns(myLife, enemiesLife, result, answer, selfCast) {
+		var boost = this.currentBoost
+		if (boost.turnsLeftAfter <= 0 && selfCast.shieldTurnsLater <= 0) return myLife / enemiesLife
+		var cellGroup = answer.cellGroup
+		var target = cellGroup.nextTurnTarget != -1 ? cellGroup.nextTurnTarget : result.mainTargetIndex
+		if (target == -1 || cellGroup.comboByEnemy[target] == null) return myLife / enemiesLife
+		if (boost.turnsLeftAfter > 0) {
+			var gain = this.boostOffenceGain(boost, target)
+			// No longer than the fight lasts: the boost never counts as a kill by itself
+			if (gain > 0) enemiesLife -= gain * min(boost.turnsLeftAfter, enemiesLife / (this.offencePerTurn[target] + gain))
+		}
+		if (selfCast.shieldTurnsLater > 0) {
+			var damagePerTurn = this.enemiesDamagePerTurn
+			myLife += min(damagePerTurn * selfCast.shieldTurnsLater,
+				damagePerTurn * selfCast.relativeShieldLater / 100 + selfCast.absoluteShieldLater * Brain.MAX_HITS_PER_TURN)
+		}
+		return myLife / max(1, enemiesLife)
 	}
 
 	/** What the stats of `boost` (the current one) add to one full turn of mine on enemy `enemyIndex`. */

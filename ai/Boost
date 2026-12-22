@@ -21,6 +21,7 @@ class SelfCast {
 	relativeShield = 0
 	absoluteShieldLater = 0      // shield x turns it still lasts after the enemies' next turn
 	relativeShieldLater = 0
+	shieldTurnsLater = 0         // the most of those turns
 	curesPoison = false
 	oncePerFightHeal = 0         // the part of instantHeal from a once-per-fight item
 	summonDamage = 0             // first turn of the bulb it summons
@@ -53,6 +54,7 @@ class SelfCast {
 			cast.relativeShield = item.relativeShield * caster.shieldMultiplier + item.rawRelativeShield * caster.criticalMultiplier
 			cast.absoluteShieldLater = cast.absoluteShield * (item.buffDuration - 1)
 			cast.relativeShieldLater = cast.relativeShield * (item.buffDuration - 1)
+			cast.shieldTurnsLater = item.buffDuration - 1
 		}
 		cast.curesPoison = item.curesPoison
 		return cast
@@ -71,6 +73,7 @@ class SelfCast {
 		sum.relativeShield = this.relativeShield + other.relativeShield
 		sum.absoluteShieldLater = this.absoluteShieldLater + other.absoluteShieldLater
 		sum.relativeShieldLater = this.relativeShieldLater + other.relativeShieldLater
+		sum.shieldTurnsLater = max(this.shieldTurnsLater, other.shieldTurnsLater)
 		sum.curesPoison = this.curesPoison || other.curesPoison
 		sum.oncePerFightHeal = this.oncePerFightHeal + other.oncePerFightHeal
 		sum.summonDamage = this.summonDamage + other.summonDamage
