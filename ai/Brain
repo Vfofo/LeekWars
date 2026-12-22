@@ -8,6 +8,9 @@
  * the survivors are then exact: nova damage only lowers max life, so it counts when it stops a
  * heal, and otherwise splits equal lives (total damage). The situation is judged by
  *     lifeRatio = my life then / the enemies' total life then
+ * Only the enemies that are not summoned count there (see Fighter.isSummoned): bulbs and plants
+ * die with their summoner. Attacking one is worth what it changes for me: the damage it would
+ * have dealt, the life I steal.
  *     my life then  = my life + life steal on my hits + heals I cast + my heals over time
  *                     - poison on me - their attack on my end cell (after my shields and
  *                     shackles) - damage returned by their damage return
@@ -15,7 +18,8 @@
  *                     and new) + their heals over time + their life steal on their attack
  * With unchanged damage per turn on both sides, this ratio is how much longer I last than
  * them, so the turn with the highest one is the best (a kill wins outright, my death loses).
- * Equal ratios are split by what I hold for later: damage in reach from my end cell, active shields and boosts.
+ * Equal ratios are split by what I hold for later: damage in reach from my end cell, active shields and
+ * boosts; then by the fewest cooldown turns, then the fewest TP spent on attacks.
  *
  * Candidates are action sets, not cells: an Action is an item fired on an enemy. A Tactic is
  * built in this order, each step leaving fewer candidates to the next one:
@@ -122,12 +126,14 @@ class ActionSet {
 	tpCost               // weapon swaps included
 	fireCellGroupMask    // Route groups to visit
 	actionUses           // [action index, uses] pairs
+	hasSummonedTarget    // one of its actions is fired at a summoned enemy
 
-	constructor(upperBoundValue, tpCost, fireCellGroupMask, actionUses) {
+	constructor(upperBoundValue, tpCost, fireCellGroupMask, actionUses, hasSummonedTarget) {
 		this.upperBoundValue = upperBoundValue
 		this.tpCost = tpCost
 		this.fireCellGroupMask = fireCellGroupMask
 		this.actionUses = actionUses
+		this.hasSummonedTarget = hasSummonedTarget
 	}
 }
 
@@ -136,8 +142,10 @@ class Combination {
 	actionIndexes            // increasing
 	tpCost                   // one use of each, weapon swaps included
 	fireCellGroupMask
+	hasSummonedTarget
 
-	constructor(actionIndexes, tpCost, fireCellGroupMask) {
+	constructor(actionIndexes, tpCost, fireCellGroupMask, hasSummonedTarget) {
+		this.hasSummonedTarget = hasSummonedTarget
 		this.actionIndexes = actionIndexes
 		this.tpCost = tpCost
 		this.fireCellGroupMask = fireCellGroupMask
@@ -159,7 +167,8 @@ class AttackResult {
 	mainTargetIndex = -1     // enemy taking the most damage
 	mySelfDamage = 0
 	cooldownTurns = 0            // turns its items are unavailable, in all
-	maxLifeRemoved = 0       // by my nova damage, from the enemies
+	attackTp                 // TP it spends
+	maxLifeRemoved = 0       // by my nova damage, from the enemies that are not summoned
 	enemyLives               // per enemy: its life after my attacks and its poisons (0 or less: dead)
 	damageReturned = 0
 	lifeGained = 0           // life steal, steal life effects and raw heals on me
@@ -178,7 +187,8 @@ class EnemyAnswer {
 	otherErosion = 0         // and otherDamage
 	rawDirectDamage = 0      // directDamage before my shields: what my damage return applies to
 	novaDamage = 0
-	enemiesLife = 0          // the enemies' life at the start of my next turn, under the max life my nova damage leaves: 0 = all killed
+	enemiesLife = 0          // life of the enemies that are not summoned at the start of my next turn, under the max life my nova damage leaves
+	lifeLeftToWin = 0        // the part of it that must be taken to win: 0 = win
 }
 
 /** What a Tactic leads to, at the start of my next turn: Tactics are compared on this only. */
@@ -187,6 +197,7 @@ class Situation {
 	lifeRatio                // my life / the enemies' life (see Brain)
 	readiness                // what I hold for later, in life points: damage in reach next turn, active shields and boosts, max life taken by nova damage
 	cooldownTurns            // items spent, attacks included
+	attackTp                 // TP spent on attacks
 	lifeLost
 	shieldedShare            // share of their direct and other damage left by this turn's shields
 
@@ -194,7 +205,8 @@ class Situation {
 		if (other == null) return true
 		if (this.lifeRatio != other.lifeRatio) return this.lifeRatio > other.lifeRatio
 		if (this.readiness != other.readiness) return this.readiness > other.readiness
-		return this.cooldownTurns < other.cooldownTurns
+		if (this.cooldownTurns != other.cooldownTurns) return this.cooldownTurns < other.cooldownTurns
+		return this.attackTp < other.attackTp
 	}
 }
 
@@ -241,6 +253,7 @@ class Brain {
 
 	// Per-turn state
 	enemies
+	alliedSummonCells                // cells of the bulbs and plants of my team
 	threatOfEnemy                    // Threat per enemy, same order as enemies
 	threatCache                      // threatFor() key -> Threat, for the turn
 	myDamagePerTurnOnEnemy           // per enemy: damage I deal it in one turn
@@ -309,7 +322,7 @@ class Brain {
 	/** Count the quiet turns (nobody lost life since my last turn start) and switch the standoff breaker. */
 	updateStandoff() {
 		var totalLife = this.me.life
-		for (var enemy in this.enemies) totalLife += enemy.life
+		for (var enemy in this.enemies) if (!enemy.isSummoned) totalLife += enemy.life
 		this.quietTurns = this.totalLifeAtLastTurnStart >= 0 && totalLife >= this.totalLifeAtLastTurnStart ? this.quietTurns + 1 : 0
 		this.totalLifeAtLastTurnStart = totalLife
 		this.isStandoff = this.quietTurns >= Brain.STANDOFF_TURNS
@@ -340,13 +353,19 @@ class Brain {
 			push(this.enemies, enemy)
 			push(blockedCells, enemy.cell)
 		}
-		var summonCount = 0
+		for (var enemy in this.enemies) {
+			if (!enemy.isSummoned) continue
+			enemy.summonerIndex = -1
+			for (var index = 0; index < count(this.enemies); index++) if (this.enemies[index].id == enemy.summonerId) enemy.summonerIndex = index
+		}
+		this.alliedSummonCells = []
 		for (var allyId in getAliveAllies()) {
 			if (allyId == me.id) continue
-			push(blockedCells, getCell(allyId))
-			if (isSummon(allyId)) summonCount++
+			var allyCell = getCell(allyId)
+			push(blockedCells, allyCell)
+			if (isSummon(allyId)) push(this.alliedSummonCells, allyCell)
 		}
-		this.canSummon = summonCount < SUMMON_LIMIT
+		this.canSummon = count(this.alliedSummonCells) < SUMMON_LIMIT
 		this.forecastByItem = [:]
 		Grid.setBlockedCells(blockedCells)
 		this.perTargetAimsByItem = [:]
@@ -390,11 +409,11 @@ class Brain {
 		return this.fighterById[entityId]
 	}
 
-	/** Calibrated damage all enemies but `exceptEnemyIndex` (-1 for none) land on me at `cell`. */
-	incomingDamageAt(cell, exceptEnemyIndex) {
+	/** Calibrated damage the enemies still alive (life last read) land on me at `cell`. */
+	incomingDamageAt(cell) {
 		var damage = 0
 		for (var enemyIndex = 0; enemyIndex < count(this.threatOfEnemy); enemyIndex++) {
-			if (enemyIndex != exceptEnemyIndex) damage += this.threatOfEnemy[enemyIndex].comboAgainstMeAt(cell).damage
+			if (this.enemies[enemyIndex].life > 0) damage += this.threatOfEnemy[enemyIndex].comboAgainstMeAt(cell).damage
 		}
 		return damage * this.threatCalibration
 	}
@@ -442,7 +461,7 @@ class Brain {
 		var actions = this.possibleActions
 		var actionCount = count(actions)
 		var operationsLimit = getMaxOperations() * Brain.COMBINING_OPERATIONS_SHARE
-		var combinations = [new Combination([], 0, 0)]
+		var combinations = [new Combination([], 0, 0, false)]
 		for (var position = 0; position < count(combinations); position++) {     // grows while it is read
 			var combination = combinations[position]
 			var indexes = combination.actionIndexes
@@ -461,7 +480,8 @@ class Brain {
 				var newIndexes = []
 				for (var index in indexes) push(newIndexes, index)
 				push(newIndexes, actionIndex)
-				push(combinations, new Combination(newIndexes, tpCost, groupMask))
+				push(combinations, new Combination(newIndexes, tpCost, groupMask,
+					combination.hasSummonedTarget || this.enemies[action.enemyIndex].isSummoned))
 				if (count(combinations) >= Brain.MAX_COMBINATIONS || getOperations() > operationsLimit) return combinations
 			}
 		}
@@ -476,7 +496,7 @@ class Brain {
 		if (count(actionSets) >= Brain.MAX_ACTION_SETS) return null
 		var indexes = combination.actionIndexes
 		if (position == count(indexes)) {
-			push(actionSets, new ActionSet(upperBoundValue, tp - tpLeft, combination.fireCellGroupMask, actionUses))
+			push(actionSets, new ActionSet(upperBoundValue, tp - tpLeft, combination.fireCellGroupMask, actionUses, combination.hasSummonedTarget))
 			return null
 		}
 		var action = actions[indexes[position]]
@@ -561,7 +581,8 @@ class Brain {
 					turn = this.simulateTurn(actionSet, actions, jumpUsed, endCells, tp - tpSpent, selfCasts)
 					if (this.unpaidWeaponSwaps(turn) > unpaidSwaps) continue
 				}
-				push(simulatedVariants, [tpSpent, mpLeft])
+				// Attacks on a summoned enemy may be worth nothing if it survives them: they skip no other set
+				if (!actionSet.hasSummonedTarget) push(simulatedVariants, [tpSpent, mpLeft])
 				if (bestHere != null && turn.situation.lifeRatio == bestHere.situation.lifeRatio && turn.situation.readiness == bestHere.situation.readiness) {
 					// Equal lives: the one spending the fewest items wins, useless self casts left out
 					this.dropUselessSelfCasts(bestHere)
@@ -726,6 +747,8 @@ class Brain {
 			for (var item in me.items) {
 				var isDebuffOnEnemy = item.debuffPercent > 0 && item.canTargetEnemies
 				if (!item.isReady() || item.cost > me.tp || (!item.isOffensive() && !item.isShackle() && !item.isDisplacement && !isDebuffOnEnemy)) continue
+				if (!item.isAllowedOn(enemy) || (enemy.isImmovable && (item.pushesTarget || item.attractsTarget))) continue
+				if (item.killsOwnSummons && this.hitsMySummons(item, enemy.cell)) continue
 				// Permutation (swapping places) is not planned; an amputated leek cannot use its weapons
 				if (item.permutes || (item.isWeapon && me.isAmputated)) continue
 				var use = this.describeUse(item, enemyIndex)
@@ -744,7 +767,7 @@ class Brain {
 						if (!mapContainsKey(hasLineOfSightFrom, cell)) hasLineOfSightFrom[cell] = lineOfSight(cell, enemy.cell)
 						if (!hasLineOfSightFrom[cell]) continue
 					}
-					var landing = item.isDisplacement ? item.landingCell(cell, enemy.cell) : -1
+					var landing = item.isDisplacement && !enemy.isImmovable ? item.landingCell(cell, enemy.cell) : -1
 					if (landing == enemy.cell) landing = -1
 					if (!mapContainsKey(fireCellsByLanding, landing)) fireCellsByLanding[landing] = [:]
 					fireCellsByLanding[landing][cell] = true
@@ -794,6 +817,16 @@ class Brain {
 		this.collectPerTargetActions(reachableCells)
 	}
 
+	/** Whether a summon of my team stands in the area of `item` aimed at `aimedCell`. */
+	hitsMySummons(item, aimedCell) {
+		for (var summonCell in this.alliedSummonCells) {
+			for (var offset in item.areaOffsets) {
+				if (Grid.CELL_X[summonCell] == Grid.CELL_X[aimedCell] + offset[0] && Grid.CELL_Y[summonCell] == Grid.CELL_Y[aimedCell] + offset[1]) return true
+			}
+		}
+		return false
+	}
+
 	/**
 	 * One use of `item` on enemy `enemyIndex`, with my current stats: fills Brain.outcome and returns
 	 * [vulnerability gain, TP removed, MP removed, instant gains, lasting gains, share of its effects removed].
@@ -826,10 +859,20 @@ class Brain {
 		// A vulnerability is worth, at most, my turn's damage with the enemy's shields lowered
 		var vulnerabilityValue = this.myDamagePerTurnOnEnemy[enemyIndex] * vulnerabilityGain[0] / 100
 			+ vulnerabilityGain[1] * Brain.MAX_HITS_PER_TURN
+		var hitDamage = outcome.directDamage + outcome.lifeDamage
 		// Nova damage capped by the missing life, its own hit included (it comes first)
-		var nova = min(outcome.novaDamage, missingLife + outcome.directDamage + outcome.lifeDamage)
-		var instantGains = outcome.directDamage + outcome.lifeDamage + nova + item.stolenLife(outcome.directDamage, nova) + outcome.selfHeal
-		var lastingGains = outcome.poisonDamage + preventedDamage + vulnerabilityValue
+		var nova = min(outcome.novaDamage, missingLife + hitDamage)
+		var instantGains = item.stolenLife(outcome.directDamage, nova) + outcome.selfHeal
+		var lastingGains = preventedDamage
+		if (enemy.isSummoned) {
+			// Its life is worth the damage its death would spare me, shared over its life points
+			var valuePerLife = this.enemyDamagePerTurnOnMe[enemyIndex] / max(1, enemy.life)
+			instantGains += min(hitDamage, enemy.life) * valuePerLife
+			lastingGains += (min(outcome.poisonDamage, enemy.life) + vulnerabilityValue) * valuePerLife
+		} else {
+			instantGains += hitDamage + nova
+			lastingGains += outcome.poisonDamage + vulnerabilityValue
+		}
 		// States, debuff and propagation (ranking only: the simulation measures them)
 		if (effectsReducedShare > 0) lastingGains += effectsReducedShare * (enemy.healOverTimeNextTurn - enemy.poisonTick)
 		if (item.putsState(Item.STATE_AMPUTATED)) lastingGains += this.enemyDamagePerTurnOnMe[enemyIndex] / 2
@@ -838,7 +881,7 @@ class Brain {
 		}
 		if (item.propagationDistance > 0) {
 			for (var other in this.enemies) {
-				if (other != enemy && Grid.distance(other.cell, enemy.cell) <= item.propagationDistance) lastingGains += outcome.poisonDamage
+				if (other != enemy && !other.isSummoned && Grid.distance(other.cell, enemy.cell) <= item.propagationDistance) lastingGains += outcome.poisonDamage
 			}
 		}
 		return [vulnerabilityGain, tpRemoved, mpRemoved, instantGains, lastingGains, effectsReducedShare]
@@ -907,7 +950,7 @@ class Brain {
 		var targetCells = []
 		if ((flags & EFFECT_TARGET_ENEMIES) != 0) {
 			for (var enemy in this.enemies) {
-				if (enemy.isAlive() && (flags & (isSummon(enemy.id) ? EFFECT_TARGET_SUMMONS : EFFECT_TARGET_NON_SUMMONS)) != 0) push(targetCells, enemy.cell)
+				if (enemy.isAlive() && (flags & (enemy.isSummoned ? EFFECT_TARGET_SUMMONS : EFFECT_TARGET_NON_SUMMONS)) != 0) push(targetCells, enemy.cell)
 			}
 		}
 		var aims = []
@@ -1132,7 +1175,7 @@ class Brain {
 			push(enemyLifeAfter, enemy.life - hitsDealt - poisonTick)
 			if (enemy.life - hitsDealt - poisonTick <= 0) areAllAlive = false
 			push(enemyTotalLifeAfter, enemy.totalLife - hitsDealt * me.damageErosion - novaDealt[enemyIndex])
-			result.maxLifeRemoved += novaDealt[enemyIndex]
+			if (!enemy.isSummoned) result.maxLifeRemoved += novaDealt[enemyIndex]
 			predictedMaxLifeDamage += hitsDealt * me.damageErosion + novaDealt[enemyIndex]
 			if (hitsDealt + poisonTick > mostDamage) {
 				mostDamage = hitsDealt + poisonTick
@@ -1143,6 +1186,13 @@ class Brain {
 		for (var enemyIndex = 0; enemyIndex < enemyCount; enemyIndex++) {
 			enemyTotalLifeAfter[enemyIndex] -= (enemies[enemyIndex].life - directDealt[enemyIndex] - lifeDamageDealt[enemyIndex]
 				- max(0, enemyLifeAfter[enemyIndex])) * me.poisonErosion
+		}
+		// The summons of a dead enemy die with it
+		if (!areAllAlive) {
+			for (var enemyIndex = 0; enemyIndex < enemyCount; enemyIndex++) {
+				var summonerIndex = enemies[enemyIndex].summonerIndex
+				if (summonerIndex != -1 && enemyLifeAfter[summonerIndex] <= 0) enemyLifeAfter[enemyIndex] = 0
+			}
 		}
 		// Their answer on the safest end cell (an enemy killed by then does not act), from where my
 		// displacements leave them and with the MP my shackles leave them
@@ -1187,10 +1237,14 @@ class Brain {
 		for (var cellGroup in cellGroups) {
 			var answer = new EnemyAnswer()
 			answer.cellGroup = cellGroup
+			var isTurretDead = false         // its team loses at once
 			for (var enemyIndex = 0; enemyIndex < enemyCount; enemyIndex++) {
 				var combo = cellGroup.comboByEnemy[enemyIndex]
-				if (combo == null) continue
 				var enemy = enemies[enemyIndex]
+				if (combo == null) {
+					if (enemy.entityType == ENTITY_TURRET) isTurretDead = true
+					continue
+				}
 				var share = shareOf[enemyIndex] * calibration
 				var directShare = anyStatRemoved ? share * directDamageFactorOf[enemyIndex] : share
 				answer.directDamage += combo.directDamage * directShare
@@ -1201,6 +1255,7 @@ class Brain {
 				answer.otherErosion += ((combo.damage - combo.directDamage - combo.poisonDamage) * enemy.damageErosion
 					+ combo.poisonDamage * enemy.poisonErosion) * share
 				answer.novaDamage += combo.novaDamage * share
+				if (enemy.isSummoned) continue
 				// The enemy at the start of my next turn
 				var enemyWisdom = anyStatRemoved ? max(0, enemy.wisdom - wisdomRemoved[enemyIndex]) : enemy.wisdom
 				var enemyLifeGained = combo.directDamage * directShare * enemyWisdom / 1000 + combo.attackerLifeChange * share
@@ -1219,12 +1274,17 @@ class Brain {
 				// My damage return hits it back on its raw direct damage
 				var enemyLife = min(enemyTotalLifeAfter[enemyIndex], enemyLifeAfter[enemyIndex] + enemyHealOverTime + enemyLifeGained)
 					- combo.rawDirectDamage * directShare * me.damageReturnPercent / 100
-				if (enemyLife > 0) answer.enemiesLife += enemyLife
+				if (enemyLife > 0) {
+					answer.enemiesLife += enemyLife
+					if (enemy.isNeededToWin) answer.lifeLeftToWin += enemyLife
+				}
 			}
+			if (isTurretDead) answer.lifeLeftToWin = 0
 			push(result.answers, answer)
 		}
 		if (!this.isStandoff) result.answers = Brain.leastDamagingAnswers(result.answers)
 		for (var actionUse in actionSet.actionUses) result.cooldownTurns += actions[actionUse[0]].item.cooldownTurns()
+		result.attackTp = actionSet.tpCost
 		result.enemyLives = enemyLifeAfter
 		result.mySelfDamage = mySelfDamage
 		result.damageReturned = damageReturned
@@ -1399,8 +1459,13 @@ class Brain {
 		// Heals over time only tick at the start of my next turn: they cannot save me from the answer
 		var myLifeAtFullDamage = min(myLife + lifeLost, lifeBeforeAnswer) - fullDamage
 		if (selfCast.oncePerFightHeal > 0 && lifeWithHeals > me.totalLife + selfCast.maxLife && myLifeAtFullDamage > selfCast.oncePerFightHeal) return null
-		var enemiesLife = answer.enemiesLife - (bulbTurn == null ? 0 : this.bulbDamage(bulbTurn, result, answer))
-		if (enemiesLife <= 0) situation.lifeRatio = Brain.OUTRIGHT + myLife          // all killed: win
+		var enemiesLife = answer.enemiesLife
+		var lifeLeftToWin = answer.lifeLeftToWin
+		if (bulbTurn != null) {
+			enemiesLife -= this.bulbDamage(bulbTurn, result, answer, false)
+			lifeLeftToWin -= this.bulbDamage(bulbTurn, result, answer, true)
+		}
+		if (lifeLeftToWin <= 0) situation.lifeRatio = Brain.OUTRIGHT + myLife        // all killed: win
 		else if (myLife <= 0) situation.lifeRatio = -Brain.OUTRIGHT - enemiesLife    // I die: lose
 		else {
 			situation.lifeRatio = max(1, myLife) / max(1, enemiesLife)
@@ -1420,6 +1485,7 @@ class Brain {
 		if (boost.turnsLeftAfter > 0) readiness += this.boostOffenceGain(boost, this.mostDangerousEnemyIndex()) * boost.turnsLeftAfter
 		situation.readiness = readiness
 		situation.cooldownTurns = result.cooldownTurns + selfCast.cooldownTurns + boost.cooldownTurns
+		situation.attackTp = result.attackTp
 		situation.lifeLost = lifeLost
 		var unshieldedDamage = answer.directDamage + answer.otherDamage
 		situation.shieldedShare = unshieldedDamage > 0 ? lifeLost / unshieldedDamage : 1
@@ -1427,11 +1493,15 @@ class Brain {
 		return situation
 	}
 
-	/** Life the enemies lose to the first turn of my bulb: its damage, and the damage return it gives me on their answer. */
-	bulbDamage(bulbTurn, result, answer) {
+	/**
+	 * Life the enemies that are not summoned (`onlyNeededToWin`: those I must kill to win) lose to the
+	 * first turn of my bulb: its damage, and the damage return it gives me on their answer.
+	 */
+	bulbDamage(bulbTurn, result, answer, onlyNeededToWin) {
 		var damage = answer.rawDirectDamage * bulbTurn.damageReturnPercent / 100
 		for (var enemyIndex = 0; enemyIndex < count(result.enemyLives); enemyIndex++) {
-			if (result.enemyLives[enemyIndex] > 0) damage += min(bulbTurn.damageByEnemy[enemyIndex], result.enemyLives[enemyIndex])
+			var enemy = this.enemies[enemyIndex]
+			if (result.enemyLives[enemyIndex] > 0 && !enemy.isSummoned && (enemy.isNeededToWin || !onlyNeededToWin)) damage += min(bulbTurn.damageByEnemy[enemyIndex], result.enemyLives[enemyIndex])
 		}
 		return damage
 	}
@@ -1486,20 +1556,20 @@ class Brain {
 		}
 	}
 
-	/** My damage next turn from `cell` on every enemy still alive (`enemyLifeAfter` > 0). */
+	/** My damage next turn from `cell` on every enemy still alive (`enemyLifeAfter` > 0), the summoned ones left out. */
 	myNextTurnDamageOnLiving(cell, enemyLifeAfter) {
 		var damage = 0
 		for (var enemyIndex = 0; enemyIndex < count(enemyLifeAfter); enemyIndex++) {
-			if (enemyLifeAfter[enemyIndex] > 0) damage += this.myNextTurnDamageFrom(cell, enemyIndex)
+			if (enemyLifeAfter[enemyIndex] > 0 && !this.enemies[enemyIndex].isSummoned) damage += this.myNextTurnDamageFrom(cell, enemyIndex)
 		}
 		return damage
 	}
 
-	/** Fewest MP I must walk from `cell` to a shot on an enemy still alive (Reach.UNREACHABLE if none). */
+	/** Fewest MP I must walk from `cell` to a shot on an enemy still alive and not summoned (Reach.UNREACHABLE if none). */
 	myMpToFire(cell, enemyLifeAfter) {
 		var fewestMp = Reach.UNREACHABLE
 		for (var enemyIndex = 0; enemyIndex < count(enemyLifeAfter); enemyIndex++) {
-			if (enemyLifeAfter[enemyIndex] > 0) fewestMp = min(fewestMp, this.myReach(enemyIndex).mpToFire(cell))
+			if (enemyLifeAfter[enemyIndex] > 0 && !this.enemies[enemyIndex].isSummoned) fewestMp = min(fewestMp, this.myReach(enemyIndex).mpToFire(cell))
 		}
 		return fewestMp
 	}
@@ -1634,7 +1704,7 @@ class Brain {
 		me.tp = getTotalTP(me.id)         // the combos are those of a full turn
 		var bestCombo = null
 		for (var enemyIndex = 0; enemyIndex < count(this.enemies); enemyIndex++) {
-			if (!this.enemies[enemyIndex].isAlive()) continue
+			if (this.enemies[enemyIndex].isSummoned || !this.enemies[enemyIndex].isAlive()) continue
 			var combo = this.myReach(enemyIndex).comboFrom(endCell)
 			if (combo.damage > 0 && (bestCombo == null || combo.damage > bestCombo.damage)) bestCombo = combo
 		}
@@ -1680,7 +1750,7 @@ class Brain {
 		var bestDamage = 0
 		for (var cell in forecast.summonCells) {
 			if (getCellContent(cell) != CELL_EMPTY) continue
-			var damage = this.incomingDamageAt(cell, -1)
+			var damage = this.incomingDamageAt(cell)
 			if (bestCell != -1 && damage >= bestDamage) continue
 			bestCell = cell
 			bestDamage = damage
@@ -1727,14 +1797,14 @@ class Brain {
 		return false
 	}
 
-	/** The enemy dealing me the most damage per turn. */
+	/** The enemy that is not summoned dealing me the most damage per turn. */
 	mostDangerousEnemy() { return this.enemies[this.mostDangerousEnemyIndex()] }
 
 	mostDangerousEnemyIndex() {
 		var mostDangerous = 0
 		var mostDamage = -1
 		for (var enemyIndex = 0; enemyIndex < count(this.enemies); enemyIndex++) {
-			if (this.enemyDamagePerTurnOnMe[enemyIndex] > mostDamage) {
+			if (!this.enemies[enemyIndex].isSummoned && this.enemyDamagePerTurnOnMe[enemyIndex] > mostDamage) {
 				mostDamage = this.enemyDamagePerTurnOnMe[enemyIndex]
 				mostDangerous = enemyIndex
 			}
@@ -1797,6 +1867,7 @@ class Brain {
 			for (var entityId in getAliveAllies()) {
 				if (!item.isReady() || item.cost > me.tp) return cast
 				var entity = entityId == me.id ? me : this.fighter(entityId)
+				if (!item.isAllowedOn(entity)) continue
 				if (entity != me) entity.refreshSnapshot()
 				var harm = entity.poisonTick - (entity.isUnhealable ? 0 : entity.healOverTimeNextTurn)
 				var share = min(1, item.debuffPercent / 100)     // critical hits not counted: it must save for sure
@@ -1848,17 +1919,15 @@ class Brain {
 		if (summonItem == null) {        // its TP is kept
 			this.castLeftoverSelfItems()
 		}
-		var deadEnemyIndex = -1
-		for (var enemyIndex = 0; enemyIndex < count(this.enemies); enemyIndex++) {
-			if (!this.enemies[enemyIndex].isAlive()) deadEnemyIndex = enemyIndex
-		}
-		if (deadEnemyIndex == -1) me.moveTo(turn.endCell)
+		var isAnyDead = false
+		for (var enemy in this.enemies) if (!enemy.isAlive()) isAnyDead = true
+		if (!isAnyDead) me.moveTo(turn.endCell)
 		else if (me.mp > 0) {
-			// A kill changed the threat: the safest cell left, ignoring the dead enemy
+			// A kill changed the threat: the safest cell left, ignoring the dead enemies
 			var safestCell = null
 			var safestDamage = 0
 			for (var cell in Grid.cellsReachableWithin(me.cell, me.mp)) {
-				var damage = this.incomingDamageAt(cell, deadEnemyIndex)
+				var damage = this.incomingDamageAt(cell)
 				if (safestCell == null || damage < safestDamage) {     // breadth-first order: the fewest MP on a tie
 					safestCell = cell
 					safestDamage = damage
@@ -1871,7 +1940,7 @@ class Brain {
 		}
 		this.equipNextTurnWeapon(me.cell)
 		this.lifeAtEndOfLastTurn = getLife(me.id)
-		this.damagePredictedAtEndOfLastTurn = this.incomingDamageAt(me.cell, -1) * turn.situation.shieldedShare / this.threatCalibration
+		this.damagePredictedAtEndOfLastTurn = this.incomingDamageAt(me.cell) * turn.situation.shieldedShare / this.threatCalibration
 	}
 
 	/**
@@ -2034,6 +2103,8 @@ class Brain {
 		var realMpRemoved = 0
 		for (var enemyIndex = 0; enemyIndex < count(this.enemies); enemyIndex++) {
 			var enemyId = this.enemies[enemyIndex].id
+			var summonerIndex = this.enemies[enemyIndex].summonerIndex
+			if (summonerIndex != -1 && !this.enemies[summonerIndex].isAlive()) continue      // died with its summoner, not from my hits
 			var totalLifeNow = getTotalLife(enemyId)
 			realMaxLifeDamage += before[2 + 3 * enemyIndex] - totalLifeNow
 			realHitDamage += before[1 + 3 * enemyIndex] - (getLife(enemyId) == null ? 0 : getLife(enemyId))

@@ -80,7 +80,7 @@ class BulbTurnRules {
 	/** Priority of `target` in `phase` for bulb `bulbId` (0: not a target). */
 	static targetScore(phase, target, bulbId) {
 		var stats = target.stats
-		var isSummoned = isSummon(target.id)
+		var isSummoned = target.isSummoned
 		if (phase == BulbTurnRules.HEAL) {
 			var missingLife = target.totalLife - target.life
 			if (!isSummoned) return missingLife
@@ -98,9 +98,8 @@ class BulbTurnRules {
 		var score = isSummoned ? 1 : 2
 		if (stats[Stat.STRENGTH] > 300) score++
 		if (stats[Stat.MAGIC] > 300) score++
-		var type = getType(target.id)
-		if (type == ENTITY_MOB && getFightType() == FIGHT_TYPE_BOSS) score += 3
-		if (type == ENTITY_CHEST && getFightContext() != FIGHT_CONTEXT_TOURNAMENT) score += 5
+		if (target.entityType == ENTITY_MOB && getFightType() == FIGHT_TYPE_BOSS) score += 3
+		if (target.entityType == ENTITY_CHEST && getFightContext() != FIGHT_CONTEXT_TOURNAMENT) score += 5
 		return score
 	}
 
@@ -138,7 +137,7 @@ class BulbTurnRules {
 	static isAllowedOn(phase, item, target) {
 		if (phase == BulbTurnRules.ATTACK) return true
 		if (mapContainsKey(target.activeItemIds, item.id)) return false
-		return item.cooldownTurns() <= BulbTurnRules.SUMMON_MAX_COOLDOWN || !isSummon(target.id)
+		return item.cooldownTurns() <= BulbTurnRules.SUMMON_MAX_COOLDOWN || !target.isSummoned
 	}
 
 	/** What one use of `item` by `bulb` on `target` is worth in `phase`. */
@@ -250,7 +249,7 @@ class BulbBrain {
 
 	constructor(bulbId) {
 		this.bulb = new Me(bulbId)
-		this.summonerId = getSummoner(bulbId)
+		this.summonerId = this.bulb.summonerId
 		this.itemsByPhase = BulbTurnRules.itemsByPhase(this.bulb)
 		this.isSupportBulb = mapContainsKey(BulbBrain.SUPPORT_BULB_NAMES, getName(bulbId))
 		this.expectedTurn = BulbBrain.forecastTurn
@@ -380,7 +379,7 @@ class BulbBrain {
 		var closest = null
 		var fewestCells = 0
 		for (var fighter in fighters) {
-			if (isSummon(fighter.id)) continue
+			if (fighter.isSummoned) continue
 			var distance = Grid.distance(this.bulb.cell, fighter.cell)
 			if (closest != null && distance >= fewestCells) continue
 			closest = fighter
@@ -519,10 +518,11 @@ class BulbForecast extends Fighter {
 	turnByKey = [:]              // end cell, whether I am hurt, living enemies -> BulbTurnForecast
 
 	constructor(summonItem, summoner) {
-		super(summoner.id, BulbForecast.chipsOf(summonItem.summonTemplate))
+		super(summoner.id, BulbForecast.chipsOf(summonItem.summonTemplate),
+			mapContainsKey(BulbForecast.PLANT_TEMPLATES, summonItem.summonTemplate) ? ENTITY_PLANT : ENTITY_BULB)
 		this.summonItem = summonItem
 		this.summoner = summoner
-		this.isPlant = mapContainsKey(BulbForecast.PLANT_TEMPLATES, summonItem.summonTemplate)
+		this.isPlant = this.entityType == ENTITY_PLANT
 		var weakest = BulbForecast.BULB_STATS[summonItem.summonTemplate][0]
 		var strongest = BulbForecast.BULB_STATS[summonItem.summonTemplate][1]
 		var growth = min(BulbForecast.FULL_LEVEL, getLevel(summoner.id)) / BulbForecast.FULL_LEVEL
@@ -719,21 +719,24 @@ class BulbForecast extends Fighter {
 			var hits = outcome.directDamage + outcome.lifeDamage
 			attack.hitDamageByEnemy[enemyIndex] += uses * hits
 			attack.damageByEnemy[enemyIndex] += uses * hits + outcome.poisonDamage
-			attack.novaDamage += min(uses * outcome.novaDamage, missingLife + hits)
+			if (!enemy.isSummoned) attack.novaDamage += min(uses * outcome.novaDamage, missingLife + hits)
 			tpRemoved += (item.isStackable ? uses : 1) * outcome.tpShackle
 		}
 		attack.hitDamageByEnemy[enemyIndex] = min(attack.hitDamageByEnemy[enemyIndex], enemy.life)
 		if (enemy.tp > 0) attack.enemyDamagePreventedShare += min(1, tpRemoved / enemy.tp) / this.enemyCount
 	}
 
-	/** Damage and heal of one of its later turns, with every enemy in reach: what it holds for later. */
+	/** Damage (on summoned enemies left out) and heal of one of its later turns, with every enemy in reach: what it holds for later. */
 	laterTurnValue() {
 		if (this.laterValue != null) return this.laterValue
 		this.laterValue = 0
 		if (this.isPlant) return 0
 		var turn = this.playOnMe(true)
 		var attack = this.attackWith(count(this.enemies) == 0 ? [] : [(1 << count(this.attackBits)) - 1], this.tp - turn[1])
-		this.laterValue = turn[0].heal + turn[0].healOverTime + sum(attack.damageByEnemy) + attack.novaDamage
+		this.laterValue = turn[0].heal + turn[0].healOverTime + attack.novaDamage
+		for (var position = 0; position < count(this.enemies); position++) {
+			if (!this.enemies[position].isSummoned) this.laterValue += attack.damageByEnemy[this.enemyIndexes[position]]
+		}
 		return this.laterValue
 	}
 }

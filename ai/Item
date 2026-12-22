@@ -128,6 +128,7 @@ class Item {
 	// Boss chips (awakening, kill, apocalypse, divine protection, exasperation): left out of the
 	// AI's items (see allItemsOf)
 	static BOSS_CHIP_IDS = [415: true, 417: true, 418: true, 419: true, 425: true]
+	static SUMMONED_TARGET_MAX_COOLDOWN = 1  // see isAllowedOn
 	// Area type -> [shape, radius] of the game's area masks (0 circle, 1 plus, 2 X, 3 square); the
 	// other areas (lines, first in line, every enemy or ally) count as their aimed cell only
 	static AREA_SHAPES = [1: [0, 0], 3: [0, 1], 4: [0, 2], 5: [0, 3], 6: [1, 2], 7: [1, 3],
@@ -143,13 +144,15 @@ class Item {
 	maxUsesPerTurn          // large number when unlimited
 	isWeapon = false
 	oncePerFight = false    // chip cooldown -1
+	onlyHarmsSummons = false    // burning: none of its harmful effects lands on a non-summoned enemy
+	killsOwnSummons = false     // burning: it also kills the summons of my team in its area
 	isFiredAtEnemy = false  // otherwise cast on its owner (buffs, heals, shields) or on a cell (teleport)
 	// Effects on the caster multiplied by the targets in the item's area (covetousness, precipitation,
 	// vampirization): the caster itself is never one of the targets, so cast on itself it gives
 	// nothing. Fired at a cell, and only with 2 targets or more in its area (Brain.perTargetAims)
 	gainsPerTarget = false
 	perTargetFlags = 0      // target flags of those effects: which entities count as targets
-	areaOffsets = []        // [dx, dy] of its area's cells around the aimed cell (only read when gainsPerTarget)
+	areaOffsets = []        // [dx, dy] of its area's cells around the aimed cell (only read when gainsPerTarget or killsOwnSummons)
 
 	// Average effect values (before the caster's stats), summed over the effects. Each item is
 	// counted for one turn: one tick of poison (it ticks at the start of each of the target's
@@ -241,20 +244,23 @@ class Item {
 		fill(this.rawStatShackle, 0, Stat.COUNT)
 		fill(this.relativeStatBuff, 0, Stat.COUNT)
 		fill(this.rawStatBuff, 0, Stat.COUNT)
+		var harmsNonSummons = false
 		for (var effect in effects) {
-			if (!Item.isOnCaster(effect) && (effect[4] & EFFECT_TARGET_ENEMIES) != 0 && mapContainsKey(Item.HARMFUL_EFFECT_TYPES, effect[0])) {
+			// A harmful state on enemies (hemorrhage, neutronium) makes the item fired at an enemy too
+			if (!Item.isOnCaster(effect) && (effect[4] & EFFECT_TARGET_ENEMIES) != 0 && (mapContainsKey(Item.HARMFUL_EFFECT_TYPES, effect[0])
+				|| (effect[0] == EFFECT_ADD_STATE && mapContainsKey(Item.HARMFUL_STATES, round(effect[1]))))) {
 				this.isFiredAtEnemy = true
+				if ((effect[4] & EFFECT_TARGET_NON_SUMMONS) != 0) harmsNonSummons = true
 			}
+			if (effect[0] == EFFECT_KILL && (effect[4] & EFFECT_TARGET_ALLIES) != 0 && (effect[4] & EFFECT_TARGET_SUMMONS) != 0) this.killsOwnSummons = true
 			if (effect[0] == EFFECT_TELEPORT) this.isTeleport = true
 			if (Item.isOnCaster(effect) && (effect[5] & EFFECT_MODIFIER_MULTIPLIED_BY_TARGETS) != 0) {
 				this.gainsPerTarget = true
 				this.isFiredAtEnemy = true
 				this.perTargetFlags = this.perTargetFlags | effect[4]
 			}
-			// A harmful state on enemies (hemorrhage, neutronium) makes the item fired at an enemy too
-			if (effect[0] == EFFECT_ADD_STATE && !Item.isOnCaster(effect) && (effect[4] & EFFECT_TARGET_ENEMIES) != 0
-				&& mapContainsKey(Item.HARMFUL_STATES, round(effect[1]))) this.isFiredAtEnemy = true
 		}
+		this.onlyHarmsSummons = this.isFiredAtEnemy && !this.gainsPerTarget && !harmsNonSummons
 		for (var effect in effects) {
 			this.readEffect(effect)
 			if (effect[3] > this.effectDuration) this.effectDuration = effect[3]
@@ -324,14 +330,14 @@ class Item {
 
 	/**
 	 * Game rule (Attack.filterTarget): an effect only lands on the entities its target flags
-	 * allow. The AI fires an item either at an enemy or at itself, and has no summons, so an
-	 * effect counts if it is on the caster, or if its flags allow non-summons and the entity
-	 * the item is fired at (an enemy, or the caster itself).
+	 * allow. The AI fires an item either at an enemy or at itself, so an effect counts if it is
+	 * on the caster, or if its flags allow the entity the item is fired at (an enemy, or the
+	 * caster itself) and non-summons, or summons for an item that only harms them (see canAffect).
 	 */
 	effectReachesItsTarget(effect) {
 		if (Item.isOnCaster(effect)) return true
 		var targets = effect[4]
-		return (targets & EFFECT_TARGET_NON_SUMMONS) != 0
+		return (targets & (this.onlyHarmsSummons ? EFFECT_TARGET_SUMMONS : EFFECT_TARGET_NON_SUMMONS)) != 0
 			&& (targets & (this.isFiredAtEnemy ? EFFECT_TARGET_ENEMIES : EFFECT_TARGET_CASTER)) != 0
 	}
 
@@ -503,6 +509,18 @@ class Item {
 		if (!this.isFiredAtEnemy || Item.isOnCaster(effect) || !mapContainsKey(Item.HARMFUL_STATES, state)) return null
 		push(this.statesOnTarget, state)
 		if (effect[3] > this.turnsOfStates) this.turnsOfStates = effect[3]
+	}
+
+	/** Game rule: whether its effects can land on `target` (a Fighter). */
+	canAffect(target) { return target.isSummoned || !this.onlyHarmsSummons }
+
+	/**
+	 * Whether my leek may use it on `target` (a Fighter). V's rule: on a summoned entity, only the
+	 * items that harm nothing else, and those with no cooldown or a cooldown of 1 turn.
+	 */
+	isAllowedOn(target) {
+		if (!target.isSummoned) return !this.onlyHarmsSummons
+		return this.onlyHarmsSummons || this.cooldownTurns() <= Item.SUMMONED_TARGET_MAX_COOLDOWN
 	}
 
 	/** Whether one use puts `state` (Item.STATE_*) on its target. */
@@ -702,7 +720,7 @@ class Chip extends Item {
 			getChipLaunchType(id), chipNeedLos(id), getChipMaxUses(id), getChipEffects(id))
 		this.ownerId = ownerId
 		this.cooldown = getChipCooldown(id)
-		if (this.gainsPerTarget) this.areaOffsets = Item.areaOffsetsOf(getChipArea(id))
+		if (this.gainsPerTarget || this.killsOwnSummons) this.areaOffsets = Item.areaOffsetsOf(getChipArea(id))
 		if (this.cooldown != 0) this.maxUsesPerTurn = 1
 		this.oncePerFight = this.cooldown < 0
 	}
