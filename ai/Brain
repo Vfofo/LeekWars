@@ -25,7 +25,8 @@
  *      no route can fire is never extended: combineActions, Route
  *   3. the repetitions my TP allows, best first: addRepetitions. A set is skipped when one
  *      already simulated costs no more TP and leaves at least as many MP (it was worth more)
- *   4. my buffs cast first (BoostChoice), shields, heals and summon cast after (SelfCast), and
+ *   4. my buffs cast first (BoostChoice), shields, heals and summon cast after (SelfCast; max life
+ *      before or after the attacks, both are tried when my life steal overflows), and
  *      the end cell, all judged together: the best Situation wins. Nothing cast on myself has a
  *      value of its own. At equal lives, the situation with more shields and boosts active wins
  */
@@ -156,6 +157,7 @@ class EndCellGroup {
 class AttackResult {
 	mainTargetIndex = -1     // enemy taking the most damage
 	mySelfDamage = 0
+	cooldownTurns = 0            // turns its items are unavailable, in all
 	damageReturned = 0
 	lifeGained = 0           // life steal, steal life effects and raw heals on me
 	myRelativeShieldChange = 0   // shields its items give or take from me
@@ -181,7 +183,7 @@ class Situation {
 	isWorthEngaging = false  // standoff: I take no more than I can deal back next turn
 	lifeRatio                // my life / the enemies' life (see Brain)
 	readiness                // what I hold for later, in life points: damage in reach next turn, active shields and boosts
-	cooldownTurns            // items spent
+	cooldownTurns            // items spent, attacks included
 	lifeLost
 	shieldedShare            // share of their direct and other damage left by this turn's shields
 
@@ -200,6 +202,7 @@ class Turn {
 	jumpUsed                 // 1 if the jump chip is used (before, between or after the actions)
 	boostChoice              // buffs cast first
 	selfCast                 // SelfCast: what I cast on myself after the attacks
+	maxLifeFirst = false     // its max life items go before the attacks (their life steal has more room)
 	attackResult
 	answer                   // EnemyAnswer on endCell
 	situation
@@ -543,6 +546,11 @@ class Brain {
 					if (this.unpaidWeaponSwaps(turn) > unpaidSwaps) continue
 				}
 				push(simulatedVariants, [tpSpent, mpLeft])
+				if (bestHere != null && turn.situation.lifeRatio == bestHere.situation.lifeRatio && turn.situation.readiness == bestHere.situation.readiness) {
+					// Equal lives: the one spending the fewest items wins, useless self casts left out
+					this.dropUselessSelfCasts(bestHere)
+					this.dropUselessSelfCasts(turn)
+				}
 				if (turn.isBetterThan(bestHere)) bestHere = turn
 			}
 		}
@@ -664,7 +672,7 @@ class Brain {
 		this.vitalityBlocked = [:]
 		for (var item in me.supportItems) {
 			if (!item.isReady() || !item.canHit(me.cell, me.cell)) continue
-			if (item.vitality <= 0 && item.novaVitality <= 0) continue
+			if (!item.raisesMaxLife()) continue
 			var isOwned = false
 			var isActive = false
 			var readyBoost = null
@@ -1185,7 +1193,12 @@ class Brain {
 					if (unhealable[enemyIndex]) {        // no heal at all, life steal included
 						enemyLifeGained = min(0, combo.attackerLifeChange * share)
 						enemyHealOverTime = 0
-					} else enemyHealOverTime *= 1 - effectsReducedShare[enemyIndex]
+					} else if (effectsReducedShare[enemyIndex] > 0) {
+						// My debuff only prevents the heal that had room under the max life my nova damage leaves
+						var healRoom = max(0, enemyTotalLifeAfter[enemyIndex] - novaDealt[enemyIndex] - enemyLifeAfter[enemyIndex])
+						enemyHealOverTime -= max(0, min(healRoom, enemyHealOverTime + enemyLifeGained)
+							- min(healRoom, enemyHealOverTime * (1 - effectsReducedShare[enemyIndex]) + enemyLifeGained))
+					}
 				}
 				// My damage return hits it back on its raw direct damage
 				var enemyLife = min(enemyTotalLifeAfter[enemyIndex], enemyLifeAfter[enemyIndex] + enemyHealOverTime + enemyLifeGained)
@@ -1198,6 +1211,7 @@ class Brain {
 			push(result.answers, answer)
 		}
 		if (!this.isStandoff) result.answers = Brain.leastDamagingAnswers(result.answers)
+		for (var actionUse in actionSet.actionUses) result.cooldownTurns += actions[actionUse[0]].item.cooldownTurns()
 		result.mySelfDamage = mySelfDamage
 		result.damageReturned = damageReturned
 		result.lifeGained = myLifeSteal + myStolenLife
@@ -1206,28 +1220,34 @@ class Brain {
 		result.myAbsoluteShieldGain = mySelfAbsoluteShield
 		// Every set of self casts filling the TP left, on every answer: the best situation
 		var turn = new Turn()
+		var lifeStealRoom = me.totalLife + this.boostMaxLife() - me.life
 		for (var answer in result.answers) {
 			if (answer.cellGroup.bestCell == -1) this.chooseCellOf(answer.cellGroup, enemyLifeAfter)
 			for (var selfCast in selfCasts) {
 				if (selfCast.tpCost > tpLeft || selfCast.tpLimit <= tpLeft) continue
-				var situation = this.situationAfter(result, answer, selfCast)
-				if (situation == null) continue
-				if (turn.situation != null) {
-					if (situation.isWorthEngaging != turn.situation.isWorthEngaging) {
-						if (!situation.isWorthEngaging) continue
-					} else if (situation.isWorthEngaging && answer.cellGroup.nextTurnDamage != turn.answer.cellGroup.nextTurnDamage) {
-						if (answer.cellGroup.nextTurnDamage < turn.answer.cellGroup.nextTurnDamage) continue
-					} else if (!situation.isBetterThan(turn.situation)) continue
+				// Max life items after the attacks, or before them when my life steal overflows: the situation decides
+				var orders = result.lifeGained > lifeStealRoom && selfCast.maxLife > this.boostMaxLife() ? 2 : 1
+				for (var order = 0; order < orders; order++) {
+					var situation = this.situationAfter(result, answer, selfCast, order == 1)
+					if (situation == null) continue
+					if (turn.situation != null) {
+						if (situation.isWorthEngaging != turn.situation.isWorthEngaging) {
+							if (!situation.isWorthEngaging) continue
+						} else if (situation.isWorthEngaging && answer.cellGroup.nextTurnDamage != turn.answer.cellGroup.nextTurnDamage) {
+							if (answer.cellGroup.nextTurnDamage < turn.answer.cellGroup.nextTurnDamage) continue
+						} else if (!situation.isBetterThan(turn.situation)) continue
+					}
+					turn.situation = situation
+					turn.answer = answer
+					turn.selfCast = selfCast
+					turn.maxLifeFirst = order == 1
 				}
-				turn.situation = situation
-				turn.answer = answer
-				turn.selfCast = selfCast
 			}
 		}
 		if (turn.situation == null) {    // the list of self casts was cut: none
 			turn.answer = result.answers[0]
 			turn.selfCast = selfCasts[0]
-			turn.situation = this.situationAfter(result, turn.answer, turn.selfCast)
+			turn.situation = this.situationAfter(result, turn.answer, turn.selfCast, false)
 		}
 		turn.actionSet = actionSet
 		turn.actions = actions
@@ -1238,7 +1258,7 @@ class Brain {
 		turn.mainTarget = result.mainTargetIndex == -1 ? null : enemies[result.mainTargetIndex]
 		turn.predictedHitDamage = predictedHitDamage
 		turn.predictedMaxLifeDamage = predictedMaxLifeDamage
-		turn.predictedMyLifeChange = min(result.lifeGained, me.totalLife - me.life) - mySelfDamage - damageReturned
+		turn.predictedMyLifeChange = min(result.lifeGained, me.totalLife - me.life + (turn.maxLifeFirst ? turn.selfCast.maxLife : 0)) - mySelfDamage - damageReturned
 		turn.predictedMpRemoved = predictedMpRemoved
 		turn.predictedLandingCells = predictedLandingCells
 		return turn
@@ -1316,9 +1336,11 @@ class Brain {
 	 * of the answer, so they gain exactly the damage they prevent; the poison on me counts for one
 	 * tick. Direct damage decides who dies, full damage (nova damage added) gives the ratio. The
 	 * later turns of my shields and boosts only split equal lives (readiness).
+	 * `maxLifeFirst`: the max life items of `selfCast` go before the attacks, so that my life steal
+	 * is capped by the raised max life; otherwise it is capped by my max life of the moment.
 	 * Returns null when a once-per-fight heal would be partly wasted while I survive without it.
 	 */
-	situationAfter(result, answer, selfCast) {
+	situationAfter(result, answer, selfCast, maxLifeFirst) {
 		var me = this.me
 		var boost = this.currentBoost
 		var situation = new Situation()
@@ -1333,7 +1355,9 @@ class Brain {
 		var totalLife = me.totalLife + selfCast.maxLife - (result.mySelfDamage + result.damageReturned) * me.damageErosion - answer.otherErosion
 		if (directDamage > 0) totalLife -= answer.directErosion * directDamage / answer.directDamage
 		var novaDamage = min(answer.novaDamage, max(0, totalLife - max(0, me.life - lifeTaken)))
-		var lifeWithHeals = me.life + result.lifeGained + selfCast.instantHeal
+		var lifeAfterAttacks = me.life + result.lifeGained
+		if (!maxLifeFirst) lifeAfterAttacks = min(lifeAfterAttacks, me.totalLife + this.boostMaxLife())
+		var lifeWithHeals = lifeAfterAttacks + selfCast.instantHeal
 		var poisonTick = selfCast.curesPoison ? 0 : me.poisonTick
 		var myLife = min(totalLife, min(totalLife, lifeWithHeals) - lifeTaken + selfCast.healOverTime + me.healOverTimeNextTurn + selfCast.summonHeal) - poisonTick
 		if (selfCast.oncePerFightHeal > 0 && lifeWithHeals > me.totalLife + selfCast.maxLife && myLife > selfCast.oncePerFightHeal) return null
@@ -1349,12 +1373,18 @@ class Brain {
 			+ (selfCast.absoluteShield + selfCast.absoluteShieldLater) * Brain.MAX_HITS_PER_TURN
 		if (boost.turnsLeftAfter > 0) readiness += this.boostOffenceGain(boost, this.mostDangerousEnemyIndex()) * boost.turnsLeftAfter
 		situation.readiness = readiness
-		situation.cooldownTurns = selfCast.cooldownTurns + boost.cooldownTurns
+		situation.cooldownTurns = result.cooldownTurns + selfCast.cooldownTurns + boost.cooldownTurns
 		situation.lifeLost = lifeLost
 		var unshieldedDamage = answer.directDamage + answer.otherDamage
 		situation.shieldedShare = unshieldedDamage > 0 ? lifeLost / unshieldedDamage : 1
 		situation.isWorthEngaging = this.isStandoff && answer.cellGroup.nextTurnDamage > 0 && lifeLost <= answer.cellGroup.nextTurnDamage
 		return situation
+	}
+
+	/** Max life given by the buffs of the current boost, always cast before the attacks. */
+	boostMaxLife() {
+		var ownCast = this.currentBoost.ownCast
+		return ownCast == null ? 0 : ownCast.maxLife
 	}
 
 	/** What the stats of `boost` (the current one) add to one full turn of mine on enemy `enemyIndex`. */
@@ -1382,10 +1412,14 @@ class Brain {
 			if (turn.boostChoice.ownCast != null) lighter = lighter.plus(turn.boostChoice.ownCast)
 			var items = turn.selfCast.items
 			for (var kept = 0; kept < count(items); kept++) if (kept != index) lighter = lighter.plus(SelfCast.of(items[kept], this.me))
-			var situation = this.situationAfter(turn.attackResult, turn.answer, lighter)
-			if (situation != null && !turn.situation.isBetterThan(situation)) {
+			// Max life first may fill my life without the heal left out
+			for (var maxLifeFirst in turn.maxLifeFirst ? [true] : [false, true]) {
+				var situation = this.situationAfter(turn.attackResult, turn.answer, lighter, maxLifeFirst)
+				if (situation == null || turn.situation.isBetterThan(situation)) continue
 				turn.selfCast = lighter
 				turn.situation = situation
+				turn.maxLifeFirst = maxLifeFirst
+				break
 			}
 			index--
 		}
@@ -1703,6 +1737,7 @@ class Brain {
 		var route = this.route
 		// The buffs of the Tactic first: they raise everything after them
 		for (var buff in turn.boostChoice.buffs) me.useItemOn(buff, me.id)
+		if (turn.maxLifeFirst) for (var item in turn.selfCast.items) if (item.raisesMaxLife()) me.useItemOn(item, me.id)
 		var groupMask = turn.actionSet.fireCellGroupMask
 		var lastWalk = route.cellsReachableAfter(groupMask, turn.jumpUsed)[turn.endCell]
 		var estimateBefore = Brain.ESTIMATE_LOG ? this.estimateSnapshot() : null
@@ -1715,7 +1750,7 @@ class Brain {
 		if (estimateBefore != null) this.logEstimate(turn, estimateBefore)
 		var summonItem = null
 		for (var item in turn.selfCast.items) {
-			if (me.tp < item.cost) continue
+			if (me.tp < item.cost || (turn.maxLifeFirst && item.raisesMaxLife())) continue
 			if (item.summonTemplate > 0) summonItem = item       // after the last move: a bulb could block the way
 			else me.useItemOn(item, me.id)
 		}
@@ -1870,7 +1905,7 @@ class Brain {
 		var candidates = []
 		for (var item in me.items) {
 			if (item.isFiredAtEnemy) continue
-			var isMaxLife = (item.vitality > 0 || item.novaVitality > 0) && !item.oncePerFight
+			var isMaxLife = item.raisesMaxLife() && !item.oncePerFight
 			if (isMaxLife || (item.isKeptUp() && (item.isBuff() || item.isMpBuff() || item.isSupport()))) push(candidates, item)
 		}
 		// Buffs before the items they may boost, then the costliest first
