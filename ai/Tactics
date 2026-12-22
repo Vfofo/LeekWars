@@ -7,6 +7,11 @@
  * a good chip can beat the last weapon shot. The value of a use is the life the target loses
  * plus the life the attacker gains (steal life) or loses (its own item hitting it).
  *
+ * Two totals (V's definitions), for my Tactics and for the enemies' answer:
+ *   direct damage = hits + one tick of each poison: decides who dies
+ *   full damage = direct damage + one more tick of each poison that lasts + nova damage: the
+ *                 situation left for later
+ *
  * When the attacker has vulnerability items, each candidate combo is evaluated hit by hit,
  * vulnerability items first: a vulnerability lowers the target's shields for the hits after it.
  */
@@ -17,6 +22,8 @@ class Combo {
 	damage = 0                   // life the target loses: direct, life damage, one poison tick
 	directDamage = 0             // the part life steal (wisdom) applies to
 	rawDirectDamage = 0          // the same before the target's shields: damage return applies to it
+	poisonDamage = 0             // the part of `damage` that is a poison tick
+	laterPoisonDamage = 0        // second tick of its poisons, one turn later
 	novaDamage = 0               // max life the target loses (each use capped by its missing life)
 	attackerLifeChange = 0       // steal life and heals on the attacker minus the damage of its own items
 	itemsInFiringOrder = []      // repeated for multiple uses
@@ -45,6 +52,7 @@ class Tactics {
 			item.rawLifeDamagePerUse = outcome.rawLifeDamage
 			item.lifeDamagePerUse = outcome.lifeDamage
 			item.poisonDamagePerUse = outcome.poisonDamage
+			item.laterPoisonDamagePerUse = outcome.laterPoisonDamage
 			item.novaDamagePerUse = nova
 			item.selfLifeChangePerUse = item.stolenLife(outcome.directDamage, nova) + outcome.selfHeal - outcome.selfDamage
 			var valuePerUse = item.damagePerUse + item.selfLifeChangePerUse
@@ -101,6 +109,8 @@ class Tactics {
 			combo.damage += item.damagePerUse
 			combo.directDamage += item.directDamagePerUse
 			combo.rawDirectDamage += item.rawDirectDamagePerUse
+			combo.poisonDamage += item.poisonDamagePerUse
+			combo.laterPoisonDamage += item.laterPoisonDamagePerUse
 			combo.novaDamage += item.novaDamagePerUse
 			combo.attackerLifeChange += item.selfLifeChangePerUse
 		}
@@ -150,6 +160,8 @@ class Tactics {
 			combo.damage += direct + lifeDamage + item.poisonDamagePerUse
 			combo.directDamage += direct
 			combo.rawDirectDamage += item.rawDirectDamagePerUse
+			combo.poisonDamage += item.poisonDamagePerUse
+			combo.laterPoisonDamage += item.laterPoisonDamagePerUse
 			combo.novaDamage += item.novaDamagePerUse
 			combo.attackerLifeChange += item.selfLifeChangePerUse
 			var itemBit = 1 << item.index
