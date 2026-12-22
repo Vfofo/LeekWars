@@ -8,7 +8,6 @@
  */
 include("Item")
 include("Fighter")
-include("Bulb")
 
 class SelfCast {
 	items = []
@@ -23,8 +22,7 @@ class SelfCast {
 	relativeShieldLater = 0
 	curesPoison = false
 	oncePerFightHeal = 0         // the part of instantHeal from a once-per-fight item
-	summonDamage = 0             // first turn of the bulb it summons
-	summonHeal = 0
+	summonItem = null            // the bulb it summons (one at most): Brain asks its BulbForecast what it does
 	cooldownTurns = 0            // turns its items are unavailable, in all
 
 	/** What `item` does on `caster`, with its current multipliers (game formulas, see Fighter). */
@@ -34,9 +32,7 @@ class SelfCast {
 		cast.tpCost = item.cost
 		cast.cooldownTurns = item.cooldownTurns()
 		if (item.summonTemplate > 0) {
-			var value = BulbBrain.summonValue(item.summonTemplate)
-			cast.summonDamage = value[0]
-			cast.summonHeal = value[1]
+			cast.summonItem = item
 			return cast
 		}
 		var vitality = item.vitality * caster.healMultiplier
@@ -73,8 +69,7 @@ class SelfCast {
 		sum.relativeShieldLater = this.relativeShieldLater + other.relativeShieldLater
 		sum.curesPoison = this.curesPoison || other.curesPoison
 		sum.oncePerFightHeal = this.oncePerFightHeal + other.oncePerFightHeal
-		sum.summonDamage = this.summonDamage + other.summonDamage
-		sum.summonHeal = this.summonHeal + other.summonHeal
+		sum.summonItem = this.summonItem == null ? other.summonItem : this.summonItem
 		sum.cooldownTurns = this.cooldownTurns + other.cooldownTurns
 		return sum
 	}
