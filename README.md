@@ -13,12 +13,13 @@ A LeekScript v4 AI for [Leek Wars](https://leekwars.com), written from scratch (
 | `Tactics` | Best TP split over a set of items on one target (`Combo`), for me and for the enemies. |
 | `Threat` | What one enemy can deal me next turn depending on the cell I end on. |
 | `Route` | Fewest MP to fire a set of actions in any order, walking and jumping (subset dynamic programming over fire-cell groups). |
-| `Brain` | Turn flow: list action sets, route them, simulate the exchange and the race, execute the best turn. |
+| `Boost` | What I cast on myself in a Tactic: stat buffs cast first (`BoostChoice`), shields, heals, max life and summon cast after the attacks (`SelfCast`). |
+| `Brain` | Turn flow: keep the item and enemy pairs allowed and possible, combine them without repetition, keep the combinations a route can fire, try their repetitions with my boosts, shields, heals and end cells, play the Tactic leading to the best situation. |
 
 ## Install in Leek Wars
 
 Create one AI per file in the same editor folder, named exactly like the file (each file includes what it uses, so every one compiles on its own)
-(`Main`, `Grid`, `Item`, `Fighter`, `Tactics`, `Threat`, `Route`, `Brain`), LeekScript version 4, and give `Main` to the leek.
+(`Main`, `Grid`, `Item`, `Fighter`, `Tactics`, `Threat`, `Route`, `Bulb`, `Boost`, `Brain`), LeekScript version 4, and give `Main` to the leek.
 
 ## Local testing
 
@@ -51,8 +52,9 @@ opponent written for these tests: the site's Expert bot is server-side and not p
   steal absolute shield.
 - Stat buffs, one generic reader per stat: strength, agility, wisdom, resistance, magic, science, power, TP, MP and
   damage return. Relative buffs scale with science, damage return with agility, raw buffs with nothing (all with
-  critical hits). A buff is cast when what it adds over its duration (damage, life steal, heals, shields, damage
-  returned, computed by rebuilding the caster's multipliers) beats the TP it costs.
+  critical hits). Buffs, shields and heals have no value of their own: they are part of the Tactics, and the situation
+  each Tactic leads to is compared (my life / the enemies' life at the start of my next turn, then, at equal lives,
+  the damage in reach next turn plus the shields and boosts still active).
 - Shackles: TP, MP, strength, agility, wisdom and magic (scaled by magic), raw strength. They lower the enemy's next
   turn: fewer TP and MP, less direct damage, fewer critical hits, less life steal.
 - Displacement: repel, push, attract (the enemy's answer is simulated from its landing cell; a displacement is the

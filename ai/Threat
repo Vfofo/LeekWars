@@ -153,6 +153,9 @@ class Reach {
 		return this.mpToFireByCell[cell]
 	}
 
+	/** Whether comboFrom(cell) is already computed. */
+	isComboKnownFrom(cell) { return mapContainsKey(this.comboByItemMask, this.itemMaskByCell[cell]) }
+
 	/** Best Combo the attacker can land on the target next turn when it starts from `cell`. */
 	comboFrom(cell) {
 		var itemMask = this.itemMaskByCell[cell]

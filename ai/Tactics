@@ -12,6 +12,8 @@
  */
 include("Item")
 class Combo {
+	static lastId = 0
+	id = ++Combo.lastId          // tells two combos apart
 	damage = 0                   // life the target loses: direct, life damage, one poison tick
 	directDamage = 0             // the part life steal (wisdom) applies to
 	rawDirectDamage = 0          // the same before the target's shields: damage return applies to it

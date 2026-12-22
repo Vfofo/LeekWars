@@ -1,0 +1,119 @@
+/**
+ * Boost: what I cast on myself, as part of a Tactic (shields, heals, max life, summons, stat buffs).
+ *
+ * SelfCast is what one or several of these items do together, scaled by my stats of the moment:
+ * no item has a value of its own, Brain judges the situation the whole Tactic leads to.
+ * BoostChoice is a set of stat buffs cast first (they raise every item after them): Brain plans
+ * the turn once per choice, with my stats raised by it.
+ */
+include("Item")
+include("Fighter")
+include("Bulb")
+
+class SelfCast {
+	items = []
+	tpCost = 0
+	tpLimit = 0                  // with this many TP or more, one more item would fit: another set is listed for it
+	instantHeal = 0              // life gained during my turn (vitality included)
+	healOverTime = 0             // tick at the start of my next turn
+	maxLife = 0                  // vitality and nova vitality
+	absoluteShield = 0
+	relativeShield = 0
+	absoluteShieldLater = 0      // shield x turns it still lasts after the enemies' next turn
+	relativeShieldLater = 0
+	curesPoison = false
+	oncePerFightHeal = 0         // the part of instantHeal from a once-per-fight item
+	summonDamage = 0             // first turn of the bulb it summons
+	summonHeal = 0
+	cooldownTurns = 0            // turns its items are unavailable, in all
+
+	/** What `item` does on `caster`, with its current multipliers (game formulas, see Fighter). */
+	static of(item, caster) {
+		var cast = new SelfCast()
+		push(cast.items, item)
+		cast.tpCost = item.cost
+		cast.cooldownTurns = item.cooldownTurns()
+		if (item.summonTemplate > 0) {
+			var value = BulbBrain.summonValue(item.summonTemplate)
+			cast.summonDamage = value[0]
+			cast.summonHeal = value[1]
+			return cast
+		}
+		var vitality = item.vitality * caster.healMultiplier
+		var heal = caster.isUnhealable ? 0 : item.heal * caster.healMultiplier + item.rawHeal * caster.criticalMultiplier
+		if (item.healIsOverTime) cast.healOverTime = heal
+		else {
+			cast.instantHeal = heal
+			if (item.oncePerFight) cast.oncePerFightHeal = heal
+		}
+		cast.instantHeal += vitality
+		cast.maxLife = vitality + item.novaVitality * caster.buffMultiplier
+		if (item.isShield()) {
+			cast.absoluteShield = item.absoluteShield * caster.shieldMultiplier + item.rawAbsoluteShield * caster.criticalMultiplier
+			cast.relativeShield = item.relativeShield * caster.shieldMultiplier + item.rawRelativeShield * caster.criticalMultiplier
+			cast.absoluteShieldLater = cast.absoluteShield * (item.buffDuration - 1)
+			cast.relativeShieldLater = cast.relativeShield * (item.buffDuration - 1)
+		}
+		cast.curesPoison = item.curesPoison
+		return cast
+	}
+
+	/** Both together. */
+	plus(other) {
+		var sum = new SelfCast()
+		for (var item in this.items) push(sum.items, item)
+		for (var item in other.items) push(sum.items, item)
+		sum.tpCost = this.tpCost + other.tpCost
+		sum.instantHeal = this.instantHeal + other.instantHeal
+		sum.healOverTime = this.healOverTime + other.healOverTime
+		sum.maxLife = this.maxLife + other.maxLife
+		sum.absoluteShield = this.absoluteShield + other.absoluteShield
+		sum.relativeShield = this.relativeShield + other.relativeShield
+		sum.absoluteShieldLater = this.absoluteShieldLater + other.absoluteShieldLater
+		sum.relativeShieldLater = this.relativeShieldLater + other.relativeShieldLater
+		sum.curesPoison = this.curesPoison || other.curesPoison
+		sum.oncePerFightHeal = this.oncePerFightHeal + other.oncePerFightHeal
+		sum.summonDamage = this.summonDamage + other.summonDamage
+		sum.summonHeal = this.summonHeal + other.summonHeal
+		sum.cooldownTurns = this.cooldownTurns + other.cooldownTurns
+		return sum
+	}
+}
+
+class BoostChoice {
+	buffs                        // stat buffs cast at the start of the turn, in order
+	tpCost = 0
+	tpGained = 0                 // TP they give at once
+	cooldownTurns = 0
+	gains = []                   // per Stat: what they add to my stats
+	turnsLeftAfter = 0           // my turns after this one with all of them active
+	ownCast = null               // shields and heals the buffs also give (SelfCast without TP cost), or null
+	offenceGainByEnemy = [:]     // enemy index -> what one turn of mine on it gains, computed when first needed
+
+	constructor(buffs, caster) {
+		this.buffs = buffs
+		fill(this.gains, 0, Stat.COUNT)
+		for (var buff in buffs) {
+			this.tpCost += buff.cost
+			this.cooldownTurns += buff.cooldownTurns()
+			for (var stat = 0; stat < Stat.COUNT; stat++) this.gains[stat] += buff.statGained(caster, stat)
+			var turnsAfter = buff.buffDuration - 1
+			this.turnsLeftAfter = buff == buffs[0] ? turnsAfter : min(this.turnsLeftAfter, turnsAfter)
+		}
+		this.tpGained = round(this.gains[Stat.TP])
+	}
+
+	isEmpty() { return count(this.buffs) == 0 }
+
+	/** Buffs that are also shields or heals: scaled once the caster's stats are raised, TP already counted. */
+	computeOwnCast(caster) {
+		for (var buff in this.buffs) {
+			if (!buff.isSupport()) continue
+			var cast = SelfCast.of(buff, caster)
+			cast.items = []
+			cast.tpCost = 0
+			cast.cooldownTurns = 0
+			this.ownCast = this.ownCast == null ? cast : this.ownCast.plus(cast)
+		}
+	}
+}
