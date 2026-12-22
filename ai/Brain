@@ -222,7 +222,7 @@ class Turn {
 }
 
 class Brain {
-	static OUTRIGHT = 1000000000     // life ratio bonus of a kill (malus of my death), above any real ratio
+	static OUTRIGHT = 1000000000     // life ratio bonus of a kill (malus of my death, sure or possible), above any real ratio
 	static ESTIMATE_LOG = false      // test/run.sh turns it on: logs predicted vs real effects of my turn (debug: 100 ops)
 	static outcome = new UseOutcome()    // scratch of Item.evaluateUse
 	static PLANNINGS_FOR_MP_BUFF = 4 // castMpBuffIfWorthIt needs the operations of about this many plannings left
@@ -258,6 +258,7 @@ class Brain {
 	// Calibration: the threat model assumes each enemy spends all its TP on me; what it really
 	// deals is learnt as threatCalibration = damage taken / damage predicted, over the fight
 	threatCalibration = 1
+	fullDamageFactor = 1                 // calibrated damage x this = the whole prediction: decides whether I can die
 	totalDamageTaken = 0
 	totalDamagePredicted = 0
 	lifeAtEndOfLastTurn = -1
@@ -325,6 +326,7 @@ class Brain {
 		this.totalDamageTaken += max(0, this.lifeAtEndOfLastTurn - this.me.life)
 		this.totalDamagePredicted += predicted
 		this.threatCalibration = this.totalDamageTaken / this.totalDamagePredicted
+		this.fullDamageFactor = max(1, 1 / this.threatCalibration)
 	}
 
 	/** Refresh alive enemies, block every other entity's cell, model what each enemy can do. */
@@ -1348,6 +1350,8 @@ class Brain {
 	 * of the answer, so they gain exactly the damage they prevent; the poison on me counts for one
 	 * tick. The lives are exact: nova damage only lowers max life, which limits heals. The
 	 * later turns of my shields and boosts only split equal lives (readiness).
+	 * Whether I can die is judged on the enemies' full damage: the calibration also learns from the
+	 * turns they do not attack, so it is too low on the turns they do.
 	 * `maxLifeFirst`: the max life items of `selfCast` go before the attacks, so that my life steal
 	 * is capped by the raised max life; otherwise it is capped by my max life of the moment.
 	 * Returns null when a once-per-fight heal would be partly wasted while I survive without it.
@@ -1371,11 +1375,14 @@ class Brain {
 		}
 		var relativeShield = result.myRelativeShieldChange + selfCast.relativeShield + (bulbTurn == null ? 0 : bulbTurn.relativeShield)
 		if (relativeShield != 0) directDamage *= max(0, 1 - relativeShield / relativeShieldRoom)
-		directDamage = max(0, directDamage - (result.myAbsoluteShieldGain + selfCast.absoluteShield + (bulbTurn == null ? 0 : bulbTurn.absoluteShield)) * answer.hits)
+		var absoluteShielded = (result.myAbsoluteShieldGain + selfCast.absoluteShield + (bulbTurn == null ? 0 : bulbTurn.absoluteShield)) * answer.hits
 		var otherDamage = answer.otherDamage
+		var fullDamage = max(0, directDamage * this.fullDamageFactor - absoluteShielded) + otherDamage * this.fullDamageFactor
+		directDamage = max(0, directDamage - absoluteShielded)
 		if (bulbTurn != null && bulbTurn.enemyDamagePreventedShare > 0) {
 			directDamage *= 1 - bulbTurn.enemyDamagePreventedShare
 			otherDamage *= 1 - bulbTurn.enemyDamagePreventedShare
+			fullDamage *= 1 - bulbTurn.enemyDamagePreventedShare
 		}
 		var lifeLost = directDamage + otherDamage
 		// Heals over time tick after their attack, under my max life then
@@ -1389,11 +1396,16 @@ class Brain {
 		// Their nova damage lowers my max life, down to my life at most: the heals after it have less room
 		var novaDamage = min(answer.novaDamage, max(0, totalLife - max(0, lifeAfterAnswer)))
 		var myLife = min(totalLife - novaDamage, lifeAfterAnswer + selfCast.healOverTime + me.healOverTimeNextTurn + (bulbTurn == null ? 0 : bulbTurn.healOverTime)) - poisonTick
-		if (selfCast.oncePerFightHeal > 0 && lifeWithHeals > me.totalLife + selfCast.maxLife && myLife > selfCast.oncePerFightHeal) return null
+		// Heals over time only tick at the start of my next turn: they cannot save me from the answer
+		var myLifeAtFullDamage = min(myLife + lifeLost, lifeBeforeAnswer) - fullDamage
+		if (selfCast.oncePerFightHeal > 0 && lifeWithHeals > me.totalLife + selfCast.maxLife && myLifeAtFullDamage > selfCast.oncePerFightHeal) return null
 		var enemiesLife = answer.enemiesLife - (bulbTurn == null ? 0 : this.bulbDamage(bulbTurn, result, answer))
 		if (enemiesLife <= 0) situation.lifeRatio = Brain.OUTRIGHT + myLife          // all killed: win
 		else if (myLife <= 0) situation.lifeRatio = -Brain.OUTRIGHT - enemiesLife    // I die: lose
-		else situation.lifeRatio = max(1, myLife) / max(1, enemiesLife)
+		else {
+			situation.lifeRatio = max(1, myLife) / max(1, enemiesLife)
+			if (myLifeAtFullDamage <= 0) situation.lifeRatio -= Brain.OUTRIGHT      // I die if they spend it all on me: only better than a sure death
+		}
 		// Equal lives: what I hold for later. Shields and boosts against the enemies' usual turn
 		// and the max life taken by nova damage (the rest of the total damage), mine and theirs
 		var readiness = answer.cellGroup.nextTurnDamage + selfCast.maxLife + result.maxLifeRemoved - novaDamage
@@ -1411,7 +1423,7 @@ class Brain {
 		situation.lifeLost = lifeLost
 		var unshieldedDamage = answer.directDamage + answer.otherDamage
 		situation.shieldedShare = unshieldedDamage > 0 ? lifeLost / unshieldedDamage : 1
-		situation.isWorthEngaging = this.isStandoff && answer.cellGroup.nextTurnDamage > 0 && lifeLost <= answer.cellGroup.nextTurnDamage
+		situation.isWorthEngaging = this.isStandoff && answer.cellGroup.nextTurnDamage > 0 && lifeLost <= answer.cellGroup.nextTurnDamage && myLifeAtFullDamage > 0
 		return situation
 	}
 
