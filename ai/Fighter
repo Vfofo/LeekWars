@@ -51,6 +51,7 @@ class Fighter {
 	tp                           // TP / MP it will have when it acts
 	mp
 	mpAtTurnStart
+	tpAtTurnStart
 	equippedWeaponId
 	absoluteShield
 	relativeShield
@@ -62,6 +63,7 @@ class Fighter {
 	poisonEffects                // active poisons: [item id, damage of the next tick]
 	poisonLeft                   // damage all its active poisons still deal (every tick left): what an antidote removes
 	activeVulnerabilityByItemId  // item id -> [relative, absolute] vulnerability it has from that item
+	activeItemIds                // item id -> true for each item with an effect active on it
 	healOverTimeNextTurn         // heal its active heals over time give at the start of its next turn
 	// Reducible active effects (not IRREDUCTIBLE), for debuffs and remove shackles
 	shackledStats = []           // per Stat: stats its shackles take
@@ -124,6 +126,7 @@ class Fighter {
 		this.totalLife = getTotalLife(id)
 		// Shackles can push TP and MP below 0: count them as 0
 		this.tp = max(0, modelNextTurn ? getTotalTP(id) : getTP(id))
+		this.tpAtTurnStart = max(0, getTotalTP(id))
 		this.mpAtTurnStart = max(0, getTotalMP(id))
 		this.mp = max(0, modelNextTurn ? this.mpAtTurnStart : getMP(id))
 		this.equippedWeaponId = getWeapon(id)
@@ -191,6 +194,7 @@ class Fighter {
 		this.poisonLeft = 0
 		this.healOverTimeNextTurn = 0
 		this.activeVulnerabilityByItemId = [:]
+		this.activeItemIds = [:]
 		fill(this.shackledStats, 0, Stat.COUNT)
 		fill(this.buffedStats, 0, Stat.COUNT)
 		this.reducibleAbsoluteShield = 0
@@ -199,6 +203,7 @@ class Fighter {
 		this.reducibleAbsoluteVulnerability = 0
 		for (var effect in getEffects(this.id)) {
 			var effectType = effect[0]
+			this.activeItemIds[effect[5]] = true
 			if (effectType == EFFECT_VULNERABILITY || effectType == EFFECT_ABSOLUTE_VULNERABILITY) {
 				var itemId = effect[5]
 				if (!mapContainsKey(this.activeVulnerabilityByItemId, itemId)) this.activeVulnerabilityByItemId[itemId] = [0, 0]
