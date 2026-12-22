@@ -561,6 +561,9 @@ class Item {
 	/** Turns before it can be used again after a use (a once-per-fight chip: 99). Overridden by Chip. */
 	cooldownTurns() { return 0 }
 
+	/** Vitality or nova vitality: gives max life to its owner. */
+	raisesMaxLife() { return this.vitality > 0 || this.novaVitality > 0 }
+
 	/** Its effect lasts at least its cooldown: cast as soon as ready, it never lapses. Overridden by Chip. */
 	isKeptUp() { return false }
 
