@@ -218,7 +218,7 @@ class Brain {
 	static PLANNINGS_FOR_MP_BUFF = 4 // castMpBuffIfWorthIt needs the operations of about this many plannings left
 	static MAX_HITS_PER_TURN = 4     // hits an absolute vulnerability is assumed to boost, at most (action ranking only)
 	static STANDOFF_TURNS = 3        // my turns in a row with no life lost by anyone before I engage (standoff breaker)
-	static PLANNING_OPERATIONS_SHARE = 0.8   // planning stops simulating Tactics past this share of the turn's operations
+	static PLANNING_OPERATIONS_SHARE = 0.7   // planning stops simulating Tactics past this share of the turn's operations
 	static COMBINING_OPERATIONS_SHARE = 0.4  // and stops combining actions past this one
 	static MAX_COMBINATIONS = 400
 	static MAX_BOOST_CHOICES = 12
@@ -512,6 +512,7 @@ class Brain {
 		for (var actionSet in actionSets) {
 			if ((bestTurn != null || bestHere != null) && getOperations() > operationsLimit) break
 			for (var jumpUsed = 0; jumpUsed <= (jumpChip == null ? 0 : 1); jumpUsed++) {
+				if (bestHere != null && getOperations() > operationsLimit) break
 				var tpSpent = actionSet.tpCost + (jumpUsed == 1 ? jumpChip.cost : 0)
 				if (tpSpent > tp) continue
 				var endCells = route.cellsReachableAfter(actionSet.fireCellGroupMask, jumpUsed)
@@ -591,7 +592,11 @@ class Brain {
 		}
 		// Max life first: the heals after it have more room
 		single = arraySort(single, function(castA, castB) { return castB.maxLife - castA.maxLife })
-		for (var item in me.summonItems) if (item.isReady() && item.cost <= tp) push(single, SelfCast.of(item, me))
+		for (var item in me.summonItems) {
+			if (!item.isReady() || item.cost > tp) continue
+			var cast = SelfCast.of(item, me)
+			if (cast.summonDamage + cast.summonHeal > 0) push(single, cast)     // a bulb without attack nor heal is worth nothing yet
+		}
 		var first = new SelfCast()
 		if (boostChoice.ownCast != null) first = first.plus(boostChoice.ownCast)
 		var casts = [first]
@@ -1220,12 +1225,18 @@ class Brain {
 		return turn
 	}
 
-	/** `endCells` grouped by the combos the living enemies would land on me there. */
+	/**
+	 * `endCells` grouped by the combos the living enemies would land on me there. Past the
+	 * operations limit of the planning, the cells not looked at yet are ignored: with a long
+	 * jump against a very long range, one cell costs up to 20 000 operations.
+	 */
 	groupEndCells(endCells, threats, enemyLifeAfter) {
 		var groupByKey = [:]
 		var groups = []
 		var enemyCount = count(threats)
+		var operationsLimit = getMaxOperations() * Brain.PLANNING_OPERATIONS_SHARE
 		for (var cell : var entry in endCells) {
+			if (getOperations() > operationsLimit && count(groups) > 0) break
 			var key = 0
 			var comboByEnemy = []
 			for (var enemyIndex = 0; enemyIndex < enemyCount; enemyIndex++) {
