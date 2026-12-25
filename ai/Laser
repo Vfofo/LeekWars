@@ -1,0 +1,124 @@
+/**
+ * Laser: which cells a laser can hit an enemy from, through the entities in between, and who
+ * else its beam hits.
+ *
+ * Game rules: a laser hits everyone from its min to its max range in the direction aimed at,
+ * with its full effects, whatever the cell aimed at; only an obstacle stops it. The cell aimed at needs
+ * line of sight but may be occupied: aiming at the cell at min range (Item.laserAimCell) works
+ * as soon as nobody stands closer than the min range.
+ *
+ * V's rules: the shot always has an enemy as its target. The beam may go through other enemies,
+ * and hit the bulbs and plants of my team behind the target; it only goes through one of them
+ * when the Tactic kills the enemy leek aimed at (checked by Brain.simulateTurn). It never hits an
+ * allied leek or turret, in front of the enemy or behind it.
+ */
+include("Item")
+
+/** An entity a beam can meet, me excepted. Its life and shields are read when a beam first hits it. */
+class BeamEntity {
+	id
+	mayBeHit                 // false for my team's entities other than bulbs and plants
+	isMySummon               // bulb or plant of my team
+	bit                      // tells the entities apart in a mask of entities hit
+	life = -1                // -1: not read yet
+	relativeShield
+	absoluteShield
+
+	constructor(id, mayBeHit, isMySummon, bit) {
+		this.id = id
+		this.mayBeHit = mayBeHit
+		this.isMySummon = isMySummon
+		this.bit = bit
+	}
+
+	/** Life it loses to `uses` uses dealing `rawDirectDamage` each, before its shields. */
+	directDamageTaken(rawDirectDamage, uses) {
+		if (this.life == -1) {
+			this.life = getLife(this.id)
+			this.relativeShield = getRelativeShield(this.id)
+			this.absoluteShield = getAbsoluteShield(this.id)
+		}
+		return min(this.life, uses * Item.shielded(rawDirectDamage, this.relativeShield, this.absoluteShield))
+	}
+}
+
+/** The four straight lines from an enemy's cell: scanned once per planning, shared by my lasers. */
+class LaserLines {
+	static DIRECTIONS = [[1, 0], [-1, 0], [0, 1], [0, -1]]   // the opposite of direction d is d ^ 1
+	static NO_ENTITY = 999
+	static CROSSES_MY_SUMMON = 1     // bit of the masks of entities hit: one of them is my summon, in front of the target
+
+	cellsByDirection = []            // cells from the enemy outward, up to an obstacle or an entity that must not be hit
+	entitiesByDirection = []         // [distance to the enemy, BeamEntity] of the entities on these cells
+	forbiddenDistanceByDirection = []    // distance of the entity that must not be hit, NO_ENTITY if none
+
+	constructor(enemyCell, longestRange, beamEntityByCell) {
+		var enemyX = Grid.CELL_X[enemyCell]
+		var enemyY = Grid.CELL_Y[enemyCell]
+		for (var direction in LaserLines.DIRECTIONS) {
+			var stepX = direction[0]
+			var stepY = direction[1]
+			var cells = []
+			var entities = []
+			var forbiddenDistance = LaserLines.NO_ENTITY
+			for (var distance = 1; distance <= longestRange; distance++) {
+				var cell = getCellFromXY(enemyX + distance * stepX, enemyY + distance * stepY)
+				if (cell == null || Grid.IS_OBSTACLE[cell]) break
+				if (mapContainsKey(beamEntityByCell, cell)) {
+					var entity = beamEntityByCell[cell]
+					if (!entity.mayBeHit) {
+						forbiddenDistance = distance
+						break
+					}
+					push(entities, [distance, entity])
+				}
+				push(cells, cell)
+			}
+			push(this.cellsByDirection, cells)
+			push(this.entitiesByDirection, entities)
+			push(this.forbiddenDistanceByDirection, forbiddenDistance)
+		}
+	}
+
+	/**
+	 * Cells of `reachableCells` from which `laser` hits the enemy: cell -> mask of the other
+	 * entities hit (their BeamEntity.bit), with CROSSES_MY_SUMMON when the beam goes through one of
+	 * my summons. These cells are left out unless `mayCrossMySummons`.
+	 */
+	fireCells(laser, reachableCells, mayCrossMySummons) {
+		var fireCells = [:]
+		var minRange = laser.minRange
+		var maxRange = laser.maxRange
+		for (var direction = 0; direction < 4; direction++) {
+			var cells = this.cellsByDirection[direction]
+			var entitiesInFront = this.entitiesByDirection[direction]
+			var entitiesBehind = this.entitiesByDirection[direction ^ 1]
+			// Further than this, the beam ends before the entity behind the enemy that must not be hit
+			var closestDistance = max(minRange, maxRange - this.forbiddenDistanceByDirection[direction ^ 1] + 1)
+			for (var distance = min(maxRange, count(cells)); distance >= closestDistance; distance--) {
+				var cell = cells[distance - 1]
+				if (!mapContainsKey(reachableCells, cell)) continue
+				var othersHit = 0
+				var isBlocked = false
+				for (var entry in entitiesInFront) {
+					if (entry[0] >= distance) break
+					var entity = entry[1]
+					// Too close to me (no cell to aim at), or my summon
+					if (distance - entry[0] < minRange || (entity.isMySummon && !mayCrossMySummons)) {
+						isBlocked = true
+						break
+					}
+					othersHit |= entity.bit
+					if (entity.isMySummon) othersHit |= LaserLines.CROSSES_MY_SUMMON
+				}
+				if (isBlocked) continue
+				for (var entry in entitiesBehind) {
+					if (distance + entry[0] > maxRange) break
+					othersHit |= entry[1].bit
+				}
+				fireCells[cell] = othersHit
+			}
+		}
+		return fireCells
+	}
+}

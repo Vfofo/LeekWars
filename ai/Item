@@ -129,6 +129,7 @@ class Item {
 	// AI's items (see allItemsOf)
 	static BOSS_CHIP_IDS = [415: true, 417: true, 418: true, 419: true, 425: true]
 	static SUMMONED_TARGET_MAX_COOLDOWN = 1  // see isAllowedOn
+	static AREA_LASER_LINE = 2
 	// Area type -> [shape, radius] of the game's area masks (0 circle, 1 plus, 2 X, 3 square); the
 	// other areas (lines, first in line, every enemy or ally) count as their aimed cell only
 	static AREA_SHAPES = [1: [0, 0], 3: [0, 1], 4: [0, 2], 5: [0, 3], 6: [1, 2], 7: [1, 3],
@@ -143,6 +144,7 @@ class Item {
 	needsLineOfSight
 	maxUsesPerTurn          // large number when unlimited
 	isWeapon = false
+	isLaser = false         // hits everyone in its line, see Laser
 	oncePerFight = false    // chip cooldown -1
 	onlyHarmsSummons = false    // burning: none of its harmful effects lands on a non-summoned enemy
 	killsOwnSummons = false     // burning: it also kills the summons of my team in its area
@@ -629,6 +631,12 @@ class Item {
 		return targetCell
 	}
 
+	/** Cell a laser fired from `fireCell` is aimed at to hit `targetCell`: its min range away, the beam is the same (see Laser). */
+	laserAimCell(fireCell, targetCell) {
+		return getCellFromXY(Grid.CELL_X[fireCell] + this.minRange * Grid.stepX(fireCell, targetCell),
+			Grid.CELL_Y[fireCell] + this.minRange * Grid.stepY(fireCell, targetCell))
+	}
+
 	/** `rawDamage` after shields `relativeShield` (%) and `absoluteShield` (shields can be negative: vulnerability). */
 	static shielded(rawDamage, relativeShield, absoluteShield) {
 		var damage = rawDamage * (1 - relativeShield / 100) - absoluteShield
@@ -702,6 +710,7 @@ class Weapon extends Item {
 		super(id, getWeaponCost(id), getWeaponMinRange(id), getWeaponMaxRange(id),
 			getWeaponLaunchType(id), weaponNeedLos(id), getWeaponMaxUses(id), getWeaponEffects(id))
 		this.isWeapon = true
+		this.isLaser = getWeaponArea(id) == Item.AREA_LASER_LINE
 		if (this.gainsPerTarget) this.areaOffsets = Item.areaOffsetsOf(getWeaponArea(id))
 	}
 
