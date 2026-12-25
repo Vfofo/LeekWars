@@ -100,6 +100,7 @@ class Fighter {
 	shackleMultiplier            // shackles: magic (at least 0), no power
 	damageErosion                // expected erosion of its damage and of its poison (critical hits erode more)
 	poisonErosion
+	longestLaserRange = 0        // max range of its lasers, 0 if it has none
 	mpBuffItems = []             // items that give MP to their caster
 	perTargetItems = []          // non-offensive gains per target in the area (Item.gainsPerTarget)
 
@@ -116,6 +117,7 @@ class Fighter {
 		fill(this.buffedStats, 0, Stat.COUNT)
 		this.items = items == null ? Item.allItemsOf(id) : items
 		for (var item in this.items) {
+			if (item.isLaser) this.longestLaserRange = max(this.longestLaserRange, item.maxRange)
 			if (item.isOffensive()) {
 				push(this.offensiveItems, item)
 				if (item.maxRange > this.longestOffensiveRange) this.longestOffensiveRange = item.maxRange
