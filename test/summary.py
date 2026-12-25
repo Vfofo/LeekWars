@@ -11,6 +11,7 @@ gen = sys.argv[1]
 chips = {v["template"]: v["name"] for v in json.load(open(f"{gen}/data/chips.json")).values()}
 weapons = {v["template"]: v["name"] for v in json.load(open(f"{gen}/data/weapons.json")).values()}
 DAMAGE = {101, 107, 108, 109, 110}  # life, nova, damage return, life damage, poison
+AI_LOG_TYPES = {1, 4, 9}  # debug lines, marks and text marks of the AI (ai/FightLog): not runtime logs
 wins = 0
 files = sys.argv[2:]
 estimate_totals = Counter()  # predicted vs real over all fights (Brain.ESTIMATE_LOG lines)
@@ -72,7 +73,7 @@ for path in files:
                         elif len(values) == 1:
                             max_values[words[i]] = max(max_values.get(words[i], 0), values[0])
                         i = j
-                else:
+                elif entry[1] not in AI_LOG_TYPES:
                     logs += 1
     estimate_totals.update(estimate)
     print(f"{path.split('/')[-1]}: winner {winner}, {d['duration']} turns, runtime logs {logs}")

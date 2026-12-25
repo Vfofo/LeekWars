@@ -16,12 +16,13 @@ A LeekScript v4 AI for [Leek Wars](https://leekwars.com), written from scratch (
 | `Laser` | Cells a laser hits an enemy from through the entities in between, and who else its beam hits (never an allied leek or turret; through our own bulb only to kill). |
 | `Bulb` | The turns my bulbs play (`BulbBrain`), the rules they follow (`BulbTurnRules`) and what a bulb I could summon would do (`BulbForecast`). |
 | `Boost` | What I cast on myself in a Tactic: stat buffs cast first (`BoostChoice`), shields, heals, max life and summon cast after the attacks (`SelfCast`). |
+| `FightLog` | What the AI shows of its choices: text logs (entities, items kept, best Tactics) and cell marks of the selected Tactic. `FightLog.ENABLED = false` turns it off. |
 | `Brain` | Turn flow: keep the item and enemy pairs allowed and possible, combine them without repetition, keep the combinations a route can fire, try their repetitions with my boosts, shields, heals and end cells, play the Tactic leading to the best situation. |
 
 ## Install in Leek Wars
 
 Create one AI per file in the same editor folder, named exactly like the file (each file includes what it uses, so every one compiles on its own)
-(`Main`, `Grid`, `Item`, `Fighter`, `Tactics`, `Threat`, `Route`, `Laser`, `Bulb`, `Boost`, `Brain`), LeekScript version 4, and give `Main` to the leek.
+(`Main`, `Grid`, `Item`, `Fighter`, `Tactics`, `Threat`, `Route`, `Laser`, `Bulb`, `Boost`, `FightLog`, `Brain`), LeekScript version 4, and give `Main` to the leek.
 
 ## Local testing
 
@@ -46,6 +47,17 @@ It compiles both AIs (`[]` = no error) and runs `fights` 1v1 fights (default 5) 
 (default `Expert`, also `Basic`), then prints each fight's winner, turns, life left, damage, operations and items used.
 Each seed gives a different random map with 30 to 80 obstacles, drawn by the generator like a real fight (it ignores any `map` field of the scenario). The leeks' levels, stats and equipment are in `test/1v1.json`. `test/Expert` is an Expert-style
 opponent written for these tests: the site's Expert bot is server-side and not public.
+
+## Reading a fight
+
+Each turn, `FightLog` marks the selected Tactic on the map until my next turn: path in light blue, each firing cell and its
+target in the same color (one color per target, shots numbered in order), ending cell in blue with `END`, and in green the
+cells where the enemies' predicted damage is the lowest among those I can end on. A cell has one color and one text: a shot wins
+over the ending cell, then the path, then green, and the text tells the rest (`1 END`, green text = also a least damage cell).
+After a kill I may end elsewhere: `END` moves there and the planned cell reads `PLANNED`.
+The text logs list the entities, the items kept on each enemy and on me, and the 5 best Tactics (selected one first): enemies' life
+lost, damage taken, life ratio, readiness and cooldowns. It costs about 8 000 operations and 1 300 characters per turn; it stops
+at 400 000 of the 500 000 characters the game allows per fight and farmer. Bulbs log nothing.
 
 ## Effect types handled
 

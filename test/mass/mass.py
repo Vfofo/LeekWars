@@ -184,6 +184,9 @@ def main():
 		works.append(work)
 		for f in os.listdir(f"{ROOT}/ai"):
 			shutil.copy(f"{ROOT}/ai/{f}", work)
+		p = f"{work}/FightLog"       # no log nor mark over thousands of fights
+		text = open(p).read().replace("static ENABLED = true", "static ENABLED = false")
+		open(p, "w").write(text)
 		if os.environ.get("ESTIMATE", "1") == "1":
 			p = f"{work}/Brain"
 			text = open(p).read().replace("static ESTIMATE_LOG = false", "static ESTIMATE_LOG = true")

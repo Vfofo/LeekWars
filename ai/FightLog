@@ -1,0 +1,342 @@
+/**
+ * FightLog: what the AI shows of its choices, to read a fight afterwards. No decision
+ * reads it; only its operations count in the limits of the planning (about 8 000 per turn).
+ *
+ * Text logs: the entities seen, the items kept for each enemy, the best Tactics compared.
+ * Marks for the selected Tactic, kept until my next turn: the path (light blue), each firing cell
+ * and its target (one color per target, shots numbered in order), the ending cell (blue, END) and
+ * the cells where the enemies are predicted to hurt me the least (green).
+ *
+ * The game keeps one color and one text per cell (the last ones). CellMark merges what a cell is:
+ * the color of a shot wins over the ending cell, then the path, then the least damage, and the text
+ * tells the rest ("1 END", and in green when it is also a cell of least damage).
+ *
+ * Costs (game's source): a mark is 164 operations + 1 per cell, a debug 100 + 1 per character.
+ */
+include("Grid")
+
+/** The Tactics one planning compared, filled by Brain. */
+class PlanningRecord {
+	static BEST_TURN_COUNT = 5
+	bestTurns = []               // the best Turns, best first
+	simulatedCount = 0
+	isCut = false                // stopped by the operations limit
+	possibleActions = []
+	ownItemsMask = 0             // bits (Item.index) of the items I may cast on myself
+
+	addTurn(turn) {
+		this.simulatedCount++
+		var bestTurns = this.bestTurns
+		var position = count(bestTurns)
+		if (position == PlanningRecord.BEST_TURN_COUNT) {
+			if (!turn.isBetterThan(bestTurns[position - 1])) return null
+			position--
+			bestTurns[position] = turn
+		} else push(bestTurns, turn)
+		while (position > 0 && turn.isBetterThan(bestTurns[position - 1])) {
+			bestTurns[position] = bestTurns[position - 1]
+			position--
+		}
+		bestTurns[position] = turn
+	}
+
+	addOwnItem(item) { this.ownItemsMask = this.ownItemsMask | (1 << item.index) }
+}
+
+/** Everything one marked cell is. */
+class CellMark {
+	cell
+	shotColor = -1               // color of the first shot fired from it or at it
+	shotNumbers = []
+	isOnPath = false
+	isEndingCell = false
+	isLeastDamage = false
+
+	constructor(cell) { this.cell = cell }
+
+	color() {
+		if (this.shotColor != -1) return this.shotColor
+		if (this.isEndingCell) return FightLog.ENDING_COLOR
+		return this.isOnPath ? FightLog.PATH_COLOR : FightLog.LEAST_DAMAGE_COLOR
+	}
+
+	/** Its text, "" for none. */
+	text() {
+		var text = join(this.shotNumbers, "+")
+		if (this.isEndingCell) return text == "" ? "END" : text + " END"
+		return text == "" && this.isOnPath && this.isLeastDamage ? "SAFE" : text
+	}
+}
+
+class FightLog {
+	static ENABLED = true                // false: no log, no mark, no operation spent on them
+	static PATH_COLOR = 0x87CEFA
+	static ENDING_COLOR = 0x0000FF
+	static LEAST_DAMAGE_COLOR = 0x00B000
+	static SHOT_COLORS = [0xFF8C00, 0xFF00FF, 0xFFFF00, 0xFF0000]    // one per target, then again
+	static TEXT_COLOR = 0xFFFFFF
+	static LEAST_DAMAGE_TEXT_COLOR = 0x40FF40
+	static SELECTED_TACTIC_COLOR = 0x3090FF
+	static STANDARD_COLOR = 0x909090
+	// The game shows 500 000 characters per fight and per farmer, all its leeks together: the rest is
+	// left to the errors. Sizes counted by the game: 20 + length per log, 8 + 5 per cell (+ text) per mark
+	static MAX_CHARACTERS = 400000
+	static CHARACTERS_PER_LOG = 20
+	static CHARACTERS_PER_MARK = 8
+	static CHARACTERS_PER_MARKED_CELL = 5
+	static ENTITY_TYPE_NAMES = [ENTITY_LEEK: "leek", ENTITY_BULB: "bulb", ENTITY_TURRET: "turret", ENTITY_CHEST: "chest", ENTITY_MOB: "mob", ENTITY_PLANT: "plant"]
+
+	me
+	outrightRatio                        // Brain.OUTRIGHT
+	charactersLeft = 0
+	itemNames = [:]                      // item id -> name
+	markByCell = [:]                     // cell -> CellMark, for this turn
+	colorByTargetCell = [:]              // cell shot at -> its color, for this turn
+
+	constructor(me, outrightRatio) {
+		this.me = me
+		this.outrightRatio = outrightRatio
+		if (FightLog.ENABLED) this.charactersLeft = FightLog.MAX_CHARACTERS / max(1, FightLog.leeksOfFarmer(getFarmerID(me.id)))
+	}
+
+	/** Leeks of `farmer` in the fight, on both sides (test fights): they share the characters. */
+	static leeksOfFarmer(farmer) {
+		var leekCount = 0
+		for (var entities in [getAliveAllies(), getAliveEnemies()]) {
+			for (var entityId in entities) if (!isSummon(entityId) && getFarmerID(entityId) == farmer) leekCount++
+		}
+		return leekCount
+	}
+
+	isOn() { return this.charactersLeft > 0 }
+
+	/** The record Brain fills during one planning, null when nothing is logged. */
+	newPlanningRecord() { return this.isOn() ? new PlanningRecord() : null }
+
+	write(message, color) {
+		this.charactersLeft -= FightLog.CHARACTERS_PER_LOG + length(message)
+		debugC(message, color)
+	}
+
+	// ---- Text logs ----
+
+	/** One line per entity: me, my allies, the enemies. */
+	logEntities(enemies) {
+		if (!this.isOn()) return null
+		var me = this.me
+		this.write("=== Turn " + getTurn() + " ===", FightLog.STANDARD_COLOR)
+		this.logEntity("Me", me.id, me.entityType, me.cell, me.life, me.totalLife, me.tp, me.mp)
+		for (var allyId in getAliveAllies()) {
+			if (allyId != me.id) this.logEntity("Ally", allyId, getType(allyId), getCell(allyId), getLife(allyId), getTotalLife(allyId), getTotalTP(allyId), getTotalMP(allyId))
+		}
+		for (var enemy in enemies) this.logEntity("Enemy", enemy.id, enemy.entityType, enemy.cell, enemy.life, enemy.totalLife, enemy.tp, enemy.mp)
+	}
+
+	logEntity(side, id, entityType, cell, life, totalLife, tp, mp) {
+		var typeName = mapContainsKey(FightLog.ENTITY_TYPE_NAMES, entityType) ? FightLog.ENTITY_TYPE_NAMES[entityType] : "entity"
+		this.write(join([side, " ", getName(id), " (", typeName, ") cell ", cell, ", life ", life, "/", totalLife, ", TP ", tp, ", MP ", mp], ""), FightLog.STANDARD_COLOR)
+	}
+
+	/** The items kept per enemy, mine, then the best Tactics, the `selectedTurn` first. */
+	logPlanning(record, enemies, selectedTurn) {
+		if (record == null) return null
+		this.logItemsKept(record, enemies)
+		this.write(join(["Tactics simulated: ", record.simulatedCount, record.isCut ? " (cut by the operations limit)" : ""], ""), FightLog.STANDARD_COLOR)
+		this.write("SELECTED " + this.describeTurn(selectedTurn, enemies), FightLog.SELECTED_TACTIC_COLOR)
+		var rank = 2
+		for (var turn in record.bestTurns) {
+			if (turn == selectedTurn || rank > PlanningRecord.BEST_TURN_COUNT) continue
+			this.write("#" + rank + " " + this.describeTurn(turn, enemies), FightLog.STANDARD_COLOR)
+			rank++
+		}
+	}
+
+	logItemsKept(record, enemies) {
+		var namesByEnemy = []
+		var masksByEnemy = []                // a laser or a gain per target can have several actions
+		for (var enemy in enemies) push(namesByEnemy, [])
+		fill(masksByEnemy, 0, count(enemies))
+		var ownNames = []
+		var areaMask = 0
+		for (var action in record.possibleActions) {
+			var itemBit = 1 << action.item.index
+			if (action.aimCellByFireCell != null) {
+				if ((areaMask & itemBit) == 0) push(ownNames, this.nameOf(action.item))
+				areaMask = areaMask | itemBit
+				continue
+			}
+			var enemyIndex = action.enemyIndex
+			if ((masksByEnemy[enemyIndex] & itemBit) != 0) continue
+			masksByEnemy[enemyIndex] = masksByEnemy[enemyIndex] | itemBit
+			push(namesByEnemy[enemyIndex], this.nameOf(action.item))
+		}
+		for (var enemyIndex = 0; enemyIndex < count(enemies); enemyIndex++) {
+			this.write("Items kept on " + getName(enemies[enemyIndex].id) + ": " + FightLog.listOf(namesByEnemy[enemyIndex]), FightLog.STANDARD_COLOR)
+		}
+		// The teleport and MP buffs are not in the mask: Brain tries them apart
+		var me = this.me
+		for (var item in me.items) {
+			if ((record.ownItemsMask & (1 << item.index)) != 0
+				|| ((item.isTeleport || item.isMpBuff()) && item.isReady() && item.cost <= me.tp)) push(ownNames, this.nameOf(item))
+		}
+		this.write("Items kept on me: " + FightLog.listOf(ownNames), FightLog.STANDARD_COLOR)
+	}
+
+	static listOf(names) { return count(names) == 0 ? "none" : join(names, ", ") }
+
+	nameOf(item) {
+		if (!mapContainsKey(this.itemNames, item.id)) this.itemNames[item.id] = item.isWeapon ? getWeaponName(item.id) : getChipName(item.id)
+		return this.itemNames[item.id]
+	}
+
+	/** One Tactic: what it casts and fires, where it ends, what it is predicted to do, its Situation. */
+	describeTurn(turn, enemies) {
+		var steps = []
+		for (var buff in turn.boostChoice.buffs) push(steps, this.nameOf(buff))
+		for (var actionUse in turn.actionSet.actionUses) {
+			var action = turn.actions[actionUse[0]]
+			push(steps, join([actionUse[1], "x ", this.nameOf(action.item), " on ", action.aimCellByFireCell != null ? "area" : getName(enemies[action.enemyIndex].id)], ""))
+		}
+		if (turn.jumpUsed == 1) push(steps, this.nameOf(this.me.jumpChip))
+		for (var item in turn.selfCast.items) push(steps, this.nameOf(item) + " on me")
+		// Life each enemy loses to my hits and to the poisons ticking on it
+		var lifeLosses = []
+		for (var enemyIndex = 0; enemyIndex < count(enemies); enemyIndex++) {
+			var lifeAfter = max(0, turn.attackResult.enemyLives[enemyIndex])
+			var life = enemies[enemyIndex].life
+			if (lifeAfter < life) push(lifeLosses, join([getName(enemies[enemyIndex].id), " -", round(life - lifeAfter), lifeAfter == 0 ? " (dead)" : ""], ""))
+		}
+		if (turn.attackResult.maxLifeRemoved > 0) push(lifeLosses, "max life -" + round(turn.attackResult.maxLifeRemoved))
+		var situation = turn.situation
+		return join([FightLog.listOf(steps), " | end ", turn.endCell, " | damage ", FightLog.listOf(lifeLosses), " | taken ", round(situation.lifeLost),
+			" | life ratio ", this.describeLifeRatio(situation.lifeRatio), " | readiness ", round(situation.readiness), " | cooldowns ", situation.cooldownTurns], "")
+	}
+
+	/** Brain adds or removes `outrightRatio` when someone dies: shown in words. */
+	describeLifeRatio(lifeRatio) {
+		var outrightRatio = this.outrightRatio
+		if (lifeRatio >= outrightRatio / 2) return "WIN"
+		if (lifeRatio <= -outrightRatio) return "I DIE"
+		if (lifeRatio <= -outrightRatio / 2) return "I MAY DIE, " + round((lifeRatio + outrightRatio) * 100) / 100
+		return "" + round(lifeRatio * 100) / 100
+	}
+
+	// ---- Marks ----
+
+	/**
+	 * Mark `turn` before it is played: `firingOrder` is what it fires (Brain.firingOrder), `lastWalk` the
+	 * RouteEntry of its walk from the last shot to the ending cell.
+	 */
+	markTurn(turn, firingOrder, lastWalk) {
+		if (!this.isOn()) return null
+		this.markByCell = [:]
+		this.colorByTargetCell = [:]
+		var cell = this.me.cell
+		var shotNumber = 0
+		for (var firing in firingOrder) {
+			var step = firing[0]
+			cell = this.addWalk(cell, step.jumpFromCell, step.jumpToCell, step.fireCell)
+			for (var uses in firing[1]) {
+				var targetCell = uses[4] == null ? uses[1].cell : uses[4][cell]
+				shotNumber++
+				var color = this.colorOfTarget(targetCell)
+				this.addShot(cell, color, shotNumber)
+				this.addShot(targetCell, color, shotNumber)
+			}
+		}
+		this.addWalk(cell, lastWalk.jumpFromCell, lastWalk.jumpToCell, turn.endCell)
+		this.markOf(turn.endCell).isEndingCell = true
+		this.addLeastDamageCells(turn.attackResult.answers)
+		this.draw(this.markByCell)
+	}
+
+	/** After the turn: when I stand elsewhere than planned (a kill, a blocked path), move the END mark. */
+	markRealEndingCell(plannedCell, realCell) {
+		if (plannedCell == realCell || !this.isOn()) return null
+		var plannedMark = this.markOf(plannedCell)
+		plannedMark.isEndingCell = false
+		plannedMark.isOnPath = true
+		var realMark = this.markOf(realCell)
+		realMark.isEndingCell = true
+		this.draw([plannedCell: plannedMark, realCell: realMark])
+		if (plannedMark.text() == "") this.drawText([plannedCell], "PLANNED", FightLog.TEXT_COLOR)    // over its END
+	}
+
+	markOf(cell) {
+		if (!mapContainsKey(this.markByCell, cell)) this.markByCell[cell] = new CellMark(cell)
+		return this.markByCell[cell]
+	}
+
+	/** Color of the shots at `targetCell`: the next free one the first time. */
+	colorOfTarget(targetCell) {
+		if (!mapContainsKey(this.colorByTargetCell, targetCell)) {
+			this.colorByTargetCell[targetCell] = FightLog.SHOT_COLORS[mapSize(this.colorByTargetCell) % count(FightLog.SHOT_COLORS)]
+		}
+		return this.colorByTargetCell[targetCell]
+	}
+
+	addShot(cell, color, shotNumber) {
+		var mark = this.markOf(cell)
+		if (mark.shotColor == -1) mark.shotColor = color
+		push(mark.shotNumbers, shotNumber)
+	}
+
+	/** Path from `fromCell` to `toCell`, with a jump on the way unless `jumpFromCell` is -1. Returns `toCell`. */
+	addWalk(fromCell, jumpFromCell, jumpToCell, toCell) {
+		if (jumpFromCell != -1) {
+			this.addPath(fromCell, jumpFromCell)
+			fromCell = jumpToCell
+			this.markOf(jumpToCell).isOnPath = true
+		}
+		this.addPath(fromCell, toCell)
+		return toCell
+	}
+
+	addPath(fromCell, toCell) {
+		if (fromCell == toCell) return null
+		var path = getPath(fromCell, toCell, [this.me.cell])      // I will have left my cell
+		if (path == null) return null
+		for (var cell in path) this.markOf(cell).isOnPath = true
+	}
+
+	/** The cells of the enemies' least damaging answers: every one I could still end on is known by then. */
+	addLeastDamageCells(answers) {
+		var leastDamage = -1
+		for (var answer in answers) {
+			var damage = answer.directDamage + answer.otherDamage
+			if (leastDamage == -1 || damage < leastDamage) leastDamage = damage
+		}
+		for (var answer in answers) {
+			if (answer.directDamage + answer.otherDamage > leastDamage) continue
+			for (var cell : var entry in answer.cellGroup.entryByCell) this.markOf(cell).isLeastDamage = true
+		}
+	}
+
+	/** One native call per color, and one per different text. */
+	draw(marks) {
+		var cellsByColor = [:]
+		var cellsByText = [:]
+		var cellsByLeastDamageText = [:]
+		for (var cell : var mark in marks) {
+			FightLog.addTo(cellsByColor, mark.color(), cell)
+			var text = mark.text()
+			if (text != "") FightLog.addTo(mark.isLeastDamage ? cellsByLeastDamageText : cellsByText, text, cell)
+		}
+		for (var color : var cells in cellsByColor) {
+			this.charactersLeft -= FightLog.CHARACTERS_PER_MARK + FightLog.CHARACTERS_PER_MARKED_CELL * count(cells)
+			mark(cells, color, 1)
+		}
+		for (var text : var cells in cellsByText) this.drawText(cells, text, FightLog.TEXT_COLOR)
+		for (var text : var cells in cellsByLeastDamageText) this.drawText(cells, text, FightLog.LEAST_DAMAGE_TEXT_COLOR)
+	}
+
+	drawText(cells, text, color) {
+		this.charactersLeft -= FightLog.CHARACTERS_PER_MARK + FightLog.CHARACTERS_PER_MARKED_CELL * count(cells) + length(text)
+		markText(cells, text, color, 1)
+	}
+
+	static addTo(cellsByKey, key, cell) {
+		if (!mapContainsKey(cellsByKey, key)) cellsByKey[key] = []
+		push(cellsByKey[key], cell)
+	}
+}

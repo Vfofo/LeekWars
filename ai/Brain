@@ -43,6 +43,7 @@ include("Route")
 include("Laser")
 include("Bulb")
 include("Boost")
+include("FightLog")
 
 /** An item that can be fired on an enemy this turn, from the cells of its fire-cell group. */
 class Action {
@@ -299,6 +300,9 @@ class Brain {
 	quietTurns = 0                       // my turns in a row that started with no life lost since the previous one
 	isStandoff = false
 
+	fightLog                             // FightLog: text logs and cell marks
+	planningRecord = null                // its record of the current planning, null when nothing is logged
+
 	// Self care of the current planning (see planBestTurn)
 	currentBoost                     // BoostChoice being planned: my stats are raised by it
 	cellGroupsByRoute                // route key -> EndCellGroups when my actions leave every enemy alive, unmoved, with its MP and weapons
@@ -310,6 +314,7 @@ class Brain {
 	constructor() {
 		Grid.init()
 		this.me = new Me(getEntity())
+		this.fightLog = new FightLog(this.me, Brain.OUTRIGHT)
 		this.fighterById = BulbBrain.fighterById
 		this.ownedScalingMask = (1 << Stat.AGILITY) | (1 << Stat.TP) | (1 << Stat.DAMAGE_RETURN)
 		for (var item in this.me.items) {
@@ -324,6 +329,7 @@ class Brain {
 		this.updateThreatCalibration()
 		this.refreshFightState()
 		if (count(this.enemies) == 0) return null
+		this.fightLog.logEntities(this.enemies)
 		this.updateStandoff()
 		this.castResurrectionIfPossible()
 		var isCleansed = this.castCleansingIfWorthIt()
@@ -332,6 +338,7 @@ class Brain {
 		this.castTpBuffsPayingForThemselves()
 		var turn = this.planBestTurn()
 		if (this.castMpBuffIfWorthIt(turn)) turn = this.planBestTurn()
+		this.fightLog.logPlanning(this.planningRecord, this.enemies, turn)
 		this.executeTurn(turn)
 	}
 
@@ -459,6 +466,7 @@ class Brain {
 		this.cellGroupsByRoute = [:]
 		this.offencePerTurn = [:]
 		this.currentBoost = null
+		this.planningRecord = this.fightLog.newPlanningRecord()
 		var jumpChip = me.jumpChip != null && me.jumpChip.isReady() && me.jumpChip.cost <= me.tp ? me.jumpChip : null
 		this.route = new Route(me.cell, me.mp, jumpChip)
 		this.collectPossibleActions(jumpChip)
@@ -475,6 +483,10 @@ class Brain {
 			// Past the limit, keep the best turn found (no turn lost to too many operations)
 			if (bestTurn != null && getOperations() > operationsLimit) break
 			bestTurn = this.bestTurnWithBoost(boostChoice, combinations, jumpChip, bestTurn, operationsLimit)
+		}
+		if (this.planningRecord != null) {
+			this.planningRecord.possibleActions = this.possibleActions
+			this.planningRecord.isCut = getOperations() > operationsLimit
 		}
 		return bestTurn
 	}
@@ -618,6 +630,7 @@ class Brain {
 					this.dropUselessSelfCasts(bestHere)
 					this.dropUselessSelfCasts(turn)
 				}
+				if (this.planningRecord != null) this.planningRecord.addTurn(turn)
 				if (turn.isBetterThan(bestHere)) bestHere = turn
 			}
 		}
@@ -641,6 +654,7 @@ class Brain {
 			if (buff.isFiredAtEnemy || !buff.isReady() || buff.cost > me.tp || (buff.buffedStatMask & this.ownedScalingMask) == 0
 				|| mapContainsKey(me.activeItemIds, buff.id) || !buff.canHit(me.cell, me.cell)) continue
 			push(candidates, buff)
+			if (this.planningRecord != null) this.planningRecord.addOwnItem(buff)
 		}
 		var choices = [new BoostChoice([], me)]
 		var lastIndexes = [-1]           // per choice: index of its last buff in candidates
@@ -682,6 +696,7 @@ class Brain {
 		for (var item in me.summonItems) {
 			if (this.canSummon && item.isReady() && item.cost <= tp && BulbForecast.isKnown(item.summonTemplate)) push(single, SelfCast.of(item, me))
 		}
+		if (this.planningRecord != null) for (var cast in single) this.planningRecord.addOwnItem(cast.items[0])
 		var first = new SelfCast()
 		if (boostChoice.ownCast != null) first = first.plus(boostChoice.ownCast)
 		var casts = [first]
@@ -1734,6 +1749,7 @@ class Brain {
 			// planBestTurn() replaces the plan state `turn` refers to: keep it to restore it
 			var route = this.route
 			var myReachOnEnemy = this.myReachOnEnemy
+			var planningRecord = this.planningRecord
 			me.mp = mp + mpGained
 			me.tp = tp - item.cost
 			var buffedTurn = this.planBestTurn()
@@ -1745,6 +1761,7 @@ class Brain {
 			}
 			this.route = route
 			this.myReachOnEnemy = myReachOnEnemy
+			this.planningRecord = planningRecord
 		}
 		return false
 	}
@@ -1990,13 +2007,15 @@ class Brain {
 	executeTurn(turn) {
 		var me = this.me
 		var route = this.route
+		var groupMask = turn.actionSet.fireCellGroupMask
+		var lastWalk = route.cellsReachableAfter(groupMask, turn.jumpUsed)[turn.endCell]
+		var firingOrder = this.firingOrder(turn)
+		this.fightLog.markTurn(turn, firingOrder, lastWalk)
 		// The buffs of the Tactic first: they raise everything after them
 		for (var buff in turn.boostChoice.buffs) me.useItemOn(buff, me.id)
 		if (turn.maxLifeFirst) for (var item in turn.selfCast.items) if (item.raisesMaxLife()) me.useItemOn(item, me.id)
-		var groupMask = turn.actionSet.fireCellGroupMask
-		var lastWalk = route.cellsReachableAfter(groupMask, turn.jumpUsed)[turn.endCell]
 		var estimateBefore = Brain.ESTIMATE_LOG ? this.estimateSnapshot() : null
-		for (var firing in this.firingOrder(turn)) {
+		for (var firing in firingOrder) {
 			var step = firing[0]
 			this.walkThenJump(step.jumpFromCell, step.jumpToCell)
 			me.moveTo(step.fireCell)
@@ -2032,6 +2051,7 @@ class Brain {
 		if (summonItem != null && me.tp >= summonItem.cost && this.hasEnemyAlive()) {
 			this.castSummon(summonItem)
 		}
+		this.fightLog.markRealEndingCell(turn.endCell, me.cell)
 		this.equipNextTurnWeapon(me.cell)
 		this.lifeAtEndOfLastTurn = getLife(me.id)
 		this.damagePredictedAtEndOfLastTurn = this.incomingDamageAt(me.cell) * turn.situation.shieldedShare / this.threatCalibration
