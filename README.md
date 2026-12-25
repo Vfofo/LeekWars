@@ -13,7 +13,7 @@ A LeekScript v4 AI for [Leek Wars](https://leekwars.com), written from scratch (
 | `Tactics` | Best TP split over a set of items on one target (`Combo`), for me and for the enemies. |
 | `Threat` | What one enemy can deal me next turn depending on the cell I end on. |
 | `Route` | Fewest MP to fire a set of actions in any order, walking and jumping (subset dynamic programming over fire-cell groups). |
-| `Laser` | Cells a laser hits an enemy from through the entities in between, and who else its beam hits (never an allied leek or turret). |
+| `Laser` | Cells a laser hits an enemy from through the entities in between, and who else its beam hits (never an allied leek or turret; through our own bulb only to kill). |
 | `Bulb` | The turns my bulbs play (`BulbBrain`), the rules they follow (`BulbTurnRules`) and what a bulb I could summon would do (`BulbForecast`). |
 | `Boost` | What I cast on myself in a Tactic: stat buffs cast first (`BoostChoice`), shields, heals, max life and summon cast after the attacks (`SelfCast`). |
 | `Brain` | Turn flow: keep the item and enemy pairs allowed and possible, combine them without repetition, keep the combinations a route can fire, try their repetitions with my boosts, shields, heals and end cells, play the Tactic leading to the best situation. |

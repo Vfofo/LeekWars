@@ -7,9 +7,10 @@
  * line of sight but may be occupied: aiming at the cell at min range (Item.laserAimCell) works
  * as soon as nobody stands closer than the min range.
  *
- * V's rules: the beam may go through enemies and through the bulbs and plants of my team, but
- * never hits an allied leek or turret, in front of the enemy or behind it. The shot always
- * has an enemy as its target.
+ * V's rules: the shot always has an enemy as its target. The beam may go through other enemies,
+ * and hit the bulbs and plants of my team behind the target; it only goes through one of them
+ * when the Tactic kills the enemy leek aimed at (checked by Brain.simulateTurn). It never hits an
+ * allied leek or turret, in front of the enemy or behind it.
  */
 include("Item")
 
@@ -17,14 +18,16 @@ include("Item")
 class BeamEntity {
 	id
 	mayBeHit                 // false for my team's entities other than bulbs and plants
+	isMySummon               // bulb or plant of my team
 	bit                      // tells the entities apart in a mask of entities hit
 	life = -1                // -1: not read yet
 	relativeShield
 	absoluteShield
 
-	constructor(id, mayBeHit, bit) {
+	constructor(id, mayBeHit, isMySummon, bit) {
 		this.id = id
 		this.mayBeHit = mayBeHit
+		this.isMySummon = isMySummon
 		this.bit = bit
 	}
 
@@ -43,6 +46,7 @@ class BeamEntity {
 class LaserLines {
 	static DIRECTIONS = [[1, 0], [-1, 0], [0, 1], [0, -1]]   // the opposite of direction d is d ^ 1
 	static NO_ENTITY = 999
+	static CROSSES_MY_SUMMON = 1     // bit of the masks of entities hit: one of them is my summon, in front of the target
 
 	cellsByDirection = []            // cells from the enemy outward, up to an obstacle or an entity that must not be hit
 	entitiesByDirection = []         // [distance to the enemy, BeamEntity] of the entities on these cells
@@ -78,9 +82,10 @@ class LaserLines {
 
 	/**
 	 * Cells of `reachableCells` from which `laser` hits the enemy: cell -> mask of the other
-	 * entities hit (their BeamEntity.bit).
+	 * entities hit (their BeamEntity.bit), with CROSSES_MY_SUMMON when the beam goes through one of
+	 * my summons. These cells are left out unless `mayCrossMySummons`.
 	 */
-	fireCells(laser, reachableCells) {
+	fireCells(laser, reachableCells, mayCrossMySummons) {
 		var fireCells = [:]
 		var minRange = laser.minRange
 		var maxRange = laser.maxRange
@@ -97,11 +102,14 @@ class LaserLines {
 				var isBlocked = false
 				for (var entry in entitiesInFront) {
 					if (entry[0] >= distance) break
-					if (distance - entry[0] < minRange) {        // too close to me: no cell to aim at
+					var entity = entry[1]
+					// Too close to me (no cell to aim at), or my summon
+					if (distance - entry[0] < minRange || (entity.isMySummon && !mayCrossMySummons)) {
 						isBlocked = true
 						break
 					}
-					othersHit |= entry[1].bit
+					othersHit |= entity.bit
+					if (entity.isMySummon) othersHit |= LaserLines.CROSSES_MY_SUMMON
 				}
 				if (isBlocked) continue
 				for (var entry in entitiesBehind) {

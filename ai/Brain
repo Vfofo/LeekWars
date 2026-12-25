@@ -82,6 +82,7 @@ class Action {
 	aimCellByFireCell = null     // gain per target (Item.gainsPerTarget): fire cell -> cell to aim at, else null
 	nextUseValue         // what each further use adds (a non-stackable effect is replaced, not added)
 	otherEntitiesHit = 0         // laser: mask of the entities its beam hits besides the enemy (BeamEntity.bit)
+	crossesMySummon = false      // laser: its beam goes through one of my summons, only allowed to kill the enemy
 	lifeStolenFromOthers = null  // laser: number of uses -> life steal (wisdom) on these entities, null if none
 
 	constructor(item, enemyIndex, fireCellGroupIndex, outcome, vulnerabilityGain, tpRemoved, mpRemoved, landingCell, instantValue, lastingValue) {
@@ -123,6 +124,7 @@ class Action {
 	setOtherEntitiesHit(otherEntitiesHit, lifeStolenFromOthers) {
 		if (otherEntitiesHit == 0) return null
 		this.otherEntitiesHit = otherEntitiesHit
+		this.crossesMySummon = (otherEntitiesHit & LaserLines.CROSSES_MY_SUMMON) != 0
 		this.lifeStolenFromOthers = lifeStolenFromOthers
 		this.firstUseValue += lifeStolenFromOthers[1]
 		this.nextUseValue += lifeStolenFromOthers[1]
@@ -375,7 +377,7 @@ class Brain {
 		this.beamEntities = []
 		this.beamEntityByCell = [:]
 		var hasLaser = me.longestLaserRange > 0
-		if (hasLaser) for (var enemy in this.enemies) this.addBeamEntity(enemy.id, enemy.cell, true)
+		if (hasLaser) for (var enemy in this.enemies) this.addBeamEntity(enemy.id, enemy.cell, true, false)
 		this.alliedSummonCells = []
 		for (var allyId in getAliveAllies()) {
 			if (allyId == me.id) continue
@@ -383,7 +385,7 @@ class Brain {
 			var isAllySummoned = isSummon(allyId)
 			push(blockedCells, allyCell)
 			if (isAllySummoned) push(this.alliedSummonCells, allyCell)
-			if (hasLaser) this.addBeamEntity(allyId, allyCell, isAllySummoned)
+			if (hasLaser) this.addBeamEntity(allyId, allyCell, isAllySummoned, isAllySummoned)
 		}
 		this.canSummon = count(this.alliedSummonCells) < SUMMON_LIMIT
 		this.forecastByItem = [:]
@@ -398,8 +400,8 @@ class Brain {
 	}
 
 	/** Register an entity my lasers may meet (`mayBeHit` false: no shot whose beam hits it). */
-	addBeamEntity(entityId, cell, mayBeHit) {
-		var beamEntity = new BeamEntity(entityId, mayBeHit, 1 << count(this.beamEntities))
+	addBeamEntity(entityId, cell, mayBeHit, isMySummon) {
+		var beamEntity = new BeamEntity(entityId, mayBeHit, isMySummon, 2 << count(this.beamEntities))   // bit 1: CROSSES_MY_SUMMON
 		push(this.beamEntities, beamEntity)
 		this.beamEntityByCell[cell] = beamEntity
 	}
@@ -600,6 +602,7 @@ class Brain {
 				}
 				if (dominated) continue
 				var turn = this.simulateTurn(actionSet, actions, jumpUsed, endCells, tp - tpSpent, selfCasts)
+				if (turn == null) continue
 				var unpaidSwaps = this.unpaidWeaponSwaps(turn)
 				if (unpaidSwaps > 0 && tpSpent + unpaidSwaps + turn.selfCast.tpCost > tp) {
 					// Again with the TP really left; dropped if it still cannot pay for every swap
@@ -790,10 +793,11 @@ class Brain {
 				if (instantGains + lastingGains <= 0 && !item.isDisplacement) continue
 				// Fire cells; a displacement item gets one action per landing cell of the enemy
 				var fireCellsByLanding = [:]     // landing cell (-1: no displacement) -> map cell -> mask of the other entities hit (laser)
+				var crossingFireCells = [:]      // the same, cells from which a laser goes through one of my summons
 				var candidateCells = reachableCells
 				if (item.isLaser) {
 					if (laserLines == null) laserLines = new LaserLines(enemy.cell, me.longestLaserRange, this.beamEntityByCell)
-					candidateCells = laserLines.fireCells(item, reachableCells)
+					candidateCells = laserLines.fireCells(item, reachableCells, !enemy.isSummoned && outcome.directDamage + outcome.lifeDamage > 0)
 				}
 				for (var cell : var othersHit in candidateCells) {
 					if (!item.isLaser) {
@@ -802,6 +806,9 @@ class Brain {
 							if (!mapContainsKey(hasLineOfSightFrom, cell)) hasLineOfSightFrom[cell] = lineOfSight(cell, enemy.cell)
 							if (!hasLineOfSightFrom[cell]) continue
 						}
+					} else if ((othersHit & LaserLines.CROSSES_MY_SUMMON) != 0) {
+						crossingFireCells[cell] = othersHit
+						continue
 					}
 					var landing = item.isDisplacement && !enemy.isImmovable ? item.landingCell(cell, enemy.cell) : -1
 					if (landing == enemy.cell) landing = -1
@@ -830,15 +837,21 @@ class Brain {
 						displacementValue = max(item.attractsTarget ? 1 : 0, bestThreatCut * this.threatCalibration)
 					}
 				}
+				// A shot through my summon has to kill the enemy: where it would land does not matter
+				if (!mapIsEmpty(crossingFireCells)) {
+					if (!mapContainsKey(fireCellsByLanding, -1)) fireCellsByLanding[-1] = [:]
+					for (var cell : var othersHit in crossingFireCells) fireCellsByLanding[-1][cell] = othersHit
+				}
 				var isVulnerability = vulnerabilityGain[0] > 0 || vulnerabilityGain[1] > 0
 				var dealsHit = outcome.directDamage + outcome.lifeDamage > 0
 				// Liberation on an enemy only in a set that also deals it direct or life damage (V)
 				var needsHitOnEnemy = isDebuffOnEnemy
-				// A laser gets one action per group of other entities hit, when it steals life from them
-				var stealsLifeFromOthers = item.isLaser && item.damage > 0 && me.wisdom > 0
+				// A laser gets one action per group of other entities hit when it steals life from them,
+				// otherwise only the shots through my summons are apart
+				var separatingBits = item.damage > 0 && me.wisdom > 0 ? -1 : LaserLines.CROSSES_MY_SUMMON
 				for (var landing : var landingFireCells in fireCellsByLanding) {
 					if (landing == -1 && instantGains + lastingGains <= 0) continue
-					var fireCellsByOthersHit = stealsLifeFromOthers ? Brain.groupByValue(landingFireCells) : [0: landingFireCells]
+					var fireCellsByOthersHit = item.isLaser ? Brain.groupByBits(landingFireCells, separatingBits) : [0: landingFireCells]
 					for (var othersHit : var fireCells in fireCellsByOthersHit) {
 						var groupIndex = route.addFireCellGroup(fireCells, enemyIndex, landing != -1, isVulnerability)
 						if (dealsHit) this.hitGroupMaskByEnemy[enemyIndex] = this.hitGroupMaskByEnemy[enemyIndex] | (1 << groupIndex)
@@ -859,12 +872,13 @@ class Brain {
 		this.collectPerTargetActions(reachableCells)
 	}
 
-	/** The keys of `map` grouped by value: value -> key -> value. */
-	static groupByValue(map) {
+	/** The keys of `map` grouped by the `bits` of their value: these bits -> key -> value. */
+	static groupByBits(map, bits) {
 		var groups = [:]
 		for (var key : var value in map) {
-			if (!mapContainsKey(groups, value)) groups[value] = [:]
-			groups[value][key] = value
+			var group = value & bits
+			if (!mapContainsKey(groups, group)) groups[group] = [:]
+			groups[group][key] = value
 		}
 		return groups
 	}
@@ -1091,6 +1105,8 @@ class Brain {
 	 * Vulnerability actions are fired first (executeTurn does it when it can): each lowers the
 	 * enemy's shields for the hits after it, its own first hit included only for a later use.
 	 * Nova damage is capped by the enemy's max life - life at the moment of its hit.
+	 *
+	 * Returns null when a laser goes through one of my summons and its target survives (poison tick included).
 	 */
 	simulateTurn(actionSet, actions, jumpUsed, endCells, tpLeft, selfCasts) {
 		var me = this.me
@@ -1132,6 +1148,7 @@ class Brain {
 		var mySelfVulnerability = 0
 		var mySelfAbsoluteShield = 0     // shields my items give me
 		var mySelfRelativeShield = 0
+		var enemiesToKill = []           // indexes of the enemies a laser hits through one of my summons
 		var myStolenLife = 0             // steal life effects and raw heals on me
 		// Vulnerability actions first (pass 0), then the others (pass 1)
 		for (var pass = 0; pass < 2; pass++) {
@@ -1188,7 +1205,10 @@ class Brain {
 					mySelfAbsoluteShield += effectUses * action.selfAbsoluteShield
 					mySelfRelativeShield += effectUses * action.selfRelativeShield
 				}
-				if (action.otherEntitiesHit != 0) myStolenLife += action.lifeStolenFromOthers[uses]
+				if (action.otherEntitiesHit != 0) {
+					myStolenLife += action.lifeStolenFromOthers[uses]
+					if (action.crossesMySummon) push(enemiesToKill, enemyIndex)
+				}
 				if (action.hasStatRemoval) {
 					if (!anyStatRemoved) {
 						fill(strengthRemoved, 0, enemyCount)
@@ -1254,6 +1274,8 @@ class Brain {
 				result.mainTargetIndex = enemyIndex
 			}
 		}
+		// V's rule: a laser goes through one of my summons only in a Tactic that kills its target
+		for (var enemyIndex in enemiesToKill) if (enemyLifeAfter[enemyIndex] > 0) return null
 		// Erosion of the poison ticking at the start of their turn
 		for (var enemyIndex = 0; enemyIndex < enemyCount; enemyIndex++) {
 			enemyTotalLifeAfter[enemyIndex] -= (enemies[enemyIndex].life - directDealt[enemyIndex] - lifeDamageDealt[enemyIndex]
