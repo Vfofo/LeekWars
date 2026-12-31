@@ -25,6 +25,7 @@ class Grid {
 	static MP_COST = []              // MP_COST[cell] = MP needed to reach it (valid when visited)
 	static currentVisitStamp = 0
 	static currentBlockStamp = 0
+	static blockedCells = []         // cells given to the last setBlockedCells() call
 
 	static init() {
 		// Arrays only grow through push/fill: writing past the end is an
@@ -147,6 +148,7 @@ class Grid {
 
 	/** Mark the cells occupied by entities as not walkable for the next searches. */
 	static setBlockedCells(cells) {
+		Grid.blockedCells = cells
 		var blockStamp = ++Grid.currentBlockStamp
 		for (var cell in cells) Grid.BLOCKED_STAMP[cell] = blockStamp
 	}
