@@ -313,6 +313,7 @@ class Brain {
 
 	constructor() {
 		Grid.init()
+		CellSet.init()
 		this.me = new Me(getEntity())
 		this.fightLog = new FightLog(this.me, Brain.OUTRIGHT)
 		this.fighterById = BulbBrain.fighterById

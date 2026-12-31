@@ -8,10 +8,11 @@ A LeekScript v4 AI for [Leek Wars](https://leekwars.com), written from scratch (
 |---|---|
 | `Main` | Entry point. Builds one `Brain` on the first turn (kept in a global) and plays each turn. |
 | `Grid` | Static map cache: coordinates, walkable neighbours, recoded distance / launch-type checks, reachable cells, free cells within a jump range. |
+| `CellSet` | Sets of cells as bit arrays (one bit per cell in a `big_integer`): cells reachable within some MP, launch zone of an item around a cell (kept for the whole fight). |
 | `Item` | `Item` base class, `Weapon` and `Chip`: costs, ranges and effects read once by one generic reader (one method per effect type), one generic `evaluateUse()` for what a use does; recoded "can I hit from this cell". |
 | `Fighter` | `Fighter` (per-turn snapshot of any entity: stats, items) and `Me` (using items, moving, jumping). |
 | `Tactics` | Best TP split over a set of items on one target (`Combo`), for me and for the enemies. |
-| `Threat` | What one enemy can deal me next turn depending on the cell I end on. |
+| `Threat` | What one enemy can deal me next turn depending on the cell I end on (its reachable cells and its items' launch zones are `CellSet`s). |
 | `Route` | Fewest MP to fire a set of actions in any order, walking and jumping (subset dynamic programming over fire-cell groups). |
 | `Laser` | Cells a laser hits an enemy from through the entities in between, and who else its beam hits (never an allied leek or turret; through our own bulb only to kill). |
 | `Bulb` | The turns my bulbs play (`BulbBrain`), the rules they follow (`BulbTurnRules`) and what a bulb I could summon would do (`BulbForecast`). |
@@ -22,7 +23,7 @@ A LeekScript v4 AI for [Leek Wars](https://leekwars.com), written from scratch (
 ## Install in Leek Wars
 
 Create one AI per file in the same editor folder, named exactly like the file (each file includes what it uses, so every one compiles on its own)
-(`Main`, `Grid`, `Item`, `Fighter`, `Tactics`, `Threat`, `Route`, `Laser`, `Bulb`, `Boost`, `FightLog`, `Brain`), LeekScript version 4, and give `Main` to the leek.
+(`Main`, `Grid`, `CellSet`, `Item`, `Fighter`, `Tactics`, `Threat`, `Route`, `Laser`, `Bulb`, `Boost`, `FightLog`, `Brain`), LeekScript version 4, and give `Main` to the leek.
 
 ## Local testing
 

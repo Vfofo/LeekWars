@@ -4,6 +4,7 @@
  * "Main" to the leek. LeekScript version: 4.
  */
 include("Grid")
+include("CellSet")
 include("Item")
 include("Fighter")
 include("Tactics")

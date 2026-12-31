@@ -10,13 +10,14 @@
  * MP and fewer TP is kept, and the worse of the two for me is the answer.
  */
 include("Grid")
+include("CellSet")
 include("Tactics")
 class Threat {
 	enemy
 	me
 	rankedItems              // its ready offensive items ranked against me
 	allItemsMask = 0         // bit mask of all of them
-	enemyReachableCells      // cells it can reach next turn
+	big_integer enemyReachableCells = 0L     // CellSet of the cells it can reach next turn
 	entitiesIgnoredByLineOfSight  // the enemy itself
 	comboByMyCell = [:]      // my cell -> Combo
 	comboByItemMask = [:]    // mask of the items that can hit -> Combo
@@ -38,7 +39,7 @@ class Threat {
 			this.rankedItems = chipsOnly
 		}
 		for (var item in this.rankedItems) this.allItemsMask = this.allItemsMask | (1 << item.index)
-		this.enemyReachableCells = Grid.cellsReachableWithin(enemyCell, enemyMp)
+		this.enemyReachableCells = CellSet.reachableWithin(enemyCell, enemyMp)
 		this.entitiesIgnoredByLineOfSight = [enemy.id]
 		if (considerMpBuff) {
 			var bestMpBuff = null
@@ -63,32 +64,39 @@ class Threat {
 		return combo
 	}
 
-	comboWithoutMpBuffAt(myCell) {
+	/**
+	 * Mask of the ranked items the enemy can hit `myCell` with next turn: an item can when its
+	 * launch zone around my cell and the cells the enemy reaches share a cell in line of sight.
+	 */
+	usableItemsMaskAgainst(myCell) {
 		var enemy = this.enemy
+		if (this.allItemsMask == 0 || Grid.distance(myCell, this.enemyCell) > this.enemyMp + enemy.longestOffensiveRange) return 0
 		var usableItemsMask = 0
-		if (this.allItemsMask != 0 && Grid.distance(myCell, this.enemyCell) <= this.enemyMp + enemy.longestOffensiveRange) {
-			var longestRange = enemy.longestOffensiveRange
-			for (var fromCell in this.enemyReachableCells) {
-				if (Grid.distance(fromCell, myCell) > longestRange) continue
-				var lineOfSightState = -1      // -1 unknown, 0 blocked, 1 clear: computed once per origin cell
-				for (var item in this.rankedItems) {
-					var itemBit = 1 << item.index
-					if ((usableItemsMask & itemBit) != 0 || !item.isInRangeAndShape(fromCell, myCell)) continue
-					if (item.needsLineOfSight) {
-						if (lineOfSightState == -1) {
-							lineOfSightState = lineOfSight(fromCell, myCell, this.entitiesIgnoredByLineOfSight) ? 1 : 0
-						}
-						if (lineOfSightState == 0) continue
-					}
-					usableItemsMask = usableItemsMask | itemBit
+		var hasLineOfSightFromBit = [:]     // shared by the items
+		for (var item in this.rankedItems) {
+			big_integer candidateCells = this.enemyReachableCells & CellSet.launchZone(myCell, item.minRange, item.maxRange, item.launchType)
+			var bit = trailingZeros(candidateCells)     // -1: no cell left
+			while (bit >= 0) {
+				if (item.needsLineOfSight && !mapContainsKey(hasLineOfSightFromBit, bit)) {
+					hasLineOfSightFromBit[bit] = lineOfSight(CellSet.CELL_BY_BIT[bit], myCell, this.entitiesIgnoredByLineOfSight)
 				}
-				if (usableItemsMask == this.allItemsMask) break
+				if (!item.needsLineOfSight || hasLineOfSightFromBit[bit]) {
+					usableItemsMask = usableItemsMask | (1 << item.index)
+					break
+				}
+				candidateCells = setBit(candidateCells, bit, 0)
+				bit = trailingZeros(candidateCells)
 			}
 		}
+		return usableItemsMask
+	}
+
+	comboWithoutMpBuffAt(myCell) {
+		var usableItemsMask = this.usableItemsMaskAgainst(myCell)
 		var combo
 		if (mapContainsKey(this.comboByItemMask, usableItemsMask)) combo = this.comboByItemMask[usableItemsMask]
 		else {
-			combo = Tactics.bestCombo(Tactics.itemsInMask(this.rankedItems, usableItemsMask), enemy, this.me, this.enemyTp)
+			combo = Tactics.bestCombo(Tactics.itemsInMask(this.rankedItems, usableItemsMask), this.enemy, this.me, this.enemyTp)
 			this.comboByItemMask[usableItemsMask] = combo
 		}
 		return combo
