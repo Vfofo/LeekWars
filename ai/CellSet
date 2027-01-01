@@ -78,12 +78,26 @@ class CellSet {
 		return CellSet.freeCells
 	}
 
-	/** Same cells as Grid.cellsReachableWithin (`fromCell` included even if blocked), without their MP cost. */
-	static big_integer reachableWithin(fromCell, movementPoints) {
+	/**
+	 * Same cells as Grid.cellsReachableWithin (`fromCell` included even if blocked), without their
+	 * MP cost. `leftCell`: a blocked cell its entity will have left, -1 for none.
+	 */
+	static big_integer reachableWithin(fromCell, movementPoints, leftCell) {
 		big_integer reachableCells = CellSet.single(fromCell)
 		big_integer allowedCells = CellSet.currentFreeCells() | reachableCells
+		if (leftCell != -1) allowedCells = setBit(allowedCells, CellSet.BIT_BY_CELL[leftCell])
 		for (var step = 0; step < movementPoints; step++) reachableCells = CellSet.spread(reachableCells, allowedCells)
 		return reachableCells
+	}
+
+	/** The cells of a set, as a map cell -> true. */
+	static toMap(big_integer cells) {
+		var map = [:]
+		for (var bit = trailingZeros(cells); bit >= 0; bit = trailingZeros(cells)) {
+			map[CellSet.CELL_BY_BIT[bit]] = true
+			cells = setBit(cells, bit, 0)
+		}
+		return map
 	}
 
 	/** Cells at most `radius` away from `cell`, obstacles included. */

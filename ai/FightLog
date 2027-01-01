@@ -195,7 +195,7 @@ class FightLog {
 		for (var buff in turn.boostChoice.buffs) push(steps, this.nameOf(buff))
 		for (var actionUse in turn.actionSet.actionUses) {
 			var action = turn.actions[actionUse[0]]
-			push(steps, join([actionUse[1], "x ", this.nameOf(action.item), " on ", action.aimCellByFireCell != null ? "area" : getName(enemies[action.enemyIndex].id)], ""))
+			push(steps, join([actionUse[1], "x ", this.nameOf(action.item), " on ", FightLog.targetName(action, enemies), action.isMove ? " to cell " + action.placement.landingCell : ""], ""))
 		}
 		if (turn.jumpUsed == 1) push(steps, this.nameOf(this.me.jumpChip))
 		for (var item in turn.selfCast.items) push(steps, this.nameOf(item) + " on me")
@@ -210,6 +210,11 @@ class FightLog {
 		var situation = turn.situation
 		return join([FightLog.listOf(steps), " | end ", turn.endCell, " | damage ", FightLog.listOf(lifeLosses), " | taken ", round(situation.lifeLost),
 			" | life ratio ", this.describeLifeRatio(situation.lifeRatio), " | readiness ", round(situation.readiness), " | cooldowns ", situation.cooldownTurns], "")
+	}
+
+	static targetName(action, enemies) {
+		if (action.isMove) return getName(action.placement.entityId)
+		return action.aimCellByFireCell != null ? "area" : getName(enemies[action.enemyIndex].id)
 	}
 
 	/** Brain adds or removes `outrightRatio` when someone dies: shown in words. */
@@ -237,7 +242,8 @@ class FightLog {
 			var step = firing[0]
 			cell = this.addWalk(cell, step.jumpFromCell, step.jumpToCell, step.fireCell)
 			for (var uses in firing[1]) {
-				var targetCell = uses[4] == null ? uses[1].cell : uses[4][cell]
+				var action = uses[0]
+				var targetCell = action.aimCellByFireCell == null ? action.targetCell : action.aimCellByFireCell[cell]
 				shotNumber++
 				var color = this.colorOfTarget(targetCell)
 				this.addShot(cell, color, shotNumber)

@@ -28,6 +28,8 @@
  *   2. their combinations without repetition that one route can fire in some order, with my MP
  *      and the jump chip: "move, attack, move, attack, jump" is one route among others. One that
  *      no route can fire is never extended: combineActions, Route
+ *      A grapple or a boxing glove can go first (Placement): the best moves of each enemy leek, or of a
+ *      bulb that prevents an attack on one, are combined with the attacks possible after them
  *   3. the repetitions my TP allows, best first: addRepetitions. A set is skipped when one
  *      already simulated costs no more TP and leaves at least as many MP (it was worth more)
  *   4. my buffs cast first (BoostChoice), shields, heals and summon cast after (SelfCast; max life
@@ -38,6 +40,7 @@
 include("Grid")
 include("Fighter")
 include("Tactics")
+include("Placement")
 include("Threat")
 include("Route")
 include("Laser")
@@ -78,18 +81,21 @@ class Action {
 	tpRemoved            // TP it takes from the enemy (after my magic)
 	mpRemoved            // MP it takes from the enemy for its next turn
 	landingCell          // displacement: where the enemy ends up (fired from this action's fire cells), else -1
+	targetCell           // where its enemy stands when it is fired
+	placement = null     // the Placement it is the move of, or that it needs fired before it
+	isMove = false       // it is the move of `placement`
 	firstUseValue        // upper bound of what the first use is worth: damage, prevented damage, my life change
 	displacementValue = 0        // ranking value of its landing cell
-	aimCellByFireCell = null     // gain per target (Item.gainsPerTarget): fire cell -> cell to aim at, else null
+	aimCellByFireCell = null     // no effect on its enemy (gain per target, move of a bulb of mine): fire cell -> cell to aim at, else null
 	nextUseValue         // what each further use adds (a non-stackable effect is replaced, not added)
 	otherEntitiesHit = 0         // laser: mask of the entities its beam hits besides the enemy (BeamEntity.bit)
 	crossesMySummon = false      // laser: its beam goes through one of my summons, only allowed to kill the enemy
 	lifeStolenFromOthers = null  // laser: number of uses -> life steal (wisdom) on these entities, null if none
 
-	constructor(item, enemyIndex, fireCellGroupIndex, outcome, vulnerabilityGain, tpRemoved, mpRemoved, landingCell, instantValue, lastingValue) {
+	/** Its fire cells and target cell come after: see firedFrom(). */
+	constructor(item, enemyIndex, outcome, vulnerabilityGain, tpRemoved, mpRemoved, effectsReducedShare, instantValue, lastingValue) {
 		this.item = item
 		this.enemyIndex = enemyIndex
-		this.fireCellGroupIndex = fireCellGroupIndex
 		this.rawDirectDamage = outcome.rawDirectDamage
 		this.directDamage = outcome.directDamage
 		this.rawLifeDamage = outcome.rawLifeDamage
@@ -116,10 +122,43 @@ class Action {
 		this.hasVulnerability = vulnerabilityGain[0] > 0 || vulnerabilityGain[1] > 0
 		this.tpRemoved = tpRemoved
 		this.mpRemoved = mpRemoved
-		this.landingCell = landingCell
+		if (effectsReducedShare > 0) {
+			this.hasSpecialEffects = true
+			this.effectsReducedShare = effectsReducedShare
+		}
 		this.firstUseValue = instantValue + lastingValue
 		this.nextUseValue = item.isStackable ? this.firstUseValue : instantValue
 	}
+
+	/** A copy of this action fired from the Route group `fireCellGroupIndex` on its enemy standing on `targetCell`. */
+	firedFrom(fireCellGroupIndex, targetCell, landingCell, placement) {
+		var action = clone(this)
+		action.fireCellGroupIndex = fireCellGroupIndex
+		action.targetCell = targetCell
+		action.landingCell = landingCell
+		action.placement = placement
+		return action
+	}
+
+	addDisplacementValue(value) {
+		this.displacementValue = value
+		this.firstUseValue += value
+		if (this.item.isStackable) this.nextUseValue += value
+	}
+
+	/** Make it the move of its placement: one use. */
+	setMove() {
+		this.isMove = true
+		this.nextUseValue = 0
+	}
+
+	/** Whether it is an attack that its placement made possible. */
+	isAfterMove() { return this.placement != null && !this.isMove }
+
+	dealsHit() { return this.directDamage + this.lifeDamage > 0 }
+
+	/** V's rule: a liberation on an enemy only in a set that also deals it direct or life damage. */
+	needsHitOnEnemy() { return this.item.debuffPercent > 0 && this.item.canTargetEnemies }
 
 	/** Life steal of a laser on the other entities its beam hits, see Brain.lifeStolenFromOthers. */
 	setOtherEntitiesHit(otherEntitiesHit, lifeStolenFromOthers) {
@@ -139,32 +178,37 @@ class Action {
 class ActionSet {
 	upperBoundValue
 	tpCost               // weapon swaps included
-	fireCellGroupMask    // Route groups to visit
+	combination          // the Combination it repeats: its route and its groups
 	actionUses           // [action index, uses] pairs
-	hasSummonedTarget    // one of its actions is fired at a summoned enemy
 
-	constructor(upperBoundValue, tpCost, fireCellGroupMask, actionUses, hasSummonedTarget) {
+	constructor(upperBoundValue, tpCost, combination, actionUses) {
 		this.upperBoundValue = upperBoundValue
 		this.tpCost = tpCost
-		this.fireCellGroupMask = fireCellGroupMask
+		this.combination = combination
 		this.actionUses = actionUses
-		this.hasSummonedTarget = hasSummonedTarget
 	}
 }
 
 /** Distinct actions that one route can fire this turn, in some order, before counting repetitions. */
 class Combination {
-	actionIndexes            // increasing
+	actionIndexes            // the move first when there is one, then increasing
+	nextPosition             // where the actions it can be extended with start, in the list it was made from
 	tpCost                   // one use of each, weapon swaps included
-	fireCellGroupMask
-	hasSummonedTarget
+	route                    // the Route its groups belong to: the plan's, or the MoveRoute of its Placement
+	fireCellGroupMask        // Route groups to visit
+	hasSummonedTarget        // one of its actions is fired at a summoned enemy
 
-	constructor(actionIndexes, tpCost, fireCellGroupMask, hasSummonedTarget) {
-		this.hasSummonedTarget = hasSummonedTarget
+	constructor(actionIndexes, nextPosition, tpCost, route, fireCellGroupMask, hasSummonedTarget) {
 		this.actionIndexes = actionIndexes
+		this.nextPosition = nextPosition
 		this.tpCost = tpCost
+		this.route = route
 		this.fireCellGroupMask = fireCellGroupMask
+		this.hasSummonedTarget = hasSummonedTarget
 	}
+
+	/** Cells where I can be once its actions are fired (see Route.cellsReachableAfter). */
+	endCells(jumpUsed) { return this.route.cellsReachableAfter(this.fireCellGroupMask, jumpUsed) }
 }
 
 /** End cells where the enemies would answer with the same combos. */
@@ -185,6 +229,7 @@ class AttackResult {
 	attackTp                 // TP it spends
 	maxLifeRemoved = 0       // by my nova damage, from the enemies that are not summoned
 	enemyLives               // per enemy: its life after my attacks and its poisons (0 or less: dead)
+	bulbTargetLives          // the same for the bulb I summon, 0 for an enemy I moved: its forecast only knows their cells of now
 	damageReturned = 0
 	lifeGained = 0           // life steal, steal life effects and raw heals on me
 	myRelativeShieldChange = 0   // shields its items give or take from me
@@ -243,7 +288,7 @@ class Turn {
 	predictedMaxLifeDamage = 0   // max life they lose: nova damage and erosion
 	predictedMyLifeChange = 0    // life steal (wisdom and steal life) - my own items' damage - damage returned
 	predictedMpRemoved = 0       // MP my shackles take from the enemies
-	predictedLandingCells = [:]  // enemy id -> cell my displacement leaves it on
+	predictedLandingCells = [:]  // entity id -> cell my displacement leaves it on
 
 	isBetterThan(other) { return other == null || this.situation.isBetterThan(other.situation) }
 }
@@ -261,6 +306,11 @@ class Brain {
 	static MAX_BOOST_CHOICES = 12
 	static MAX_SELF_CASTS = 300
 	static MAX_ACTION_SETS = 2000    // enumeration cap (many cheap long-range items would make it explode)
+	// The same for the Tactics that move an entity first (see Placement)
+	static PLACEMENTS_PER_TARGET = 3         // moves of one entity that are simulated, the best first
+	static MAX_COMBINATIONS_PER_PLACEMENT = 100
+	static MAX_ACTION_SETS_PER_PLACEMENT = 400
+	static COMBINING_PLACEMENTS_SHARE = 0.5  // share of the turn's operations where their combining stops
 
 	me
 	fighterById                      // entity id -> Fighter, created once and refreshed each turn (shared with my bulbs)
@@ -269,6 +319,7 @@ class Brain {
 	// Per-turn state
 	enemies
 	alliedSummonCells                // cells of the bulbs and plants of my team
+	alliedBulbCells                  // entity id -> cell of its bulbs: those that can be moved
 	beamEntities                     // BeamEntity of everyone but me, when I have a laser
 	beamEntityByCell                 // the same by cell
 	threatOfEnemy                    // Threat per enemy, same order as enemies
@@ -276,11 +327,12 @@ class Brain {
 	myDamagePerTurnOnEnemy           // per enemy: damage I deal it in one turn
 	enemiesDamagePerTurn             // their sum
 	enemyDamagePerTurnOnMe           // per enemy: damage it deals me in one turn (calibrated)
-	myReachOnEnemy                   // per enemy: my Reach on it next turn (built when first needed), or null
-	route                            // Route of this turn's plan
+	myReachOnEnemy                   // enemy index * 1024 + its cell -> my Reach on it next turn (built when first needed)
+	route                            // Route of this turn's plan, without any Placement
+	placements                       // the Placements kept, this turn
+	usableActions                    // per enemy: the attacks worth using on it, wherever they can be fired from (Action without fire cells)
+	attacksOutOfReach                // those of them on the enemy leeks that hit from no cell I can reach
 	possibleActions                  // Actions of this turn
-	hitGroupMaskByEnemy              // per enemy: mask of the Route groups of actions dealing it direct or life damage
-	groupsNeedingHitOnEnemy          // [group bit, enemy index] of liberations kept only in a set hitting that enemy
 	forecastByItem = [:]             // summon item index -> its BulbForecast, once ready for the turn
 	canSummon                        // my team is under the game's limit of summons
 	perTargetAimsByItem = [:]        // item index -> perTargetAims() of the turn
@@ -305,7 +357,6 @@ class Brain {
 
 	// Self care of the current planning (see planBestTurn)
 	currentBoost                     // BoostChoice being planned: my stats are raised by it
-	cellGroupsByRoute                // route key -> EndCellGroups when my actions leave every enemy alive, unmoved, with its MP and weapons
 	offencePerTurn                   // enemy index -> what one turn of mine on it is worth without boost
 	ownedScalingMask                 // stats that scale at least one of my items
 	vitalityBoost                    // max life item index -> the buff to cast first (its stat not active yet)
@@ -387,12 +438,16 @@ class Brain {
 		var hasLaser = me.longestLaserRange > 0
 		if (hasLaser) for (var enemy in this.enemies) this.addBeamEntity(enemy.id, enemy.cell, true, false)
 		this.alliedSummonCells = []
+		this.alliedBulbCells = [:]
 		for (var allyId in getAliveAllies()) {
 			if (allyId == me.id) continue
 			var allyCell = getCell(allyId)
 			var isAllySummoned = isSummon(allyId)
 			push(blockedCells, allyCell)
-			if (isAllySummoned) push(this.alliedSummonCells, allyCell)
+			if (isAllySummoned) {
+				push(this.alliedSummonCells, allyCell)
+				if (!mapContainsKey(Fighter.IMMOVABLE_TYPES, getType(allyId))) this.alliedBulbCells[allyId] = allyCell
+			}
 			if (hasLaser) this.addBeamEntity(allyId, allyCell, isAllySummoned, isAllySummoned)
 		}
 		this.canSummon = count(this.alliedSummonCells) < SUMMON_LIMIT
@@ -462,9 +517,7 @@ class Brain {
 	 */
 	planBestTurn() {
 		var me = this.me
-		this.myReachOnEnemy = []
-		fill(this.myReachOnEnemy, null, count(this.enemies))
-		this.cellGroupsByRoute = [:]
+		this.myReachOnEnemy = [:]
 		this.offencePerTurn = [:]
 		this.currentBoost = null
 		this.planningRecord = this.fightLog.newPlanningRecord()
@@ -493,22 +546,61 @@ class Brain {
 	}
 
 	/**
-	 * Every combination of distinct possible actions that `tp` pays and one route can fire in some
-	 * order, smallest first. A combination that no route can fire is never extended: whatever is
-	 * added to it could not be fired either.
+	 * Every combination of distinct possible actions that `tp` pays, that one route can fire in some
+	 * order and that V's rules allow: without any Placement, then with each of them.
 	 */
 	combineActions(tp, jumpChip) {
 		var me = this.me
-		var route = this.route
 		var actions = this.possibleActions
-		var actionCount = count(actions)
-		var operationsLimit = getMaxOperations() * Brain.COMBINING_OPERATIONS_SHARE
-		var combinations = [new Combination([], 0, 0, false)]
+		var actionIndexes = []           // the actions that need no placement
+		for (var index = 0; index < count(actions); index++) {
+			var action = actions[index]
+			if (action.placement == null) push(actionIndexes, index)
+			else if (action.isMove) action.placement.moveActionIndex = index
+		}
+		var combinations = this.extendCombination(new Combination([], 0, 0, this.route, 0, false), actionIndexes, tp, jumpChip,
+			Brain.MAX_COMBINATIONS, Brain.COMBINING_OPERATIONS_SHARE)
+		for (var placement in this.placements) {
+			var item = placement.item
+			for (var index = 0; index < count(actions); index++) if (this.canGoWith(placement, actions[index])) push(placement.actionIndexes, index)
+			var move = new Combination([placement.moveActionIndex], 0, item.cost + me.weaponSwapCost(item), placement.route, placement.route.moveBit,
+				placement.enemyIndex != -1 && this.enemies[placement.enemyIndex].isSummoned)
+			if (move.tpCost > tp) continue
+			pushAll(combinations, this.extendCombination(move, placement.actionIndexes, tp, jumpChip,
+				Brain.MAX_COMBINATIONS_PER_PLACEMENT, Brain.COMBINING_PLACEMENTS_SHARE))
+		}
+		var allowedCombinations = []
+		for (var combination in combinations) if (this.respectsRules(combination)) push(allowedCombinations, combination)
+		return allowedCombinations
+	}
+
+	/**
+	 * Whether `action` may be combined with the move of `placement`: the attacks it allows, and the
+	 * others. An item that hits the moved enemy on its new cell is not tried on its old one.
+	 */
+	canGoWith(placement, action) {
+		if (action.placement != null) return action.placement == placement && !action.isMove
+		if (action.aimCellByFireCell != null || action.enemyIndex != placement.enemyIndex) return true
+		return !action.item.isDisplacement && (placement.itemsAfterMoveMask & (1 << action.item.index)) == 0
+	}
+
+	/**
+	 * `first` and what it becomes with the actions of `actionIndexes` added, smallest first. A
+	 * combination that no route can fire is never extended: whatever is added to it could not be
+	 * fired either.
+	 */
+	extendCombination(first, actionIndexes, tp, jumpChip, maxCombinations, operationsShare) {
+		var me = this.me
+		var route = first.route
+		var actions = this.possibleActions
+		var actionCount = count(actionIndexes)
+		var operationsLimit = getMaxOperations() * operationsShare
+		var combinations = [first]
 		for (var position = 0; position < count(combinations); position++) {     // grows while it is read
 			var combination = combinations[position]
 			var indexes = combination.actionIndexes
-			var size = count(indexes)
-			for (var actionIndex = size == 0 ? 0 : indexes[size - 1] + 1; actionIndex < actionCount; actionIndex++) {
+			for (var next = combination.nextPosition; next < actionCount; next++) {
+				var actionIndex = actionIndexes[next]
 				var action = actions[actionIndex]
 				var item = action.item
 				var usesAlready = 0
@@ -522,9 +614,9 @@ class Brain {
 				var newIndexes = []
 				for (var index in indexes) push(newIndexes, index)
 				push(newIndexes, actionIndex)
-				push(combinations, new Combination(newIndexes, tpCost, groupMask,
+				push(combinations, new Combination(newIndexes, next + 1, tpCost, route, groupMask,
 					combination.hasSummonedTarget || this.enemies[action.enemyIndex].isSummoned))
-				if (count(combinations) >= Brain.MAX_COMBINATIONS || getOperations() > operationsLimit) return combinations
+				if (count(combinations) >= maxCombinations || getOperations() > operationsLimit) return combinations
 			}
 		}
 		return combinations
@@ -534,11 +626,11 @@ class Brain {
 	 * Push into `actionSets` every number of uses of the actions of `combination`, from the
 	 * `position`-th on, that `tpLeft` (one use of each already paid) allows.
 	 */
-	addRepetitions(combination, actions, position, tpLeft, upperBoundValue, actionUses, actionSets, tp) {
-		if (count(actionSets) >= Brain.MAX_ACTION_SETS) return null
+	addRepetitions(combination, actions, position, tpLeft, upperBoundValue, actionUses, actionSets, tp, maxActionSets) {
+		if (count(actionSets) >= maxActionSets) return null
 		var indexes = combination.actionIndexes
 		if (position == count(indexes)) {
-			push(actionSets, new ActionSet(upperBoundValue, tp - tpLeft, combination.fireCellGroupMask, actionUses, combination.hasSummonedTarget))
+			push(actionSets, new ActionSet(upperBoundValue, tp - tpLeft, combination, actionUses))
 			return null
 		}
 		var action = actions[indexes[position]]
@@ -556,7 +648,7 @@ class Brain {
 			var newActionUses = []
 			for (var actionUse in actionUses) push(newActionUses, actionUse)
 			push(newActionUses, [indexes[position], uses])
-			this.addRepetitions(combination, actions, position + 1, tpLeft, value, newActionUses, actionSets, tp)
+			this.addRepetitions(combination, actions, position + 1, tpLeft, value, newActionUses, actionSets, tp, maxActionSets)
 			uses++
 			tpLeft -= item.cost
 			value += action.nextUseValue
@@ -564,18 +656,30 @@ class Brain {
 		}
 	}
 
-	/** Rule: a liberation on an enemy only in a set that also hits this enemy. */
-	respectsHitRule(groupMask) {
-		for (var groupNeedingHit in this.groupsNeedingHitOnEnemy) {
-			if ((groupMask & groupNeedingHit[0]) != 0 && (groupMask & this.hitGroupMaskByEnemy[groupNeedingHit[1]]) == 0) return false
+	/**
+	 * V's rules on a whole set: a liberation on an enemy only with a hit on this enemy, a move of a
+	 * bulb only with an attack it makes possible.
+	 */
+	respectsRules(combination) {
+		var actions = this.possibleActions
+		var indexes = combination.actionIndexes
+		if (count(indexes) == 0) return true
+		var first = actions[indexes[0]]
+		var needsAttackAfterMove = first.isMove && first.placement.isBlockingBulb
+		for (var index in indexes) {
+			var action = actions[index]
+			if (action.isAfterMove()) needsAttackAfterMove = false
+			if (!action.needsHitOnEnemy()) continue
+			var isEnemyHit = false
+			for (var otherIndex in indexes) if (actions[otherIndex].enemyIndex == action.enemyIndex && actions[otherIndex].dealsHit()) isEnemyHit = true
+			if (!isEnemyHit) return false
 		}
-		return true
+		return !needsAttackAfterMove
 	}
 
 	/** `bestTurn`, or a better one casting the buffs of `boostChoice` first. */
 	bestTurnWithBoost(boostChoice, combinations, jumpChip, bestTurn, operationsLimit) {
 		var me = this.me
-		var route = this.route
 		var tp = me.tp - boostChoice.tpCost + boostChoice.tpGained
 		var actions = this.possibleActions
 		this.currentBoost = boostChoice
@@ -586,21 +690,30 @@ class Brain {
 		}
 		var selfCasts = this.listSelfCasts(boostChoice, tp)
 		var actionSets = []
+		var setsWithMoveByRoute = [:]
 		for (var combination in combinations) {
-			if (combination.tpCost <= tp && this.respectsHitRule(combination.fireCellGroupMask)) {
-				this.addRepetitions(combination, actions, 0, tp - combination.tpCost, 0, [], actionSets, tp)
+			if (combination.tpCost > tp) continue
+			var route = combination.route
+			if (route == this.route) this.addRepetitions(combination, actions, 0, tp - combination.tpCost, 0, [], actionSets, tp, Brain.MAX_ACTION_SETS)
+			else {
+				if (!mapContainsKey(setsWithMoveByRoute, route)) setsWithMoveByRoute[route] = []
+				this.addRepetitions(combination, actions, 0, tp - combination.tpCost, 0, [], setsWithMoveByRoute[route], tp, Brain.MAX_ACTION_SETS_PER_PLACEMENT)
 			}
 		}
+		for (var setsWithMove in setsWithMoveByRoute) pushAll(actionSets, setsWithMove)
 		actionSets = arraySort(actionSets, function(setA, setB) { return setB.upperBoundValue - setA.upperBoundValue })
 		var bestHere = null
-		var simulatedVariants = []       // [TP spent, MP left] of the variants simulated so far
+		var variantsByRoute = [this.route: []]   // [TP spent, MP left] of the variants simulated so far, apart for each Placement
 		for (var actionSet in actionSets) {
+			var combination = actionSet.combination
+			if (!mapContainsKey(variantsByRoute, combination.route)) variantsByRoute[combination.route] = []
+			var simulatedVariants = variantsByRoute[combination.route]
 			if ((bestTurn != null || bestHere != null) && getOperations() > operationsLimit) break
 			for (var jumpUsed = 0; jumpUsed <= (jumpChip == null ? 0 : 1); jumpUsed++) {
 				if (bestHere != null && getOperations() > operationsLimit) break
 				var tpSpent = actionSet.tpCost + (jumpUsed == 1 ? jumpChip.cost : 0)
 				if (tpSpent > tp) continue
-				var endCells = route.cellsReachableAfter(actionSet.fireCellGroupMask, jumpUsed)
+				var endCells = combination.endCells(jumpUsed)
 				if (mapIsEmpty(endCells)) continue
 				var fewestMpSpent = me.mp
 				for (var cell : var entry in endCells) if (entry.mpSpent < fewestMpSpent) fewestMpSpent = entry.mpSpent
@@ -625,7 +738,7 @@ class Brain {
 					if (this.unpaidWeaponSwaps(turn) > unpaidSwaps) continue
 				}
 				// Attacks on a summoned enemy may be worth nothing if it survives them: they skip no other set
-				if (!actionSet.hasSummonedTarget) push(simulatedVariants, [tpSpent, mpLeft])
+				if (!combination.hasSummonedTarget) push(simulatedVariants, [tpSpent, mpLeft])
 				if (bestHere != null && turn.situation.lifeRatio == bestHere.situation.lifeRatio && turn.situation.readiness == bestHere.situation.readiness) {
 					// Equal lives: the one spending the fewest items wins, useless self casts left out
 					this.dropUselessSelfCasts(bestHere)
@@ -725,18 +838,17 @@ class Brain {
 	/** The possible actions with my stats raised by the current boost (same indexes and fire cells). */
 	actionsWithCurrentStats() {
 		var actions = []
+		var boostedByUse = [:]           // item and enemy -> its Action, whatever the cells
 		for (var action in this.possibleActions) {
 			if (action.aimCellByFireCell != null) {
 				push(actions, action)
 				continue
 			}
-			var use = this.describeUse(action.item, action.enemyIndex)
-			var boosted = new Action(action.item, action.enemyIndex, action.fireCellGroupIndex, Brain.outcome, use[0], use[1], use[2],
-				action.landingCell, use[3] - Brain.outcome.selfDamage, use[4] + action.displacementValue)
-			if (use[5] > 0) {
-				boosted.hasSpecialEffects = true
-				boosted.effectsReducedShare = use[5]
-			}
+			var key = action.enemyIndex * 64 + action.item.index
+			if (!mapContainsKey(boostedByUse, key)) boostedByUse[key] = this.newAction(action.item, action.enemyIndex, this.describeUse(action.item, action.enemyIndex))
+			var boosted = boostedByUse[key].firedFrom(action.fireCellGroupIndex, action.targetCell, action.landingCell, action.placement)
+			if (action.displacementValue != 0) boosted.addDisplacementValue(action.displacementValue)
+			if (action.isMove) boosted.setMove()
 			boosted.setOtherEntitiesHit(action.otherEntitiesHit, this.lifeStolenFromOthers(action.item, action.otherEntitiesHit))
 			push(actions, boosted)
 		}
@@ -776,6 +888,7 @@ class Brain {
 	/**
 	 * Every action possible this turn: a ready offensive item or TP shackle on an enemy, from at
 	 * least one cell I can reach (walking, or walking and jumping). Each gets its fire-cell group.
+	 * Then the moves (Placement) worth simulating, each with the attacks it makes possible.
 	 */
 	collectPossibleActions(jumpChip) {
 		var me = this.me
@@ -785,62 +898,48 @@ class Brain {
 		for (var cell : var entry in route.cellsReachableAfter(0, 0)) reachableCells[cell] = true
 		if (jumpChip != null) for (var cell : var entry in route.cellsReachableAfter(0, 1)) reachableCells[cell] = true
 		this.possibleActions = []
-		this.hitGroupMaskByEnemy = []
-		fill(this.hitGroupMaskByEnemy, 0, count(this.enemies))
-		this.groupsNeedingHitOnEnemy = []
+		this.usableActions = []
+		this.attacksOutOfReach = []
+		var spots = []                   // per enemy: its TargetSpot
 		for (var enemyIndex = 0; enemyIndex < count(this.enemies); enemyIndex++) {
 			var enemy = this.enemies[enemyIndex]
-			var hasLineOfSightFrom = [:]     // cell -> line of sight to the enemy, shared by its items
-			var laserLines = null            // LaserLines from the enemy, shared by my lasers
+			var spot = new TargetSpot(enemy.cell, null, this.beamEntityByCell)
+			push(spots, spot)
+			push(this.usableActions, [])
 			for (var item in me.items) {
 				var isDebuffOnEnemy = item.debuffPercent > 0 && item.canTargetEnemies
 				if (!item.isReady() || item.cost > me.tp || (!item.isOffensive() && !item.isShackle() && !item.isDisplacement && !isDebuffOnEnemy)) continue
-				if (!item.isAllowedOn(enemy) || (enemy.isImmovable && (item.pushesTarget || item.attractsTarget))) continue
-				if (item.killsOwnSummons && this.hitsMySummons(item, enemy.cell)) continue
+				if (!item.isAllowedOn(enemy) || item.placesTarget()) continue
 				// Permutation (swapping places) is not planned; an amputated leek cannot use its weapons
 				if (item.permutes || (item.isWeapon && me.isAmputated)) continue
 				var use = this.describeUse(item, enemyIndex)
-				var vulnerabilityGain = use[0]
-				var tpRemoved = use[1]
-				var mpRemoved = use[2]
-				var instantGains = use[3]
-				var lastingGains = use[4]
-				var effectsReducedShare = use[5]
-				if (instantGains + lastingGains <= 0 && !item.isDisplacement) continue
-				// Fire cells; a displacement item gets one action per landing cell of the enemy
+				var isUseful = use[3] + use[4] > 0
+				if (!isUseful && !item.isDisplacement) continue
+				var usableAction = this.newAction(item, enemyIndex, use)
+				if (isUseful) push(this.usableActions[enemyIndex], usableAction)
+				if (item.killsOwnSummons && this.hitsMySummons(item, enemy.cell)) continue
+				// Fire cells; a repel gets one action per landing cell of the enemy
 				var fireCellsByLanding = [:]     // landing cell (-1: no displacement) -> map cell -> mask of the other entities hit (laser)
 				var crossingFireCells = [:]      // the same, cells from which a laser goes through one of my summons
-				var candidateCells = reachableCells
-				if (item.isLaser) {
-					if (laserLines == null) laserLines = new LaserLines(enemy.cell, me.longestLaserRange, this.beamEntityByCell)
-					candidateCells = laserLines.fireCells(item, reachableCells, !enemy.isSummoned && outcome.directDamage + outcome.lifeDamage > 0)
-				}
-				for (var cell : var othersHit in candidateCells) {
-					if (!item.isLaser) {
-						if (!item.isInRangeAndShape(cell, enemy.cell)) continue
-						if (item.needsLineOfSight) {
-							if (!mapContainsKey(hasLineOfSightFrom, cell)) hasLineOfSightFrom[cell] = lineOfSight(cell, enemy.cell)
-							if (!hasLineOfSightFrom[cell]) continue
-						}
-					} else if ((othersHit & LaserLines.CROSSES_MY_SUMMON) != 0) {
+				for (var cell : var othersHit in spot.fireCells(item, reachableCells, me.longestLaserRange, !enemy.isSummoned && usableAction.dealsHit())) {
+					if (item.isLaser && (othersHit & LaserLines.CROSSES_MY_SUMMON) != 0) {
 						crossingFireCells[cell] = othersHit
 						continue
 					}
-					var landing = item.isDisplacement && !enemy.isImmovable ? item.landingCell(cell, enemy.cell) : -1
-					if (landing == enemy.cell) landing = -1
+					var landing = -1
+					if (item.isDisplacement && !enemy.isImmovable) for (var landingCell in item.landingCells(cell, enemy.cell)) landing = landingCell
 					if (!mapContainsKey(fireCellsByLanding, landing)) fireCellsByLanding[landing] = [:]
 					fireCellsByLanding[landing][cell] = othersHit
 				}
-				// A displacement item keeps only the landing cell from which the enemy's reach lands the
+				// A repel keeps only the landing cell from which the enemy's reach lands the
 				// least damage on my cell (one action); what it cuts is its ranking value
 				var displacementValue = 0
 				if (item.isDisplacement) {
 					var bestLanding = -1
 					var bestThreatCut = 0
-					var threatNow = this.threatOfEnemy[enemyIndex].comboAgainstMeAt(me.cell).damage
 					for (var landing : var fireCells in fireCellsByLanding) {
 						if (landing == -1) continue
-						var threatCut = threatNow - this.threatFor(enemyIndex, landing, 0, false).comboAgainstMeAt(me.cell).damage
+						var threatCut = this.threatCutBy(enemyIndex, landing)
 						if (bestLanding == -1 || threatCut > bestThreatCut) {
 							bestLanding = landing
 							bestThreatCut = threatCut
@@ -850,7 +949,7 @@ class Brain {
 						var bestFireCells = fireCellsByLanding[bestLanding]
 						fireCellsByLanding = [:]
 						fireCellsByLanding[bestLanding] = bestFireCells
-						displacementValue = max(item.attractsTarget ? 1 : 0, bestThreatCut * this.threatCalibration)
+						displacementValue = max(0, bestThreatCut)
 					}
 				}
 				// A shot through my summon has to kill the enemy: where it would land does not matter
@@ -858,34 +957,202 @@ class Brain {
 					if (!mapContainsKey(fireCellsByLanding, -1)) fireCellsByLanding[-1] = [:]
 					for (var cell : var othersHit in crossingFireCells) fireCellsByLanding[-1][cell] = othersHit
 				}
-				var isVulnerability = vulnerabilityGain[0] > 0 || vulnerabilityGain[1] > 0
-				var dealsHit = outcome.directDamage + outcome.lifeDamage > 0
-				// Liberation on an enemy only in a set that also deals it direct or life damage (V)
-				var needsHitOnEnemy = isDebuffOnEnemy
-				// A laser gets one action per group of other entities hit when it steals life from them,
-				// otherwise only the shots through my summons are apart
-				var separatingBits = item.damage > 0 && me.wisdom > 0 ? -1 : LaserLines.CROSSES_MY_SUMMON
+				if (mapIsEmpty(fireCellsByLanding) && isUseful && !enemy.isSummoned) push(this.attacksOutOfReach, usableAction)
 				for (var landing : var landingFireCells in fireCellsByLanding) {
-					if (landing == -1 && instantGains + lastingGains <= 0) continue
-					var fireCellsByOthersHit = item.isLaser ? Brain.groupByBits(landingFireCells, separatingBits) : [0: landingFireCells]
-					for (var othersHit : var fireCells in fireCellsByOthersHit) {
-						var groupIndex = route.addFireCellGroup(fireCells, enemyIndex, landing != -1, isVulnerability)
-						if (dealsHit) this.hitGroupMaskByEnemy[enemyIndex] = this.hitGroupMaskByEnemy[enemyIndex] | (1 << groupIndex)
-						if (needsHitOnEnemy) push(this.groupsNeedingHitOnEnemy, [1 << groupIndex, enemyIndex])
-						var action = new Action(item, enemyIndex, groupIndex, outcome, vulnerabilityGain, tpRemoved, mpRemoved, landing,
-							instantGains - outcome.selfDamage, lastingGains + (landing != -1 ? displacementValue : 0))
-						if (landing != -1) action.displacementValue = displacementValue
-						if (effectsReducedShare > 0) {
-							action.hasSpecialEffects = true
-							action.effectsReducedShare = effectsReducedShare
-						}
-						action.setOtherEntitiesHit(othersHit, this.lifeStolenFromOthers(item, othersHit))
-						push(this.possibleActions, action)
-					}
+					if (landing != -1 || isUseful) this.addActionsFrom(usableAction, landingFireCells, spot, landing, displacementValue, null)
 				}
 			}
 		}
 		this.collectPerTargetActions(reachableCells)
+		this.placements = []
+		var movingItems = []
+		for (var item in me.items) {
+			if (item.placesTarget() && item.isReady() && item.cost <= me.tp && !(item.isWeapon && me.isAmputated)) push(movingItems, item)
+		}
+		if (count(movingItems) == 0 || count(route.fireCellGroups) >= Route.MAX_GROUPS) return null
+		for (var enemyIndex = 0; enemyIndex < count(this.enemies); enemyIndex++) {
+			if (!this.enemies[enemyIndex].isSummoned && !this.enemies[enemyIndex].isImmovable) this.placeLeek(enemyIndex, movingItems, spots[enemyIndex], reachableCells)
+		}
+		if (count(this.attacksOutOfReach) > 0) this.placeBlockingBulbs(movingItems, reachableCells)
+	}
+
+	/** The Action of `item` on enemy `enemyIndex` described by `use` (describeUse, just called), without its fire cells. */
+	newAction(item, enemyIndex, use) {
+		return new Action(item, enemyIndex, Brain.outcome, use[0], use[1], use[2], use[5], use[3] - Brain.outcome.selfDamage, use[4])
+	}
+
+	/**
+	 * `usableAction` becomes possible from `fireCells` on its enemy standing on `spot`, after the move
+	 * of `placement` unless it is null. `landing`: where it leaves the enemy (-1: where it is).
+	 */
+	addActionsFrom(usableAction, fireCells, spot, landing, displacementValue, placement) {
+		var item = usableAction.item
+		var enemyIndex = usableAction.enemyIndex
+		// A laser gets one action per group of other entities hit when it steals life from them,
+		// otherwise only the shots through my summons are apart
+		var separatingBits = item.damage > 0 && this.me.wisdom > 0 ? -1 : LaserLines.CROSSES_MY_SUMMON
+		var fireCellsByOthersHit = item.isLaser ? Brain.groupByBits(fireCells, separatingBits) : [0: fireCells]
+		var sightTarget = item.isLaser ? Route.ONLY_BEFORE_MOVE : (item.needsLineOfSight ? spot.cell : Route.NO_SIGHT_TARGET)
+		var route = placement == null ? this.route : placement.route
+		for (var othersHit : var groupCells in fireCellsByOthersHit) {
+			if (count(route.fireCellGroups) >= Route.MAX_GROUPS) return null
+			var groupIndex = placement == null
+				? route.addFireCellGroup(groupCells, enemyIndex, landing != -1, usableAction.hasVulnerability, sightTarget)
+				: route.addGroupAfterMove(groupCells, enemyIndex, usableAction.hasVulnerability)
+			var action = usableAction.firedFrom(groupIndex, spot.cell, landing, placement)
+			if (landing != -1) action.addDisplacementValue(displacementValue)
+			action.setOtherEntitiesHit(othersHit, this.lifeStolenFromOthers(item, othersHit))
+			push(this.possibleActions, action)
+		}
+	}
+
+	/** Damage on my start cell that moving enemy `enemyIndex` to `landingCell` prevents (calibrated, negative if it gets worse). */
+	threatCutBy(enemyIndex, landingCell) {
+		var myCell = this.me.cell
+		return (this.threatOfEnemy[enemyIndex].comboAgainstMeAt(myCell).damage
+			- this.threatFor(enemyIndex, landingCell, 0, false).comboAgainstMeAt(myCell).damage) * this.threatCalibration
+	}
+
+	/** beamEntityByCell once nobody stands on `fromCell`, its entity being on `toCell` (-1: gone). */
+	beamEntitiesAfterMove(fromCell, toCell) {
+		if (!mapContainsKey(this.beamEntityByCell, fromCell)) return this.beamEntityByCell
+		var beamEntityByCell = clone(this.beamEntityByCell)
+		if (toCell != -1) beamEntityByCell[toCell] = beamEntityByCell[fromCell]
+		mapRemove(beamEntityByCell, fromCell)
+		return beamEntityByCell
+	}
+
+	/**
+	 * Keep the best ways to move the enemy leek `enemyIndex`: the one that cuts most of its damage on
+	 * my start cell, then those with the most damage cut and damage my items can deal it there.
+	 */
+	placeLeek(enemyIndex, movingItems, spot, reachableCells) {
+		var me = this.me
+		var enemy = this.enemies[enemyIndex]
+		var candidates = []
+		for (var item in movingItems) {
+			if (!item.isAllowedOn(enemy)) continue
+			var placements = Placement.allOf(item, enemy.id, enemyIndex, false, spot, reachableCells)
+			if (count(placements) == 0) continue
+			// What my items do on each landing cell: me as the Threat of this enemy, with the TP left
+			var myThreat = new Threat(me, enemy, me.cell, me.mp, me.tp - item.cost, false, !me.isAmputated)
+			push(myThreat.entitiesIgnoredByLineOfSight, enemy.id)
+			for (var placement in placements) {
+				placement.threatCut = this.threatCutBy(enemyIndex, placement.landingCell)
+				placement.rankingValue = placement.threatCut + myThreat.comboAgainstMeAt(placement.landingCell).damage
+				push(candidates, placement)
+			}
+		}
+		if (count(candidates) == 0) return null
+		var safest = candidates[0]
+		for (var placement in candidates) if (placement.threatCut > safest.threatCut) safest = placement
+		this.addPlacement(safest, reachableCells)
+		var keptCount = 1
+		for (var placement in arraySort(candidates, function(placementA, placementB) { return placementB.rankingValue - placementA.rankingValue })) {
+			if (keptCount >= Brain.PLACEMENTS_PER_TARGET) break
+			if (placement == safest) continue
+			this.addPlacement(placement, reachableCells)
+			keptCount++
+		}
+	}
+
+	/** Plan with `placement` of an enemy leek: its move, and my attacks on the leek where it lands. */
+	addPlacement(placement, reachableCells) {
+		var me = this.me
+		var enemyIndex = placement.enemyIndex
+		var landingCell = placement.landingCell
+		this.addMove(placement, max(placement.item.attractsTarget ? 1 : 0, placement.threatCut))
+		var spot = new TargetSpot(landingCell, [me.id, placement.entityId], this.beamEntitiesAfterMove(placement.fromCell, -1))
+		for (var usableAction in this.usableActions[enemyIndex]) {
+			var item = usableAction.item
+			if (item.isDisplacement || (item.killsOwnSummons && this.hitsMySummons(item, landingCell))) continue
+			var fireCells = spot.fireCells(item, reachableCells, me.longestLaserRange, usableAction.dealsHit())
+			if (mapIsEmpty(fireCells)) continue
+			placement.itemsAfterMoveMask = placement.itemsAfterMoveMask | (1 << item.index)
+			this.addActionsFrom(usableAction, fireCells, spot, -1, 0, placement)
+		}
+	}
+
+	/** Register `placement` and the action of its move. */
+	addMove(placement, displacementValue) {
+		placement.route = new MoveRoute(this.route, placement)
+		push(this.placements, placement)
+		var item = placement.item
+		var move
+		if (placement.enemyIndex != -1) {
+			move = this.newAction(item, placement.enemyIndex, this.describeUse(item, placement.enemyIndex))
+				.firedFrom(placement.route.moveGroupIndex, placement.fromCell, placement.landingCell, placement)
+			if (displacementValue > 0) move.addDisplacementValue(displacementValue)
+		} else {
+			// A bulb of mine: nothing happens to the enemies
+			move = new Action(item, 0, new UseOutcome(), [0, 0], 0, 0, 0, 0, 0).firedFrom(placement.route.moveGroupIndex, -1, -1, placement)
+			move.aimCellByFireCell = [:]
+			for (var cell : var reachable in placement.fireCells) move.aimCellByFireCell[cell] = placement.landingCell
+		}
+		move.setMove()
+		push(this.possibleActions, move)
+	}
+
+	/**
+	 * V's rule: a bulb, theirs or mine, is moved only when it prevents me from attacking an enemy
+	 * leek: it hides the leek or blocks my way, and an item that hits the leek from no cell I can
+	 * reach does once the bulb is gone.
+	 */
+	placeBlockingBulbs(movingItems, reachableCells) {
+		for (var enemyIndex = 0; enemyIndex < count(this.enemies); enemyIndex++) {
+			var enemy = this.enemies[enemyIndex]
+			if (enemy.isSummoned && !enemy.isImmovable) this.placeBlockingBulb(enemy.id, enemyIndex, enemy.cell, movingItems, reachableCells)
+		}
+		for (var bulbId : var bulbCell in this.alliedBulbCells) this.placeBlockingBulb(bulbId, -1, bulbCell, movingItems, reachableCells)
+	}
+
+	placeBlockingBulb(bulbId, enemyIndex, bulbCell, movingItems, reachableCells) {
+		var me = this.me
+		// The cells I reach once it is gone, and the attacks possible from there
+		var cellsWithoutBulb = CellSet.toMap(CellSet.reachableWithin(me.cell, me.mp, bulbCell))
+		for (var cell : var reachable in reachableCells) cellsWithoutBulb[cell] = true
+		var idsGone = [me.id, bulbId]
+		var spotByEnemy = [:]
+		var openedAttacks = []           // [usable action, its fire cells without the bulb]
+		for (var usableAction in this.attacksOutOfReach) {
+			var target = usableAction.enemyIndex
+			if (!mapContainsKey(spotByEnemy, target)) spotByEnemy[target] = new TargetSpot(this.enemies[target].cell, idsGone, this.beamEntitiesAfterMove(bulbCell, -1))
+			var fireCells = spotByEnemy[target].fireCells(usableAction.item, cellsWithoutBulb, me.longestLaserRange, usableAction.dealsHit())
+			if (!mapIsEmpty(fireCells)) push(openedAttacks, [usableAction, fireCells])
+		}
+		if (count(openedAttacks) == 0) return null
+		// The moves that leave these attacks possible, the most valuable ones first
+		var bulbSpot = new TargetSpot(bulbCell, null, this.beamEntityByCell)
+		var candidates = []
+		for (var item in movingItems) {
+			if (enemyIndex != -1 && !item.isAllowedOn(this.enemies[enemyIndex])) continue
+			for (var placement in Placement.allOf(item, bulbId, enemyIndex, true, bulbSpot, reachableCells)) {
+				for (var openedAttack in openedAttacks) {
+					if (!mapIsEmpty(this.fireCellsLeft(placement, openedAttack))) placement.rankingValue += openedAttack[0].firstUseValue
+				}
+				if (placement.rankingValue > 0) push(candidates, placement)
+			}
+		}
+		candidates = arraySort(candidates, function(placementA, placementB) { return placementB.rankingValue - placementA.rankingValue })
+		for (var position = 0; position < min(count(candidates), Brain.PLACEMENTS_PER_TARGET); position++) {
+			var placement = candidates[position]
+			this.addMove(placement, 0)
+			for (var openedAttack in openedAttacks) {
+				var usableAction = openedAttack[0]
+				var fireCells = this.fireCellsLeft(placement, openedAttack)
+				if (!mapIsEmpty(fireCells)) this.addActionsFrom(usableAction, fireCells, spotByEnemy[usableAction.enemyIndex], -1, 0, placement)
+			}
+		}
+	}
+
+	/** The fire cells of `openedAttack` ([usable action, fire cells without the bulb]) that the bulb moved by `placement` leaves. */
+	fireCellsLeft(placement, openedAttack) {
+		var item = openedAttack[0].item
+		var targetCell = this.enemies[openedAttack[0].enemyIndex].cell
+		if (!item.isLaser) return item.needsLineOfSight ? placement.visibleAfter(openedAttack[1], targetCell) : openedAttack[1]
+		// The beam may meet the bulb where it lands
+		var spot = new TargetSpot(targetCell, null, this.beamEntitiesAfterMove(placement.fromCell, placement.landingCell))
+		return spot.fireCells(item, openedAttack[1], this.me.longestLaserRange, openedAttack[0].dealsHit())
 	}
 
 	/** The keys of `map` grouped by the `bits` of their value: these bits -> key -> value. */
@@ -1032,8 +1299,8 @@ class Brain {
 					fireCells[cell] = true
 					aimCellByFireCell[cell] = aim[1]
 				}
-				var groupIndex = this.route.addFireCellGroup(fireCells, 0, false, false)
-				var action = new Action(item, 0, groupIndex, outcome, [0, 0], 0, 0, -1, lifeGain, shieldValue)
+				var groupIndex = this.route.addFireCellGroup(fireCells, 0, false, false, Route.ONLY_BEFORE_MOVE)
+				var action = new Action(item, 0, outcome, [0, 0], 0, 0, 0, lifeGain, shieldValue).firedFrom(groupIndex, -1, -1, null)
 				action.aimCellByFireCell = aimCellByFireCell
 				push(this.possibleActions, action)
 			}
@@ -1247,9 +1514,8 @@ class Brain {
 					if (action.makesUnhealable) unhealable[enemyIndex] = true
 					if (action.effectsReducedShare > 0) effectsReducedShare[enemyIndex] = min(1, effectsReducedShare[enemyIndex] + effectUses * action.effectsReducedShare)
 					if (action.propagationDistance > 0) {
-						var targetCell = landingCell[enemyIndex] == -1 ? enemy.cell : landingCell[enemyIndex]
 						for (var otherIndex = 0; otherIndex < enemyCount; otherIndex++) {
-							if (otherIndex != enemyIndex && Grid.distance(enemies[otherIndex].cell, targetCell) <= action.propagationDistance) {
+							if (otherIndex != enemyIndex && Grid.distance(enemies[otherIndex].cell, action.targetCell) <= action.propagationDistance) {
 								newPoison[otherIndex] += effectUses * action.poisonDamage
 							}
 						}
@@ -1336,12 +1602,13 @@ class Brain {
 		}
 		// Their answer on each group of end cells
 		var cellGroups = null
-		var routeKey = actionSet.fireCellGroupMask * 2 + jumpUsed
+		var routeKey = actionSet.combination.fireCellGroupMask * 2 + jumpUsed
+		var knownCellGroups = actionSet.combination.route.endCellGroupsByKey
 		var isCacheable = areThreatsUnchanged && areAllAlive
-		if (isCacheable && mapContainsKey(this.cellGroupsByRoute, routeKey)) cellGroups = this.cellGroupsByRoute[routeKey]
+		if (isCacheable && mapContainsKey(knownCellGroups, routeKey)) cellGroups = knownCellGroups[routeKey]
 		else {
 			cellGroups = this.groupEndCells(endCells, threats, enemyLifeAfter)
-			if (isCacheable) this.cellGroupsByRoute[routeKey] = cellGroups
+			if (isCacheable) knownCellGroups[routeKey] = cellGroups
 		}
 		var calibration = this.threatCalibration
 		for (var cellGroup in cellGroups) {
@@ -1396,6 +1663,11 @@ class Brain {
 		for (var actionUse in actionSet.actionUses) result.cooldownTurns += actions[actionUse[0]].item.cooldownTurns()
 		result.attackTp = actionSet.tpCost
 		result.enemyLives = enemyLifeAfter
+		result.bulbTargetLives = enemyLifeAfter
+		if (!mapIsEmpty(predictedLandingCells)) {
+			result.bulbTargetLives = []
+			for (var enemyIndex = 0; enemyIndex < enemyCount; enemyIndex++) push(result.bulbTargetLives, landingCell[enemyIndex] == -1 ? enemyLifeAfter[enemyIndex] : 0)
+		}
 		result.mySelfDamage = mySelfDamage
 		result.damageReturned = damageReturned
 		result.lifeGained = myLifeSteal + myStolenLife
@@ -1406,7 +1678,7 @@ class Brain {
 		var turn = new Turn()
 		var lifeStealRoom = me.totalLife + this.boostMaxLife() - me.life
 		for (var answer in result.answers) {
-			if (answer.cellGroup.bestCell == -1) this.chooseCellOf(answer.cellGroup, enemyLifeAfter)
+			if (answer.cellGroup.bestCell == -1) this.chooseCellOf(answer.cellGroup, enemyLifeAfter, landingCell)
 			for (var selfCast in selfCasts) {
 				if (selfCast.tpCost > tpLeft || selfCast.tpLimit <= tpLeft) continue
 				// Max life items after the attacks, or before them when my life steal overflows: the situation decides
@@ -1444,6 +1716,8 @@ class Brain {
 		turn.predictedMaxLifeDamage = predictedMaxLifeDamage
 		turn.predictedMyLifeChange = min(result.lifeGained, me.totalLife - me.life + (turn.maxLifeFirst ? turn.selfCast.maxLife : 0)) - mySelfDamage - damageReturned
 		turn.predictedMpRemoved = predictedMpRemoved
+		var first = count(actionSet.actionUses) == 0 ? null : actions[actionSet.actionUses[0][0]]
+		if (first != null && first.isMove) predictedLandingCells[first.placement.entityId] = first.placement.landingCell    // a bulb of mine too
 		turn.predictedLandingCells = predictedLandingCells
 		return turn
 	}
@@ -1496,15 +1770,16 @@ class Brain {
 
 	/**
 	 * Cell of `cellGroup` I end on: the most damage I can deal next turn (my reach), then the fewest
-	 * MP left to walk to a shot (later turns), then the fewest MP spent.
+	 * MP left to walk to a shot (later turns), then the fewest MP spent. `landingCell`: per enemy,
+	 * the cell my Tactic moved it to, -1 if none.
 	 */
-	chooseCellOf(cellGroup, enemyLifeAfter) {
+	chooseCellOf(cellGroup, enemyLifeAfter, landingCell) {
 		var bestMpToFire = 0
 		var bestMpSpent = 0
 		for (var cell : var entry in cellGroup.entryByCell) {
-			var damage = this.myNextTurnDamageOnLiving(cell, enemyLifeAfter)
+			var damage = this.myNextTurnDamageOnLiving(cell, enemyLifeAfter, landingCell)
 			if (cellGroup.bestCell != -1 && damage < cellGroup.nextTurnDamage) continue
-			var mpToFire = this.myMpToFire(cell, enemyLifeAfter)
+			var mpToFire = this.myMpToFire(cell, enemyLifeAfter, landingCell)
 			if (cellGroup.bestCell != -1 && damage == cellGroup.nextTurnDamage
 				&& (mpToFire > bestMpToFire || (mpToFire == bestMpToFire && entry.mpSpent >= bestMpSpent))) continue
 			cellGroup.bestCell = cell
@@ -1540,7 +1815,7 @@ class Brain {
 		var bulbTurn = null
 		if (selfCast.summonItem != null) {
 			var isHurt = min(me.totalLife + selfCast.maxLife, lifeWithHeals) - result.mySelfDamage - result.damageReturned < me.totalLife + selfCast.maxLife
-			bulbTurn = this.forecastOf(selfCast.summonItem).turnFrom(answer.cellGroup.bestCell, isHurt, result.enemyLives)
+			bulbTurn = this.forecastOf(selfCast.summonItem).turnFrom(answer.cellGroup.bestCell, isHurt, result.bulbTargetLives)
 			if (bulbTurn == null) return null            // no free cell for it
 		}
 		var relativeShield = result.myRelativeShieldChange + selfCast.relativeShield + (bulbTurn == null ? 0 : bulbTurn.relativeShield)
@@ -1667,39 +1942,41 @@ class Brain {
 	}
 
 	/** My damage next turn from `cell` on every enemy still alive (`enemyLifeAfter` > 0), the summoned ones left out. */
-	myNextTurnDamageOnLiving(cell, enemyLifeAfter) {
+	myNextTurnDamageOnLiving(cell, enemyLifeAfter, landingCell) {
 		var damage = 0
 		for (var enemyIndex = 0; enemyIndex < count(enemyLifeAfter); enemyIndex++) {
-			if (enemyLifeAfter[enemyIndex] > 0 && !this.enemies[enemyIndex].isSummoned) damage += this.myNextTurnDamageFrom(cell, enemyIndex)
+			if (enemyLifeAfter[enemyIndex] > 0 && !this.enemies[enemyIndex].isSummoned) damage += this.myNextTurnDamageFrom(cell, enemyIndex, landingCell[enemyIndex])
 		}
 		return damage
 	}
 
 	/** Fewest MP I must walk from `cell` to a shot on an enemy still alive and not summoned (Reach.UNREACHABLE if none). */
-	myMpToFire(cell, enemyLifeAfter) {
+	myMpToFire(cell, enemyLifeAfter, landingCell) {
 		var fewestMp = Reach.UNREACHABLE
 		for (var enemyIndex = 0; enemyIndex < count(enemyLifeAfter); enemyIndex++) {
-			if (enemyLifeAfter[enemyIndex] > 0 && !this.enemies[enemyIndex].isSummoned) fewestMp = min(fewestMp, this.myReach(enemyIndex).mpToFire(cell))
+			if (enemyLifeAfter[enemyIndex] > 0 && !this.enemies[enemyIndex].isSummoned) fewestMp = min(fewestMp, this.myReach(enemyIndex, landingCell[enemyIndex]).mpToFire(cell))
 		}
 		return fewestMp
 	}
 
-	/** My Reach on enemy `enemyIndex` next turn (walking with my MP), built once per planning. */
-	myReach(enemyIndex) {
-		var reach = this.myReachOnEnemy[enemyIndex]
-		if (reach == null) {
-			reach = new Reach(this.me, this.enemies[enemyIndex], this.me.mpAtTurnStart)
-			this.myReachOnEnemy[enemyIndex] = reach
-		}
-		return reach
+	/**
+	 * My Reach on enemy `enemyIndex` next turn (walking with my MP), on the cell my Tactic moved it
+	 * to (`landingCell`, -1: not moved). Built once per planning.
+	 */
+	myReach(enemyIndex, landingCell) {
+		var enemy = this.enemies[enemyIndex]
+		var enemyCell = landingCell == -1 ? enemy.cell : landingCell
+		var key = enemyIndex * 1024 + enemyCell
+		if (!mapContainsKey(this.myReachOnEnemy, key)) this.myReachOnEnemy[key] = new Reach(this.me, enemy, this.me.mpAtTurnStart, enemyCell)
+		return this.myReachOnEnemy[key]
 	}
 
 	/**
 	 * My damage on enemy `enemyIndex` next turn when I start from `cell`, walking with my MP
 	 * (my Reach on it: range, shape and line of sight from the cells I can walk to).
 	 */
-	myNextTurnDamageFrom(cell, enemyIndex) {
-		var reach = this.myReach(enemyIndex)
+	myNextTurnDamageFrom(cell, enemyIndex, landingCell) {
+		var reach = this.myReach(enemyIndex, landingCell)
 		var boost = this.currentBoost
 		if (boost == null || boost.isEmpty() || reach.isComboKnownFrom(cell)) return reach.comboFrom(cell).damage
 		// The combos of the reach are those of my stats without the boost being tried
@@ -1748,7 +2025,6 @@ class Brain {
 			var mp = me.mp
 			var tp = me.tp
 			// planBestTurn() replaces the plan state `turn` refers to: keep it to restore it
-			var route = this.route
 			var myReachOnEnemy = this.myReachOnEnemy
 			var planningRecord = this.planningRecord
 			me.mp = mp + mpGained
@@ -1760,7 +2036,6 @@ class Brain {
 				me.refreshSnapshot()
 				return true
 			}
-			this.route = route
 			this.myReachOnEnemy = myReachOnEnemy
 			this.planningRecord = planningRecord
 		}
@@ -1817,7 +2092,7 @@ class Brain {
 		var bestCombo = null
 		for (var enemyIndex = 0; enemyIndex < count(this.enemies); enemyIndex++) {
 			if (this.enemies[enemyIndex].isSummoned || !this.enemies[enemyIndex].isAlive()) continue
-			var combo = this.myReach(enemyIndex).comboFrom(endCell)
+			var combo = this.myReach(enemyIndex, -1).comboFrom(endCell)
 			if (combo.damage > 0 && (bestCombo == null || combo.damage > bestCombo.damage)) bestCombo = combo
 		}
 		if (bestCombo == null) bestCombo = Tactics.comboPerTurn(me, this.mostDangerousEnemy())
@@ -2007,9 +2282,7 @@ class Brain {
 	/** Walk (and jump) along the route of the chosen set, firing each group on its cell. */
 	executeTurn(turn) {
 		var me = this.me
-		var route = this.route
-		var groupMask = turn.actionSet.fireCellGroupMask
-		var lastWalk = route.cellsReachableAfter(groupMask, turn.jumpUsed)[turn.endCell]
+		var lastWalk = turn.actionSet.combination.endCells(turn.jumpUsed)[turn.endCell]
 		var firingOrder = this.firingOrder(turn)
 		this.fightLog.markTurn(turn, firingOrder, lastWalk)
 		// The buffs of the Tactic first: they raise everything after them
@@ -2060,46 +2333,53 @@ class Brain {
 
 	/**
 	 * What `turn` fires, in order: [FiringStep, uses fired from its cell], each use being
-	 * [item, enemy, uses, lowers the enemy's shields, aim cells]. Route fires each enemy's
+	 * [Action, number of uses]. Route fires each enemy's
 	 * vulnerabilities before its other actions (as simulated), so the steps keep their order, with
 	 * one exception: a later step with the weapon in hand that can be fired from the cell of a
 	 * step goes before its weapon swap, unless a vulnerability on its enemy is still to come (this one included).
 	 */
 	firingOrder(turn) {
 		var order = []
-		var groupMask = turn.actionSet.fireCellGroupMask
+		var route = turn.actionSet.combination.route
+		var groupMask = turn.actionSet.combination.fireCellGroupMask
 		if (groupMask == 0) return order
 		var usesByGroup = [:]            // fire-cell group -> uses
 		for (var actionUse in turn.actionSet.actionUses) {
 			var action = turn.actions[actionUse[0]]
-			usesByGroup[action.fireCellGroupIndex] = [action.item, this.enemies[action.enemyIndex], actionUse[1], action.hasVulnerability, action.aimCellByFireCell]
+			usesByGroup[action.fireCellGroupIndex] = [action, actionUse[1]]
 		}
-		var lastWalk = this.route.cellsReachableAfter(groupMask, turn.jumpUsed)[turn.endCell]
-		var steps = this.route.firingSteps(groupMask, lastWalk.jumpFromCell != -1 ? 0 : turn.jumpUsed, lastWalk.previousFireCell)
+		var lastWalk = route.cellsReachableAfter(groupMask, turn.jumpUsed)[turn.endCell]
+		var steps = route.firingSteps(groupMask, lastWalk.jumpFromCell != -1 ? 0 : turn.jumpUsed, lastWalk.previousFireCell)
 		var stepCount = count(steps)
 		var stepFired = []
 		fill(stepFired, false, stepCount)
 		var weaponIdInHand = this.me.equippedWeaponId
+		var firedMask = 0
 		for (var stepIndex = 0; stepIndex < stepCount; stepIndex++) {
 			if (stepFired[stepIndex]) continue
 			var step = steps[stepIndex]
 			var stepUses = usesByGroup[step.groupIndex]
+			var stepAction = stepUses[0]
 			var usesFromCell = []
-			if (stepUses[0].isWeapon && stepUses[0].id != weaponIdInHand) {
+			if (stepAction.item.isWeapon && stepAction.item.id != weaponIdInHand) {
 				for (var laterIndex = stepIndex + 1; laterIndex < stepCount; laterIndex++) {
 					if (stepFired[laterIndex]) continue
-					var laterStep = steps[laterIndex]
-					var laterUses = usesByGroup[laterStep.groupIndex]
-					if (laterUses[0].id == weaponIdInHand && laterUses[0].isWeapon && !laterUses[0].isDisplacement
-						&& !laterUses[3] && !(stepUses[3] && stepUses[1] == laterUses[1]) && laterStep.jumpFromCell == -1 && mapContainsKey(this.route.fireCellGroups[laterStep.groupIndex], step.fireCell)
-						&& !this.hasVulnerabilityStepLeft(steps, stepFired, usesByGroup, stepIndex, laterIndex, laterUses[1])) {
-						push(usesFromCell, laterUses)
+					var laterGroup = steps[laterIndex].groupIndex
+					var laterAction = usesByGroup[laterGroup][0]
+					if (laterAction.item.id == weaponIdInHand && laterAction.item.isWeapon && !laterAction.item.isDisplacement
+						&& !laterAction.hasVulnerability && !(stepAction.hasVulnerability && stepAction.enemyIndex == laterAction.enemyIndex)
+						&& steps[laterIndex].jumpFromCell == -1 && mapContainsKey(route.fireCellsOf(laterGroup, firedMask), step.fireCell)
+						&& route.canFireAfter(laterGroup, firedMask)
+						&& !this.hasVulnerabilityStepLeft(steps, stepFired, usesByGroup, stepIndex, laterIndex, laterAction.enemyIndex)) {
+						push(usesFromCell, usesByGroup[laterGroup])
 						stepFired[laterIndex] = true
+						firedMask = firedMask | (1 << laterGroup)
 					}
 				}
-				weaponIdInHand = stepUses[0].id
+				weaponIdInHand = stepAction.item.id
 			}
 			push(usesFromCell, stepUses)
+			firedMask = firedMask | (1 << step.groupIndex)
 			push(order, [step, usesFromCell])
 		}
 		return order
@@ -2128,44 +2408,60 @@ class Brain {
 		var weaponIdInHand = me.equippedWeaponId
 		for (var firing in this.firingOrder(turn)) {
 			for (var uses in firing[1]) {
-				if (!uses[0].isWeapon || uses[0].id == weaponIdInHand) continue
-				weaponIdInHand = uses[0].id
+				var item = uses[0].item
+				if (!item.isWeapon || item.id == weaponIdInHand) continue
+				weaponIdInHand = item.id
 				swaps++
 			}
 		}
 		return swaps - paidSwaps
 	}
 
-	/** Whether a step between `fromIndex` and `beforeIndex` (both excluded), not fired yet, lowers `enemy`'s shields. */
-	hasVulnerabilityStepLeft(steps, stepFired, usesByGroup, fromIndex, beforeIndex, enemy) {
+	/** Whether a step between `fromIndex` and `beforeIndex` (both excluded), not fired yet, lowers the shields of enemy `enemyIndex`. */
+	hasVulnerabilityStepLeft(steps, stepFired, usesByGroup, fromIndex, beforeIndex, enemyIndex) {
 		for (var index = fromIndex + 1; index < beforeIndex; index++) {
-			var uses = usesByGroup[steps[index].groupIndex]
-			if (!stepFired[index] && uses[3] && uses[1] == enemy) return true
+			var action = usesByGroup[steps[index].groupIndex][0]
+			if (!stepFired[index] && action.hasVulnerability && action.enemyIndex == enemyIndex) return true
 		}
 		return false
 	}
 
 	/**
-	 * Fire [item, enemy, uses, lowers its shields, aim cells] from my cell (stops when the enemy
-	 * dies or my TP runs out). A gain per target is aimed at the cell planned for my cell.
+	 * Fire [Action, number of uses] from my cell (stops when the enemy dies or my TP runs out). An
+	 * action without effect on its enemy is aimed at the cell planned for my cell.
 	 */
 	fireUses(uses) {
 		var me = this.me
-		var item = uses[0]
-		var enemy = uses[1]
-		var aimCellByFireCell = uses[4]
-		for (var use = 0; use < uses[2]; use++) {
+		var action = uses[0]
+		var item = action.item
+		var enemy = this.enemies[action.enemyIndex]
+		var aimCellByFireCell = action.aimCellByFireCell
+		for (var use = 0; use < uses[1]; use++) {
 			if (aimCellByFireCell != null) {
 				if (me.tp < item.cost || !mapContainsKey(aimCellByFireCell, me.cell)) break
 				me.useItemOnCell(item, aimCellByFireCell[me.cell])
 				continue
 			}
 			if (!enemy.isAlive() || me.tp < item.cost + me.weaponSwapCost(item)) break
-			if (item.pushesTarget || item.attractsTarget) me.useItemOnCell(item, item.landingCell(me.cell, enemy.cell))
+			if (action.isMove) me.useItemOnCell(item, action.landingCell)
 			else if (item.isLaser) me.useItemOnCell(item, item.laserAimCell(me.cell, enemy.cell))
 			else me.useItemOn(item, enemy.id)
 		}
-		if (item.isDisplacement) enemy.cell = getCell(enemy.id)
+		if (action.isMove) this.followMove(action.placement.entityId, action.placement.enemyIndex, action.placement.fromCell)
+		else if (item.isDisplacement) this.followMove(enemy.id, action.enemyIndex, enemy.cell)
+	}
+
+	/** The entity that stood on `fromCell` may have moved: the blocked cells and its threat follow it. */
+	followMove(entityId, enemyIndex, fromCell) {
+		var cell = getCell(entityId)
+		if (cell == null || cell == fromCell) return null
+		var blockedCells = [cell]
+		for (var blockedCell in Grid.blockedCells) if (blockedCell != fromCell) push(blockedCells, blockedCell)
+		Grid.setBlockedCells(blockedCells)
+		this.forecastByItem = [:]
+		if (enemyIndex == -1) return null
+		this.enemies[enemyIndex].cell = cell
+		this.threatOfEnemy[enemyIndex] = this.threatFor(enemyIndex, cell, 0, false)
 	}
 
 	/**
@@ -2228,9 +2524,9 @@ class Brain {
 		}
 		var landingsPredicted = 0
 		var landingsRight = 0
-		for (var enemyId : var landing in turn.predictedLandingCells) {
+		for (var entityId : var landing in turn.predictedLandingCells) {
 			landingsPredicted++
-			if (getCell(enemyId) == landing) landingsRight++
+			if (inArray(Grid.blockedCells, landing)) landingsRight++       // followMove: right even if the entity died since
 		}
 		debug("ESTIMATE hits " + round(turn.predictedHitDamage) + " " + realHitDamage
 			+ " maxlife " + round(turn.predictedMaxLifeDamage) + " " + realMaxLifeDamage
