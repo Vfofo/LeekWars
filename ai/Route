@@ -126,6 +126,9 @@ class Route {
 	/** The cells a group can be fired from once those of the mask `firedBefore` are (map cell -> any value). */
 	fireCellsOf(groupIndex, firedBefore) { return this.fireCellGroups[groupIndex] }
 
+	/** Where I stand once I have fired a group from `fireCell` (see MoveRoute: a swap moves me). */
+	cellAfterFiring(fireCell, groupIndex) { return fireCell }
+
 	/** Cells where the last group of `groupMask` is fired (see class comment). */
 	fireCellsAfter(groupMask, jumpUsed) {
 		var cacheKey = groupMask * 2 + jumpUsed
@@ -158,7 +161,7 @@ class Route {
 		if (mapContainsKey(this.reachableCellsCache, cacheKey)) return this.reachableCellsCache[cacheKey]
 		var startEntries = [:]
 		for (var cell : var fireEntry in this.fireCellsAfter(groupMask, jumpUsed)) {
-			startEntries[cell] = new RouteEntry(fireEntry.mpSpent, cell, -1, -1, -1)
+			startEntries[this.cellAfterFiring(cell, fireEntry.lastGroupIndex)] = new RouteEntry(fireEntry.mpSpent, cell, -1, -1, -1)
 		}
 		if (jumpUsed == 1 && this.jumpChip != null) {
 			// Jump origins by MP spent, cheapest first; a long jump (fewer origins) lands almost anywhere from any of them

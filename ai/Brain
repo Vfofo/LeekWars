@@ -152,6 +152,9 @@ class Action {
 		this.nextUseValue = 0
 	}
 
+	/** Whether it takes life from its enemy, at once or later. */
+	isAttack() { return this.aimCellByFireCell == null && !this.isMove && this.directDamage + this.lifeDamage + this.poisonDamage + this.novaDamage > 0 }
+
 	/** Whether it is an attack that its placement made possible. */
 	isAfterMove() { return this.placement != null && !this.isMove }
 
@@ -197,6 +200,8 @@ class Combination {
 	route                    // the Route its groups belong to: the plan's, or the MoveRoute of its Placement
 	fireCellGroupMask        // Route groups to visit
 	hasSummonedTarget        // one of its actions is fired at a summoned enemy
+	placement = null         // the Placement its last move belongs to, or null
+	needsKill = false        // V's rules allow its swap only if it makes a kill possible (Brain.respectsKillRule)
 
 	constructor(actionIndexes, nextPosition, tpCost, route, fireCellGroupMask, hasSummonedTarget) {
 		this.actionIndexes = actionIndexes
@@ -310,6 +315,8 @@ class Brain {
 	static PLACEMENTS_PER_TARGET = 3         // moves of one entity that are simulated, the best first
 	static MAX_COMBINATIONS_PER_PLACEMENT = 100
 	static MAX_ACTION_SETS_PER_PLACEMENT = 400
+	static SWAP_CANDIDATES = 8               // fire cells of a swap whose threat is looked at, those where I hit the most
+	static SWAP_KILL_MARGIN = 1.5            // a swap for a kill is looked at when my damage x this reaches the enemy's life (boosts, vulnerabilities)
 	static COMBINING_PLACEMENTS_SHARE = 0.5  // share of the turn's operations where their combining stops
 
 	me
@@ -320,6 +327,8 @@ class Brain {
 	enemies
 	alliedSummonCells                // cells of the bulbs and plants of my team
 	alliedBulbCells                  // entity id -> cell of its bulbs: those that can be moved
+	bulbThreatByKey                  // bulb id * 64 + enemy index -> Threat of my bulb on this enemy, built when first needed
+	leeksKilledWithoutSwap           // enemy index -> true: enemy leeks a Tactic of this planning kills without a swap meant for it
 	beamEntities                     // BeamEntity of everyone but me, when I have a laser
 	beamEntityByCell                 // the same by cell
 	threatOfEnemy                    // Threat per enemy, same order as enemies
@@ -439,6 +448,7 @@ class Brain {
 		if (hasLaser) for (var enemy in this.enemies) this.addBeamEntity(enemy.id, enemy.cell, true, false)
 		this.alliedSummonCells = []
 		this.alliedBulbCells = [:]
+		this.bulbThreatByKey = [:]
 		for (var allyId in getAliveAllies()) {
 			if (allyId == me.id) continue
 			var allyCell = getCell(allyId)
@@ -533,10 +543,17 @@ class Brain {
 		var combinations = this.combineActions(mostTp, jumpChip)
 		var bestTurn = null
 		var operationsLimit = getMaxOperations() * Brain.PLANNING_OPERATIONS_SHARE
-		for (var boostChoice in boostChoices) {
-			// Past the limit, keep the best turn found (no turn lost to too many operations)
-			if (bestTurn != null && getOperations() > operationsLimit) break
-			bestTurn = this.bestTurnWithBoost(boostChoice, combinations, jumpChip, bestTurn, operationsLimit)
+		// The swaps allowed only for a kill come last: no Tactic without them may do this kill
+		this.leeksKilledWithoutSwap = [:]
+		var usualCombinations = []
+		var combinationsForKill = []
+		for (var combination in combinations) push(combination.needsKill ? combinationsForKill : usualCombinations, combination)
+		for (var combinationsTried in count(combinationsForKill) == 0 ? [usualCombinations] : [usualCombinations, combinationsForKill]) {
+			for (var boostChoice in boostChoices) {
+				// Past the limit, keep the best turn found (no turn lost to too many operations)
+				if (bestTurn != null && getOperations() > operationsLimit) break
+				bestTurn = this.bestTurnWithBoost(boostChoice, combinationsTried, jumpChip, bestTurn, operationsLimit)
+			}
 		}
 		if (this.planningRecord != null) {
 			this.planningRecord.possibleActions = this.possibleActions
@@ -561,13 +578,21 @@ class Brain {
 		var combinations = this.extendCombination(new Combination([], 0, 0, this.route, 0, false), actionIndexes, tp, jumpChip,
 			Brain.MAX_COMBINATIONS, Brain.COMBINING_OPERATIONS_SHARE)
 		for (var placement in this.placements) {
-			var item = placement.item
 			for (var index = 0; index < count(actions); index++) if (this.canGoWith(placement, actions[index])) push(placement.actionIndexes, index)
-			var move = new Combination([placement.moveActionIndex], 0, item.cost + me.weaponSwapCost(item), placement.route, placement.route.moveBit,
+			var moveIndexes = []
+			var tpCost = 0
+			for (var move in placement.moves()) {
+				push(moveIndexes, move.moveActionIndex)
+				tpCost += move.item.cost + me.weaponSwapCost(move.item)
+			}
+			if (tpCost > tp) continue
+			var moves = new Combination(moveIndexes, 0, tpCost, placement.route, placement.route.movesMask,
 				placement.enemyIndex != -1 && this.enemies[placement.enemyIndex].isSummoned)
-			if (move.tpCost > tp) continue
-			pushAll(combinations, this.extendCombination(move, placement.actionIndexes, tp, jumpChip,
-				Brain.MAX_COMBINATIONS_PER_PLACEMENT, Brain.COMBINING_PLACEMENTS_SHARE))
+			for (var combination in this.extendCombination(moves, placement.actionIndexes, tp, jumpChip,
+				Brain.MAX_COMBINATIONS_PER_PLACEMENT, Brain.COMBINING_PLACEMENTS_SHARE)) {
+				combination.placement = placement
+				push(combinations, combination)
+			}
 		}
 		var allowedCombinations = []
 		for (var combination in combinations) if (this.respectsRules(combination)) push(allowedCombinations, combination)
@@ -576,12 +601,15 @@ class Brain {
 
 	/**
 	 * Whether `action` may be combined with the move of `placement`: the attacks it allows, and the
-	 * others. An item that hits the moved enemy on its new cell is not tried on its old one.
+	 * others. An item that hits the moved enemy on its new cell is not tried on its old one; after a
+	 * swap this goes for every enemy, and only vulnerabilities can come before it on its own target
+	 * (it is one itself).
 	 */
 	canGoWith(placement, action) {
 		if (action.placement != null) return action.placement == placement && !action.isMove
-		if (action.aimCellByFireCell != null || action.enemyIndex != placement.enemyIndex) return true
-		return !action.item.isDisplacement && (placement.itemsAfterMoveMask & (1 << action.item.index)) == 0
+		if (action.aimCellByFireCell != null) return true
+		if (action.enemyIndex == placement.enemyIndex && (action.item.isDisplacement || (placement.isSwap && !action.hasVulnerability))) return false
+		return !placement.canAttackAfter(action.item, action.enemyIndex)
 	}
 
 	/**
@@ -658,7 +686,8 @@ class Brain {
 
 	/**
 	 * V's rules on a whole set: a liberation on an enemy only with a hit on this enemy, a move of a
-	 * bulb only with an attack it makes possible.
+	 * bulb only with an attack it makes possible, a swap with an enemy leek only with an attack on it.
+	 * The other swaps allowed (Combination.needsKill) depend on what the Tactic kills: respectsKillRule.
 	 */
 	respectsRules(combination) {
 		var actions = this.possibleActions
@@ -666,15 +695,64 @@ class Brain {
 		if (count(indexes) == 0) return true
 		var first = actions[indexes[0]]
 		var needsAttackAfterMove = first.isMove && first.placement.isBlockingBulb
+		var swap = combination.placement != null && combination.placement.isSwap ? combination.placement : null
+		var isSwappedLeek = swap != null && swap.enemyIndex != -1 && !this.enemies[swap.enemyIndex].isSummoned
+		var isSwappedLeekAttacked = false
+		var isOtherLeekAttackedAfter = false
 		for (var index in indexes) {
 			var action = actions[index]
 			if (action.isAfterMove()) needsAttackAfterMove = false
+			if (swap != null && action.isAttack()) {
+				if (action.enemyIndex == swap.enemyIndex) isSwappedLeekAttacked = true
+				else if (action.isAfterMove()) isOtherLeekAttackedAfter = true
+			}
 			if (!action.needsHitOnEnemy()) continue
 			var isEnemyHit = false
 			for (var otherIndex in indexes) if (actions[otherIndex].enemyIndex == action.enemyIndex && actions[otherIndex].dealsHit()) isEnemyHit = true
 			if (!isEnemyHit) return false
 		}
+		if (swap != null && !(isSwappedLeek && isSwappedLeekAttacked)) {
+			combination.needsKill = true
+			if (!isOtherLeekAttackedAfter && !(isSwappedLeek && !mapIsEmpty(this.alliedBulbCells))) return false
+		}
 		return !needsAttackAfterMove
+	}
+
+	/**
+	 * V's rule for a swap that is not followed by an attack on the swapped leek: it must allow a
+	 * kill. Either my attacks after it kill another enemy leek that no Tactic kills without it, or one
+	 * of my bulbs can then kill the swapped leek (`isKilledByMyBulb`).
+	 */
+	respectsKillRule(actionSet, actions, enemyLifeAfter, isKilledByMyBulb) {
+		if (isKilledByMyBulb) return true
+		var swappedIndex = actionSet.combination.placement.enemyIndex
+		for (var actionUse in actionSet.actionUses) {
+			var action = actions[actionUse[0]]
+			if (action.isAfterMove() && action.isAttack() && action.enemyIndex != swappedIndex && enemyLifeAfter[action.enemyIndex] <= 0
+				&& !mapContainsKey(this.leeksKilledWithoutSwap, action.enemyIndex)) return true
+		}
+		return false
+	}
+
+	/**
+	 * Whether the swap makes one of my bulbs able to kill enemy `enemyIndex`, left with `life`: it
+	 * plays right after me. Not when the bulb already can where the enemy stands now.
+	 */
+	isKilledByMyBulbAt(enemyIndex, cell, life) {
+		var enemy = this.enemies[enemyIndex]
+		for (var bulbId : var bulbCell in this.alliedBulbCells) {
+			var key = bulbId * 64 + enemyIndex
+			if (!mapContainsKey(this.bulbThreatByKey, key)) {
+				var bulb = this.fighter(bulbId)
+				bulb.refreshSnapshot()
+				var threat = new Threat(bulb, enemy, bulbCell, bulb.mp, bulb.tp, false, !bulb.isAmputated)
+				push(threat.entitiesIgnoredByLineOfSight, enemy.id)
+				this.bulbThreatByKey[key] = threat
+			}
+			var bulbThreat = this.bulbThreatByKey[key]
+			if (bulbThreat.comboAgainstMeAt(cell).damage >= life && bulbThreat.comboAgainstMeAt(enemy.cell).damage < life) return true
+		}
+		return false
 	}
 
 	/** `bestTurn`, or a better one casting the buffs of `boostChoice` first. */
@@ -736,6 +814,9 @@ class Brain {
 					if (tpSpent > tp) continue
 					turn = this.simulateTurn(actionSet, actions, jumpUsed, endCells, tp - tpSpent, selfCasts)
 					if (this.unpaidWeaponSwaps(turn) > unpaidSwaps) continue
+				}
+				if (!combination.needsKill) for (var enemyIndex = 0; enemyIndex < count(this.enemies); enemyIndex++) {
+					if (turn.attackResult.enemyLives[enemyIndex] <= 0) this.leeksKilledWithoutSwap[enemyIndex] = true
 				}
 				// Attacks on a summoned enemy may be worth nothing if it survives them: they skip no other set
 				if (!combination.hasSummonedTarget) push(simulatedVariants, [tpSpent, mpLeft])
@@ -910,7 +991,7 @@ class Brain {
 				var isDebuffOnEnemy = item.debuffPercent > 0 && item.canTargetEnemies
 				if (!item.isReady() || item.cost > me.tp || (!item.isOffensive() && !item.isShackle() && !item.isDisplacement && !isDebuffOnEnemy)) continue
 				if (!item.isAllowedOn(enemy) || item.placesTarget()) continue
-				// Permutation (swapping places) is not planned; an amputated leek cannot use its weapons
+				// A swap is a Placement, see placeSwaps; an amputated leek cannot use its weapons
 				if (item.permutes || (item.isWeapon && me.isAmputated)) continue
 				var use = this.describeUse(item, enemyIndex)
 				var isUseful = use[3] + use[4] > 0
@@ -969,11 +1050,14 @@ class Brain {
 		for (var item in me.items) {
 			if (item.placesTarget() && item.isReady() && item.cost <= me.tp && !(item.isWeapon && me.isAmputated)) push(movingItems, item)
 		}
-		if (count(movingItems) == 0 || count(route.fireCellGroups) >= Route.MAX_GROUPS) return null
+		var swapItem = null
+		for (var item in me.items) if (item.permutes && item.isReady() && item.cost <= me.tp && !me.isDense) swapItem = item
+		if ((count(movingItems) == 0 && swapItem == null) || count(route.fireCellGroups) >= Route.MAX_GROUPS) return null
 		for (var enemyIndex = 0; enemyIndex < count(this.enemies); enemyIndex++) {
 			if (!this.enemies[enemyIndex].isSummoned && !this.enemies[enemyIndex].isImmovable) this.placeLeek(enemyIndex, movingItems, spots[enemyIndex], reachableCells)
 		}
 		if (count(this.attacksOutOfReach) > 0) this.placeBlockingBulbs(movingItems, reachableCells)
+		if (swapItem != null) this.placeSwaps(swapItem, spots)
 	}
 
 	/** The Action of `item` on enemy `enemyIndex` described by `use` (describeUse, just called), without its fire cells. */
@@ -1063,19 +1147,20 @@ class Brain {
 		var landingCell = placement.landingCell
 		this.addMove(placement, max(placement.item.attractsTarget ? 1 : 0, placement.threatCut))
 		var spot = new TargetSpot(landingCell, [me.id, placement.entityId], this.beamEntitiesAfterMove(placement.fromCell, -1))
+		placement.spot = spot
 		for (var usableAction in this.usableActions[enemyIndex]) {
 			var item = usableAction.item
 			if (item.isDisplacement || (item.killsOwnSummons && this.hitsMySummons(item, landingCell))) continue
 			var fireCells = spot.fireCells(item, reachableCells, me.longestLaserRange, usableAction.dealsHit())
 			if (mapIsEmpty(fireCells)) continue
-			placement.itemsAfterMoveMask = placement.itemsAfterMoveMask | (1 << item.index)
+			placement.addItemAfterMove(item, enemyIndex)
 			this.addActionsFrom(usableAction, fireCells, spot, -1, 0, placement)
 		}
 	}
 
 	/** Register `placement` and the action of its move. */
 	addMove(placement, displacementValue) {
-		placement.route = new MoveRoute(this.route, placement)
+		placement.route = new MoveRoute(placement.previous == null ? this.route : placement.previous.route, placement)
 		push(this.placements, placement)
 		var item = placement.item
 		var move
@@ -1087,10 +1172,150 @@ class Brain {
 			// A bulb of mine: nothing happens to the enemies
 			move = new Action(item, 0, new UseOutcome(), [0, 0], 0, 0, 0, 0, 0).firedFrom(placement.route.moveGroupIndex, -1, -1, placement)
 			move.aimCellByFireCell = [:]
-			for (var cell : var reachable in placement.fireCells) move.aimCellByFireCell[cell] = placement.landingCell
+			for (var cell : var reachable in placement.fireCells) move.aimCellByFireCell[cell] = placement.aimCell()
 		}
 		move.setMove()
 		push(this.possibleActions, move)
+	}
+
+	/**
+	 * Swaps (inversion) worth simulating: with each enemy leek where it stands or where a kept push or
+	 * attract leaves it, then with the bulbs, theirs and mine, when a kill is within my reach.
+	 */
+	placeSwaps(swapItem, spots) {
+		var previousPlacements = []
+		for (var placement in this.placements) if (!placement.isBlockingBulb && placement.item.cost + swapItem.cost <= this.me.tp) push(previousPlacements, placement)
+		for (var enemyIndex = 0; enemyIndex < count(this.enemies); enemyIndex++) {
+			var enemy = this.enemies[enemyIndex]
+			if (!this.canSwapWithLeek(enemy)) continue
+			for (var placement in this.bestSwapsWithLeek(swapItem, enemyIndex, spots[enemyIndex], null, Brain.PLACEMENTS_PER_TARGET)) this.addSwap(placement)
+			for (var previous in previousPlacements) {
+				if (previous.enemyIndex != enemyIndex) continue
+				for (var placement in this.bestSwapsWithLeek(swapItem, enemyIndex, previous.spot, previous, 1)) this.addSwap(placement)
+			}
+		}
+		for (var placement in this.bestSwapsForKill(swapItem, spots)) this.addSwap(placement)
+	}
+
+	/** A turret or a chest keeps its place. */
+	canSwapWithLeek(enemy) { return !enemy.isSummoned && !enemy.isImmovable && !enemy.isDense }
+
+	/** Cells I can fire `swapItem` from at a target on `spot`, after the move of `previous`: cell -> MP left there. */
+	swapCells(swapItem, spot, previous) {
+		var route = previous == null ? this.route : previous.route
+		var groupMask = previous == null ? 0 : route.movesMask
+		var mpLeftByCell = [:]
+		for (var jumpUsed = 0; jumpUsed <= (route.jumpChip == null ? 0 : 1); jumpUsed++) {
+			for (var cell : var entry in route.cellsReachableAfter(groupMask, jumpUsed)) {
+				var mpLeft = this.me.mp - entry.mpSpent
+				if (!mapContainsKey(mpLeftByCell, cell) || mpLeftByCell[cell] < mpLeft) mpLeftByCell[cell] = mpLeft
+			}
+		}
+		return spot.fireCells(swapItem, mpLeftByCell, 0, false)
+	}
+
+	/** What my items can do to `enemy` from `myCell` with `mpLeft` MP and `tpLeft` TP: me as its Threat. `idGone`: who will have left its cell. */
+	myThreatFrom(enemy, myCell, mpLeft, tpLeft, idGone) {
+		var myThreat = new Threat(this.me, enemy, myCell, mpLeft, tpLeft, false, !this.me.isAmputated)
+		push(myThreat.entitiesIgnoredByLineOfSight, idGone)
+		return myThreat
+	}
+
+	/**
+	 * The `maxCount` best swaps with the enemy leek `enemyIndex` standing on `spot`: the most damage I
+	 * can deal it from its cell, then also the least damage it can deal me there from my fire cell.
+	 */
+	bestSwapsWithLeek(swapItem, enemyIndex, spot, previous, maxCount) {
+		var me = this.me
+		var enemy = this.enemies[enemyIndex]
+		var tpLeft = me.tp - swapItem.cost - (previous == null ? 0 : previous.item.cost)
+		var myThreatByMpLeft = [:]
+		var candidates = []
+		for (var fireCell : var mpLeft in this.swapCells(swapItem, spot, previous)) {
+			if (!mapContainsKey(myThreatByMpLeft, mpLeft)) myThreatByMpLeft[mpLeft] = this.myThreatFrom(enemy, spot.cell, mpLeft, tpLeft, enemy.id)
+			var placement = Placement.swapWith(swapItem, enemy.id, enemyIndex, spot.cell, fireCell, previous)
+			placement.rankingValue = myThreatByMpLeft[mpLeft].comboAgainstMeAt(fireCell).damage
+			push(candidates, placement)
+		}
+		candidates = Brain.bestRanked(candidates, Brain.SWAP_CANDIDATES)
+		var threatNow = this.threatOfEnemy[enemyIndex].comboAgainstMeAt(me.cell).damage
+		for (var placement in candidates) {
+			placement.threatCut = (threatNow - this.threatFor(enemyIndex, placement.landingCell, 0, false).comboAgainstMeAt(spot.cell).damage) * this.threatCalibration
+			placement.rankingValue += placement.threatCut
+		}
+		return Brain.bestRanked(candidates, maxCount)
+	}
+
+	/** The `maxCount` placements with the highest ranking value, the best first. */
+	static bestRanked(placements, maxCount) {
+		var ranked = arraySort(placements, function(placementA, placementB) { return placementB.rankingValue - placementA.rankingValue })
+		var best = []
+		for (var position = 0; position < min(maxCount, count(ranked)); position++) push(best, ranked[position])
+		return best
+	}
+
+	/**
+	 * V's rule: I swap with a bulb, theirs or mine, only to kill an enemy leek. The swaps from which my
+	 * items come close to its life; the simulation then tells whether it dies.
+	 */
+	bestSwapsForKill(swapItem, spots) {
+		var me = this.me
+		var tpLeft = me.tp - swapItem.cost
+		var candidates = []
+		for (var leekIndex = 0; leekIndex < count(this.enemies); leekIndex++) {
+			var leek = this.enemies[leekIndex]
+			if (leek.isSummoned || Tactics.bestCombo(Tactics.rankOffensiveItems(me, leek), me, leek, tpLeft).damage * Brain.SWAP_KILL_MARGIN < leek.life) continue
+			for (var enemyIndex = 0; enemyIndex < count(this.enemies); enemyIndex++) {
+				var bulb = this.enemies[enemyIndex]
+				if (bulb.entityType == ENTITY_BULB && !bulb.isDense) this.addSwapsForKill(candidates, swapItem, leek, bulb.id, enemyIndex, spots[enemyIndex])
+			}
+			for (var bulbId : var bulbCell in this.alliedBulbCells) {
+				this.addSwapsForKill(candidates, swapItem, leek, bulbId, -1, new TargetSpot(bulbCell, null, this.beamEntityByCell))
+			}
+		}
+		return Brain.bestRanked(candidates, Brain.PLACEMENTS_PER_TARGET)
+	}
+
+	/** Add to `candidates` the swaps with the bulb on `bulbSpot` from which my items come close to killing `leek`. */
+	addSwapsForKill(candidates, swapItem, leek, bulbId, enemyIndex, bulbSpot) {
+		var me = this.me
+		var myThreatByMpLeft = [:]
+		for (var fireCell : var mpLeft in this.swapCells(swapItem, bulbSpot, null)) {
+			if (!mapContainsKey(myThreatByMpLeft, mpLeft)) myThreatByMpLeft[mpLeft] = this.myThreatFrom(leek, bulbSpot.cell, mpLeft, me.tp - swapItem.cost, bulbId)
+			var damage = myThreatByMpLeft[mpLeft].comboAgainstMeAt(leek.cell).damage
+			if (damage * Brain.SWAP_KILL_MARGIN < leek.life) continue
+			var placement = Placement.swapWith(swapItem, bulbId, enemyIndex, bulbSpot.cell, fireCell, null)
+			placement.rankingValue = damage - leek.life + mpLeft
+			push(candidates, placement)
+		}
+	}
+
+	/** Plan with the swap `placement`: its action, then my attacks on every enemy leek from the cells I reach after it. */
+	addSwap(placement) {
+		var me = this.me
+		this.addMove(placement, max(0, placement.threatCut))
+		var route = placement.route
+		var cellsAfterSwap = [:]
+		for (var jumpUsed = 0; jumpUsed <= (route.jumpChip == null ? 0 : 1); jumpUsed++) {
+			for (var cell : var entry in route.cellsReachableAfter(route.movesMask, jumpUsed)) cellsAfterSwap[cell] = true
+		}
+		var idsGone = [me.id, placement.entityId]
+		for (var enemyIndex = 0; enemyIndex < count(this.enemies); enemyIndex++) {
+			var enemy = this.enemies[enemyIndex]
+			if (enemy.isSummoned) continue
+			var isSwapped = enemyIndex == placement.enemyIndex
+			var targetCell = isSwapped ? placement.landingCell : enemy.cell
+			var spot = new TargetSpot(targetCell, idsGone, this.beamEntitiesAfterMove(placement.startCell(), isSwapped ? -1 : placement.landingCell))
+			for (var usableAction in this.usableActions[enemyIndex]) {
+				var item = usableAction.item
+				if (item.isDisplacement || (item.killsOwnSummons && (placement.enemyIndex == -1 || this.hitsMySummons(item, targetCell)))) continue
+				var fireCells = spot.fireCells(item, cellsAfterSwap, me.longestLaserRange, usableAction.dealsHit())
+				if (!isSwapped && !item.isLaser && item.needsLineOfSight) fireCells = placement.visibleAfter(fireCells, targetCell)
+				if (mapIsEmpty(fireCells)) continue
+				placement.addItemAfterMove(item, enemyIndex)
+				this.addActionsFrom(usableAction, fireCells, spot, -1, 0, placement)
+			}
+		}
 	}
 
 	/**
@@ -1422,6 +1647,8 @@ class Brain {
 		var anySpecialEffect = false
 		var landingCell = []             // where my displacement leaves each enemy, -1 if not moved
 		fill(landingCell, -1, enemyCount)
+		var placement = actionSet.combination.placement
+		if (placement != null && placement.enemyIndex != -1) landingCell[placement.enemyIndex] = placement.landingCell
 		for (var enemy in enemies) {
 			push(recastItemIds, [:])
 			push(relativeShieldNow, enemy.relativeShield)
@@ -1480,7 +1707,7 @@ class Brain {
 				newPoison[enemyIndex] += effectUses * action.poisonDamage
 				tpRemoved[enemyIndex] += effectUses * action.tpRemoved
 				mpRemoved[enemyIndex] += effectUses * action.mpRemoved
-				if (action.landingCell != -1) landingCell[enemyIndex] = action.landingCell
+				if (action.landingCell != -1 && !action.isMove) landingCell[enemyIndex] = action.landingCell
 				mySelfDamage += uses * action.selfDamage
 				mySelfVulnerability += effectUses * action.selfRelativeVulnerability
 				if (item.hasSelfEffects) {
@@ -1558,6 +1785,16 @@ class Brain {
 		}
 		// V's rule: a laser goes through one of my summons only in a Tactic that kills its target
 		for (var enemyIndex in enemiesToKill) if (enemyLifeAfter[enemyIndex] > 0) return null
+		if (placement != null && placement.isSwap) {
+			var swappedIndex = placement.enemyIndex
+			var isKilledByMyBulb = swappedIndex != -1 && !enemies[swappedIndex].isSummoned && enemyLifeAfter[swappedIndex] > 0
+				&& this.isKilledByMyBulbAt(swappedIndex, placement.landingCell, enemies[swappedIndex].life - directDealt[swappedIndex] - lifeDamageDealt[swappedIndex])
+			if (actionSet.combination.needsKill && !this.respectsKillRule(actionSet, actions, enemyLifeAfter, isKilledByMyBulb)) return null
+			if (isKilledByMyBulb) {
+				enemyLifeAfter[swappedIndex] = 0
+				areAllAlive = false
+			}
+		}
 		// Erosion of the poison ticking at the start of their turn
 		for (var enemyIndex = 0; enemyIndex < enemyCount; enemyIndex++) {
 			enemyTotalLifeAfter[enemyIndex] -= (enemies[enemyIndex].life - directDealt[enemyIndex] - lifeDamageDealt[enemyIndex]
@@ -1716,8 +1953,7 @@ class Brain {
 		turn.predictedMaxLifeDamage = predictedMaxLifeDamage
 		turn.predictedMyLifeChange = min(result.lifeGained, me.totalLife - me.life + (turn.maxLifeFirst ? turn.selfCast.maxLife : 0)) - mySelfDamage - damageReturned
 		turn.predictedMpRemoved = predictedMpRemoved
-		var first = count(actionSet.actionUses) == 0 ? null : actions[actionSet.actionUses[0][0]]
-		if (first != null && first.isMove) predictedLandingCells[first.placement.entityId] = first.placement.landingCell    // a bulb of mine too
+		if (placement != null) predictedLandingCells[placement.entityId] = placement.landingCell    // a bulb of mine too
 		turn.predictedLandingCells = predictedLandingCells
 		return turn
 	}
@@ -2443,10 +2679,11 @@ class Brain {
 				continue
 			}
 			if (!enemy.isAlive() || me.tp < item.cost + me.weaponSwapCost(item)) break
-			if (action.isMove) me.useItemOnCell(item, action.landingCell)
+			if (action.isMove) me.useItemOnCell(item, action.placement.aimCell())
 			else if (item.isLaser) me.useItemOnCell(item, item.laserAimCell(me.cell, enemy.cell))
 			else me.useItemOn(item, enemy.id)
 		}
+		if (action.isMove && action.placement.isSwap) me.cell = getCell(me.id)
 		if (action.isMove) this.followMove(action.placement.entityId, action.placement.enemyIndex, action.placement.fromCell)
 		else if (item.isDisplacement) this.followMove(enemy.id, action.enemyIndex, enemy.cell)
 	}
