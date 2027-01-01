@@ -25,8 +25,11 @@ class Threat {
 	enemyMp
 	enemyTp
 	mpBuffedThreat = null    // the same enemy after casting its best MP buff, or null
+	static lastId = 0
+	id                       // from 1, unique: names it in the caches
 
 	constructor(enemy, me, enemyCell, enemyMp, enemyTp, considerMpBuff, weaponsUsable) {
+		this.id = ++Threat.lastId
 		this.enemy = enemy
 		this.me = me
 		this.enemyCell = enemyCell
@@ -104,23 +107,65 @@ class Threat {
 }
 
 /**
+ * The items that hit `targetCell` after walking at most `movementPoints` MP, depending on the cell
+ * walked from. Per item: the free cells of its launch zone in line of sight, then one step of
+ * spreading per MP, all as CellSets. The mask of a cell is read when first asked.
+ */
+class ItemsInReach {
+	itemBits                 // bit of each item in the masks
+	startCellsByItem = []    // per item: CellSet of the cells it can walk from
+	big_integer allFireCells = 0L    // CellSet of the cells from which at least one item hits
+	maskByCell = [:]
+
+	/** `freeCells`: CellSet of the cells it can walk on. */
+	constructor(items, itemBits, targetCell, movementPoints, ignoredEntities, big_integer freeCells) {
+		this.itemBits = itemBits
+		big_integer testedCells = 0L     // line of sight, shared by the items
+		big_integer visibleCells = 0L
+		for (var item in items) {
+			big_integer fireCells = freeCells & CellSet.launchZone(targetCell, item.minRange, item.maxRange, item.launchType)
+			if (item.needsLineOfSight) {
+				big_integer untestedCells = fireCells ^ (fireCells & testedCells)
+				testedCells = testedCells | fireCells
+				for (var bit = trailingZeros(untestedCells); bit >= 0; bit = trailingZeros(untestedCells)) {
+					if (lineOfSight(CellSet.CELL_BY_BIT[bit], targetCell, ignoredEntities)) visibleCells = setBit(visibleCells, bit)
+					untestedCells = setBit(untestedCells, bit, 0)
+				}
+				fireCells = fireCells & visibleCells
+			}
+			this.allFireCells = this.allFireCells | fireCells
+			if (fireCells != 0L) for (var step = 0; step < movementPoints; step++) fireCells = CellSet.spread(fireCells, freeCells)
+			push(this.startCellsByItem, fireCells)
+		}
+	}
+
+	maskFrom(cell) {
+		if (mapContainsKey(this.maskByCell, cell)) return this.maskByCell[cell]
+		var bit = CellSet.BIT_BY_CELL[cell]
+		var mask = 0
+		for (var position = 0; position < count(this.itemBits); position++) {
+			if (testBit(this.startCellsByItem[position] as big_integer, bit)) mask = mask | this.itemBits[position]
+		}
+		this.maskByCell[cell] = mask
+		return mask
+	}
+}
+
+/**
  * Reach: what `attacker` can do to `target` on its next turn, depending on the cell it starts
  * from, walking only (its MP, no jump or displacement): its reach map.
  *
  * The target stands on `targetCell`, where my Tactic may have moved it.
- * For each of its ready offensive items, the cells that hit the target's cell (range, shape,
- * line of sight) are found once, then one breadth-first search outward from them marks every
- * cell within the attacker's MP of a shot with the item's bit. The best combo per mask of items
- * in reach is cached, so a query per cell is two lookups. Used instead of any distance test.
+ * ItemsInReach tells the items it can fire from a cell after walking. The best combo per mask of
+ * items in reach is cached, so a query per cell is two lookups. Used instead of any distance test.
  */
 class Reach {
 	attacker
 	target
 	targetCell
 	rankedItems              // the attacker's ready offensive items ranked on the target
-	itemMaskByCell           // cell -> mask of the items it can fire on the target after walking
+	itemsInReach             // ItemsInReach: mask of the items it can fire on the target after walking, per cell
 	comboByItemMask = [:]
-	allFireCells = []        // cells from which at least one item hits the target
 	mpToFireByCell = null    // cell -> MP to walk to a shot (any MP), built when first needed
 	static UNREACHABLE = 999
 
@@ -133,35 +178,9 @@ class Reach {
 		for (var item in this.rankedItems) push(itemBits, 1 << item.index)
 		// The attacker will have walked away from its cell, the target too if it was moved: ignored by the line of sight
 		var isMoved = targetCell != target.cell
-		if (isMoved) Grid.moveBlockedCell(target.cell, targetCell)
-		this.itemMaskByCell = Reach.itemMasks(this.rankedItems, itemBits, targetCell, movementPoints, isMoved ? [attacker.id, target.id] : [attacker.id], this.allFireCells)
-		if (isMoved) Grid.moveBlockedCell(targetCell, target.cell)
-	}
-
-	/**
-	 * Cell -> mask of the `items` (bit of each in `itemBits`) that hit `targetCell` after walking
-	 * at most `movementPoints` MP from there. Their fire cells are added to `allFireCells` unless null.
-	 */
-	static itemMasks(items, itemBits, targetCell, movementPoints, ignoredEntities, allFireCells) {
-		var itemMaskByCell = []
-		fill(itemMaskByCell, 0, Grid.CELL_COUNT)
-		var hasLineOfSightFrom = [:]      // shared by the items
-		for (var position = 0; position < count(items); position++) {
-			var item = items[position]
-			var fireCells = []
-			for (var cell in Grid.freeCellsWithinRange(targetCell, item.minRange, item.maxRange)) {
-				if (!Grid.matchesLaunchType(item.launchType, cell, targetCell)) continue
-				if (item.needsLineOfSight) {
-					if (!mapContainsKey(hasLineOfSightFrom, cell)) hasLineOfSightFrom[cell] = lineOfSight(cell, targetCell, ignoredEntities)
-					if (!hasLineOfSightFrom[cell]) continue
-				}
-				push(fireCells, cell)
-				if (allFireCells != null) push(allFireCells, cell)
-			}
-			var itemBit = itemBits[position]
-			for (var cell in Grid.cellsReachableFromAny(fireCells, movementPoints)) itemMaskByCell[cell] = itemMaskByCell[cell] | itemBit
-		}
-		return itemMaskByCell
+		big_integer freeCells = CellSet.currentFreeCells()
+		if (isMoved) freeCells = setBit(setBit(freeCells, CellSet.BIT_BY_CELL[target.cell]), CellSet.BIT_BY_CELL[targetCell], 0)
+		this.itemsInReach = new ItemsInReach(this.rankedItems, itemBits, targetCell, movementPoints, isMoved ? [attacker.id, target.id] : [attacker.id], freeCells)
 	}
 
 	/**
@@ -174,7 +193,7 @@ class Reach {
 			fill(mpToFireByCell, Reach.UNREACHABLE, Grid.CELL_COUNT)
 			var isMoved = this.targetCell != this.target.cell
 			if (isMoved) Grid.moveBlockedCell(this.target.cell, this.targetCell)
-			for (var reachedCell in Grid.cellsReachableFromAny(this.allFireCells, Reach.UNREACHABLE)) mpToFireByCell[reachedCell] = Grid.MP_COST[reachedCell]
+			for (var reachedCell in Grid.cellsReachableFromAny(CellSet.toList(this.itemsInReach.allFireCells), Reach.UNREACHABLE)) mpToFireByCell[reachedCell] = Grid.MP_COST[reachedCell]
 			if (isMoved) Grid.moveBlockedCell(this.targetCell, this.target.cell)
 			this.mpToFireByCell = mpToFireByCell
 		}
@@ -182,11 +201,11 @@ class Reach {
 	}
 
 	/** Whether comboFrom(cell) is already computed. */
-	isComboKnownFrom(cell) { return mapContainsKey(this.comboByItemMask, this.itemMaskByCell[cell]) }
+	isComboKnownFrom(cell) { return mapContainsKey(this.comboByItemMask, this.itemsInReach.maskFrom(cell)) }
 
 	/** Best Combo the attacker can land on the target next turn when it starts from `cell`. */
 	comboFrom(cell) {
-		var itemMask = this.itemMaskByCell[cell]
+		var itemMask = this.itemsInReach.maskFrom(cell)
 		if (mapContainsKey(this.comboByItemMask, itemMask)) return this.comboByItemMask[itemMask]
 		// The items' per-use fields hold the last target they were ranked on: rank them on this one again
 		this.rankedItems = Tactics.rankOffensiveItems(this.attacker, this.target)

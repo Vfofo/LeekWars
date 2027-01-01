@@ -66,7 +66,8 @@ class Route {
 	displacementGroupsByEnemy = [:]  // enemy index -> mask of its displacement groups
 	nonVulnerabilityGroupsByEnemy = [:]  // enemy index -> mask of its groups without vulnerability
 	sightTargetByGroup = []      // group index -> cell its shots must see, or one of the values above
-	endCellGroupsByKey = [:]     // Brain's cache: groupMask * 2 + jumpUsed -> EndCellGroups when the enemies keep their cell, MP and weapons
+	endCellGroupsByKey = [:]     // Brain's cache: groupMask * 2 + jumpUsed -> key of the living enemies' Threats -> EndCellGroups
+	fewestMpByKey = [:]          // groupMask * 2 + jumpUsed -> MP spent on the cheapest cell reached
 	isVulnerabilityGroup = []    // group index -> true if its action lowers the enemy's shields
 	fireCellsCache = [:]         // groupMask * 2 + jumpUsed -> map cell -> RouteEntry
 	reachableCellsCache = [:]    // groupMask * 2 + jumpUsed -> map cell -> RouteEntry
@@ -186,6 +187,16 @@ class Route {
 		var reachableCells = this.expandByWalking(startEntries, groupMask)
 		this.reachableCellsCache[cacheKey] = reachableCells
 		return reachableCells
+	}
+
+	/** MP spent on the cheapest of cellsReachableAfter(groupMask, jumpUsed), my MP if none. */
+	fewestMpSpentAfter(groupMask, jumpUsed) {
+		var cacheKey = groupMask * 2 + jumpUsed
+		if (mapContainsKey(this.fewestMpByKey, cacheKey)) return this.fewestMpByKey[cacheKey]
+		var fewestMpSpent = this.movementPoints
+		for (var cell : var entry in this.cellsReachableAfter(groupMask, jumpUsed)) if (entry.mpSpent < fewestMpSpent) fewestMpSpent = entry.mpSpent
+		this.fewestMpByKey[cacheKey] = fewestMpSpent
+		return fewestMpSpent
 	}
 
 	/** Cells the jump chip can land on from `originCell` (free, in range, in sight if it needs it), cached for the turn. */

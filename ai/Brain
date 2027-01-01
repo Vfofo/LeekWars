@@ -793,9 +793,7 @@ class Brain {
 				if (tpSpent > tp) continue
 				var endCells = combination.endCells(jumpUsed)
 				if (mapIsEmpty(endCells)) continue
-				var fewestMpSpent = me.mp
-				for (var cell : var entry in endCells) if (entry.mpSpent < fewestMpSpent) fewestMpSpent = entry.mpSpent
-				var mpLeft = me.mp - fewestMpSpent
+				var mpLeft = me.mp - combination.route.fewestMpSpentAfter(combination.fireCellGroupMask, jumpUsed)
 				// Skipped when one already simulated costs no more TP and leaves as many MP (it was worth more)
 				var dominated = false
 				for (var variant in simulatedVariants) {
@@ -1812,17 +1810,17 @@ class Brain {
 		var threats = []
 		var predictedMpRemoved = 0
 		var predictedLandingCells = [:]
-		var areThreatsUnchanged = true
+		var threatsKey = 0               // the Threats of the enemies still alive
 		for (var enemyIndex = 0; enemyIndex < enemyCount; enemyIndex++) {
 			var enemy = enemies[enemyIndex]
 			var isAmputated = anySpecialEffect && amputated[enemyIndex]
 			if (landingCell[enemyIndex] == -1 && mpRemoved[enemyIndex] == 0 && !isAmputated) push(threats, this.threatOfEnemy[enemyIndex])
 			else {
-				areThreatsUnchanged = false
 				push(threats, this.threatFor(enemyIndex, landingCell[enemyIndex] == -1 ? enemy.cell : landingCell[enemyIndex], mpRemoved[enemyIndex], isAmputated))
 				predictedMpRemoved += mpRemoved[enemyIndex]
 				if (landingCell[enemyIndex] != -1) predictedLandingCells[enemy.id] = landingCell[enemyIndex]
 			}
+			threatsKey = threatsKey * 1000003 + (enemyLifeAfter[enemyIndex] > 0 ? threats[enemyIndex].id : 0)
 		}
 		// Share of each enemy's combo its TP left allows (TP shackles), x its critical hits lost
 		// (agility shackles); the share of its direct damage its strength left allows
@@ -1837,15 +1835,16 @@ class Brain {
 			}
 			push(shareOf, share)
 		}
-		// Their answer on each group of end cells
-		var cellGroups = null
+		// Their answer on each group of end cells: it depends on where we all stand, not on my boost
+		var cellGroups
 		var routeKey = actionSet.combination.fireCellGroupMask * 2 + jumpUsed
 		var knownCellGroups = actionSet.combination.route.endCellGroupsByKey
-		var isCacheable = areThreatsUnchanged && areAllAlive
-		if (isCacheable && mapContainsKey(knownCellGroups, routeKey)) cellGroups = knownCellGroups[routeKey]
+		if (!mapContainsKey(knownCellGroups, routeKey)) knownCellGroups[routeKey] = [:]
+		var cellGroupsByThreats = knownCellGroups[routeKey]
+		if (mapContainsKey(cellGroupsByThreats, threatsKey)) cellGroups = cellGroupsByThreats[threatsKey]
 		else {
 			cellGroups = this.groupEndCells(endCells, threats, enemyLifeAfter)
-			if (isCacheable) knownCellGroups[routeKey] = cellGroups
+			cellGroupsByThreats[threatsKey] = cellGroups
 		}
 		var calibration = this.threatCalibration
 		for (var cellGroup in cellGroups) {
@@ -2010,18 +2009,35 @@ class Brain {
 	 * the cell my Tactic moved it to, -1 if none.
 	 */
 	chooseCellOf(cellGroup, enemyLifeAfter, landingCell) {
-		var bestMpToFire = 0
-		var bestMpSpent = 0
+		var reaches = []                 // mine on every enemy still alive, the summoned ones left out
+		for (var enemyIndex = 0; enemyIndex < count(enemyLifeAfter); enemyIndex++) {
+			if (enemyLifeAfter[enemyIndex] > 0 && !this.enemies[enemyIndex].isSummoned) push(reaches, this.myReach(enemyIndex, landingCell[enemyIndex]))
+		}
+		var mostDamage = -1
+		var bestCells = []
 		for (var cell : var entry in cellGroup.entryByCell) {
-			var damage = this.myNextTurnDamageOnLiving(cell, enemyLifeAfter, landingCell)
-			if (cellGroup.bestCell != -1 && damage < cellGroup.nextTurnDamage) continue
-			var mpToFire = this.myMpToFire(cell, enemyLifeAfter, landingCell)
-			if (cellGroup.bestCell != -1 && damage == cellGroup.nextTurnDamage
-				&& (mpToFire > bestMpToFire || (mpToFire == bestMpToFire && entry.mpSpent >= bestMpSpent))) continue
+			var damage = 0
+			for (var reach in reaches) damage += this.myNextTurnDamageFrom(cell, reach)
+			if (damage < mostDamage) continue
+			if (damage > mostDamage) {
+				mostDamage = damage
+				bestCells = []
+			}
+			push(bestCells, cell)
+		}
+		cellGroup.nextTurnDamage = mostDamage
+		cellGroup.bestCell = bestCells[0]
+		if (count(bestCells) == 1) return null
+		var bestMpToFire = Reach.UNREACHABLE + 1
+		var bestMpSpent = 0
+		for (var cell in bestCells) {
+			var mpToFire = Reach.UNREACHABLE
+			for (var reach in reaches) mpToFire = min(mpToFire, reach.mpToFire(cell))
+			var mpSpent = cellGroup.entryByCell[cell].mpSpent
+			if (mpToFire > bestMpToFire || (mpToFire == bestMpToFire && mpSpent >= bestMpSpent)) continue
 			cellGroup.bestCell = cell
-			cellGroup.nextTurnDamage = damage
 			bestMpToFire = mpToFire
-			bestMpSpent = entry.mpSpent
+			bestMpSpent = mpSpent
 		}
 	}
 
@@ -2177,24 +2193,6 @@ class Brain {
 		}
 	}
 
-	/** My damage next turn from `cell` on every enemy still alive (`enemyLifeAfter` > 0), the summoned ones left out. */
-	myNextTurnDamageOnLiving(cell, enemyLifeAfter, landingCell) {
-		var damage = 0
-		for (var enemyIndex = 0; enemyIndex < count(enemyLifeAfter); enemyIndex++) {
-			if (enemyLifeAfter[enemyIndex] > 0 && !this.enemies[enemyIndex].isSummoned) damage += this.myNextTurnDamageFrom(cell, enemyIndex, landingCell[enemyIndex])
-		}
-		return damage
-	}
-
-	/** Fewest MP I must walk from `cell` to a shot on an enemy still alive and not summoned (Reach.UNREACHABLE if none). */
-	myMpToFire(cell, enemyLifeAfter, landingCell) {
-		var fewestMp = Reach.UNREACHABLE
-		for (var enemyIndex = 0; enemyIndex < count(enemyLifeAfter); enemyIndex++) {
-			if (enemyLifeAfter[enemyIndex] > 0 && !this.enemies[enemyIndex].isSummoned) fewestMp = min(fewestMp, this.myReach(enemyIndex, landingCell[enemyIndex]).mpToFire(cell))
-		}
-		return fewestMp
-	}
-
 	/**
 	 * My Reach on enemy `enemyIndex` next turn (walking with my MP), on the cell my Tactic moved it
 	 * to (`landingCell`, -1: not moved). Built once per planning.
@@ -2208,11 +2206,10 @@ class Brain {
 	}
 
 	/**
-	 * My damage on enemy `enemyIndex` next turn when I start from `cell`, walking with my MP
-	 * (my Reach on it: range, shape and line of sight from the cells I can walk to).
+	 * My damage next turn on the enemy of `reach` (my Reach on it) when I start from `cell`, walking
+	 * with my MP (range, shape and line of sight from the cells I can walk to).
 	 */
-	myNextTurnDamageFrom(cell, enemyIndex, landingCell) {
-		var reach = this.myReach(enemyIndex, landingCell)
+	myNextTurnDamageFrom(cell, reach) {
 		var boost = this.currentBoost
 		if (boost == null || boost.isEmpty() || reach.isComboKnownFrom(cell)) return reach.comboFrom(cell).damage
 		// The combos of the reach are those of my stats without the boost being tried
