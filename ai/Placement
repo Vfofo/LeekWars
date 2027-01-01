@@ -8,7 +8,7 @@
  * V's rules for a swap: with an enemy leek if the same Tactic attacks it, if one of my bulbs can
  * then kill it, or if it allows me to kill another enemy leek; with a bulb (theirs or ours) only if
  * it allows me to kill an enemy leek (see Brain.respectsRules and Brain.respectsKillRule); with an
- * allied leek to heal it; with my team's bulbs and plants also when no other Tactic saves me from a
+ * allied leek to heal it or to attack an enemy leek out of reach otherwise; with my team's bulbs and plants also when no other Tactic saves me from a
  * possible death and this one does (see Brain.combineEscapes).
  * At most one push or attract, then one swap per Tactic (`previous`).
  *
@@ -75,7 +75,8 @@ class Placement {
 	threatCut = 0            // damage of the moved leek it prevents on my start cell
 	route = null             // MoveRoute, once kept
 	isSwap = false           // I take the place of the entity, which lands on my fire cell
-	allyLifeGained = 0       // swap with an allied leek: the life it gains
+	allyLeek = null          // swap with an allied leek: its Fighter
+	allyHeal = 0             // and the heal it has room for
 	isEscape = false         // swap allowed only if it saves me from a possible death
 	previous = null          // swap: the Placement of the same entity fired before it, or null
 	spot = null              // where its entity stands after it, when it is an enemy leek
