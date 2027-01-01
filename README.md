@@ -13,6 +13,7 @@ A LeekScript v4 AI for [Leek Wars](https://leekwars.com), written from scratch (
 | `Fighter` | `Fighter` (per-turn snapshot of any entity: stats, items) and `Me` (using items, moving, jumping). |
 | `Tactics` | Best TP split over a set of items on one target (`Combo`), for me and for the enemies. |
 | `Threat` | What one enemy can deal me next turn depending on the cell I end on (its reachable cells and its items' launch zones are `CellSet`s), and what I can deal from each cell (`Reach`, `ItemsInReach`, with `CellSet`s too). |
+| `Contagion` | How the Covid chip spreads: who is infected (now, or by the Tactic), the cells where they can infect me before my next turn, and the enemies I infect from my end cell. |
 | `Route` | Fewest MP to fire a set of actions in any order, walking and jumping (subset dynamic programming over fire-cell groups). |
 | `Placement` | Moving an entity with a push or an attract before attacking (`Placement`): an enemy leek, or a bulb that blocks an attack on one; or swapping places with an enemy leek, with any bulb when it allows a kill, with an allied leek to heal it or to attack an enemy leek out of reach otherwise, or with a bulb or plant of its team when nothing else saves it from a possible death (inversion); where its target stands then (`TargetSpot`) and the routes with attacks after the move (`MoveRoute`). |
 | `Laser` | Cells a laser hits an enemy from through the entities in between, and who else its beam hits (never an allied leek or turret; through our own bulb only to kill). |
@@ -24,7 +25,7 @@ A LeekScript v4 AI for [Leek Wars](https://leekwars.com), written from scratch (
 ## Install in Leek Wars
 
 Create one AI per file in the same editor folder, named exactly like the file (each file includes what it uses, so every one compiles on its own)
-(`Main`, `Grid`, `CellSet`, `Item`, `Fighter`, `Tactics`, `Threat`, `Route`, `Placement`, `Laser`, `Bulb`, `Boost`, `FightLog`, `Brain`), LeekScript version 4, and give `Main` to the leek.
+(`Main`, `Grid`, `CellSet`, `Item`, `Fighter`, `Tactics`, `Threat`, `Contagion`, `Route`, `Placement`, `Laser`, `Bulb`, `Boost`, `FightLog`, `Brain`), LeekScript version 4, and give `Main` to the leek.
 
 ## Local testing
 
@@ -41,7 +42,7 @@ sides, with vulnerability, nova, life damage and steal life items), `mirror_1v2.
 `mirror_stats.json` / `mirror_stats_1v2.json` (stat buffs, stat shackles, damage return, j_laser, sword,
 enhanced lightninger, destroyer), `mirror_stats_life*.json` (prism, vaccine, vitality, nova vitality, shields, heals),
 `mirror_summon*.json` (attack bulbs and plants; `mirror_summon_support*.json`: savant, tactician, wizard, healer, metallic), `mirror_bulb_move*.json` (bulbs in the way, with grapple and boxing glove), `mirror_swap*.json` (the same with inversion; `mirror_swap_2v2.json`: with an allied leek), `mirror_cleanse*.json` (liberation, antidote, manumission, hemorrhage,
-covid, superinfection, sabers), `mirror_laser*.json` (four lasers, with bulbs and plants to shoot through). The test leeks have 10 RAM: the generator equips 10 chips at most.
+covid, superinfection, sabers), `mirror_covid*.json` (poisons with Covid, 500 magic), `mirror_laser*.json` (four lasers, with bulbs and plants to shoot through). The test leeks have 10 RAM: the generator equips 10 chips at most.
 The summary also compares what the AI predicted for its own actions with what happened (hits, max life lost, its own
 life change, MP taken by shackles, enemies' landing cells) and shows the most operations used in one turn.
 
@@ -83,13 +84,18 @@ at 400 000 of the 500 000 characters the game allows per fight and farmer. Bulbs
   longer deal, life I steal), and they die with their summoner. My leek only uses on them the items that harm nothing
   else (burning) and those with a cooldown of 0 or 1 turn (`Item.isAllowedOn`). Killing a turret wins; a chest is only
   needed to win in a chest hunt.
+- Covid: at the end of each carrier's turn it spreads to everyone within 2 cells. When somebody carries it, or my Tactic
+  infects an enemy, every cell a carrier can reach by walking (MP buff included), plus 2 cells, costs me one tick at the
+  start of my next turn. If I end my turn infected, each enemy within 2 cells takes one tick at the start of its turn,
+  after its heals over time and before it acts: it can die from it. Someone already infected takes nothing more, and an
+  antidote on myself stops my spread, not the one of the others.
+- A poison kills an enemy only if its heals over time, ticking first, do not save it.
 - Summons: a bulb is one of the items a Tactic can hold. `BulbForecast` plays its first turn before I cast the chip
   (stats from the game's formula, reach from the cells I can summon it on): its shields, heals and max life count before
   the enemies' answer, its damage on them, its buffs and next turns in the readiness of the situation. So a bulb is
   summoned only when that situation is better. See "My bulbs" below.
 - Rare effects: resurrection (a dead ally, non-summons first), states (unhealable: no heal for the
-  enemy next turn; amputated: its answer without weapons), propagation (the poison also counts on the other enemies
-  near the target), superinfection (a share of the poisons on the target, at once).
+  enemy next turn; amputated: its answer without weapons), superinfection (a share of the poisons on the target, at once).
 
 ### My bulbs
 

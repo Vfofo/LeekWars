@@ -209,7 +209,7 @@ class Item {
 	resurrects = false
 	permutes = false        // swaps the caster and its target
 	healOnAlly = 0          // heal of an item also fired at enemies, when fired at an ally (x the caster's healMultiplier)
-	propagationDistance = 0 // its poison spreads to the entities this close to its target
+	spreadsPoison = false   // Covid: its poison spreads to the entities near its carrier (see Contagion)
 	superinfectionPercent = 0   // deals at once this % of the poisons on its target (x critical hits, at most 100 %)
 	statesOnTarget = []     // harmful states (Item.STATE_*) put on the target
 	turnsOfStates = 1
@@ -505,7 +505,7 @@ class Item {
 
 	readPermutation(effect) { this.permutes = true }
 
-	readPropagation(effect) { this.propagationDistance = effect[1] }
+	readPropagation(effect) { this.spreadsPoison = true }
 
 	readSuperinfection(effect) { if (this.isFiredAtEnemy) this.superinfectionPercent += Item.averageValue(effect) }
 
@@ -516,15 +516,16 @@ class Item {
 		if (effect[3] > this.turnsOfStates) this.turnsOfStates = effect[3]
 	}
 
-	/** Game rule: whether its effects can land on `target` (a Fighter). */
-	canAffect(target) { return target.isSummoned || !this.onlyHarmsSummons }
+	/** Game rule: whether its effects can land on `target` (a Fighter). Covid does nothing to someone already infected. */
+	canAffect(target) { return this.spreadsPoison ? target.infection == null : target.isSummoned || !this.onlyHarmsSummons }
 
 	/**
 	 * Whether my leek may use it on `target` (a Fighter). V's rule: on a summoned entity, only the
 	 * items that harm nothing else, and those with no cooldown or a cooldown of 1 turn.
 	 */
 	isAllowedOn(target) {
-		if (!target.isSummoned) return !this.onlyHarmsSummons
+		if (!this.canAffect(target)) return false
+		if (!target.isSummoned) return true
 		return this.onlyHarmsSummons || this.cooldownTurns() <= Item.SUMMONED_TARGET_MAX_COOLDOWN
 	}
 
