@@ -208,6 +208,7 @@ class Item {
 	summonTemplate = 0      // bulb template id summoned (0: none)
 	resurrects = false
 	permutes = false        // swaps the caster and its target
+	healOnAlly = 0          // heal of an item also fired at enemies, when fired at an ally (x the caster's healMultiplier)
 	propagationDistance = 0 // its poison spreads to the entities this close to its target
 	superinfectionPercent = 0   // deals at once this % of the poisons on its target (x critical hits, at most 100 %)
 	statesOnTarget = []     // harmful states (Item.STATE_*) put on the target
@@ -325,7 +326,9 @@ class Item {
 	readEffect(effect) {
 		if ((effect[5] & EFFECT_MODIFIER_STACKABLE) != 0) this.isStackable = true
 		var reader = Item.EFFECT_READERS[effect[0]]
-		if (reader != null && this.effectReachesItsTarget(effect)) reader(this, effect)
+		if (this.effectReachesItsTarget(effect)) {
+			if (reader != null) reader(this, effect)
+		} else if (effect[0] == EFFECT_HEAL && (effect[4] & EFFECT_TARGET_ALLIES) != 0) this.healOnAlly += Item.averageValue(effect)
 		this.lastEffectType = effect[0]
 		this.lastEffectValue = Item.averageValue(effect)
 	}

@@ -14,7 +14,7 @@ A LeekScript v4 AI for [Leek Wars](https://leekwars.com), written from scratch (
 | `Tactics` | Best TP split over a set of items on one target (`Combo`), for me and for the enemies. |
 | `Threat` | What one enemy can deal me next turn depending on the cell I end on (its reachable cells and its items' launch zones are `CellSet`s), and what I can deal from each cell (`Reach`, `ItemsInReach`, with `CellSet`s too). |
 | `Route` | Fewest MP to fire a set of actions in any order, walking and jumping (subset dynamic programming over fire-cell groups). |
-| `Placement` | Moving an entity with a push or an attract before attacking (`Placement`): an enemy leek, or a bulb that blocks an attack on one; or swapping places with an enemy leek, or with any bulb when it allows a kill (inversion); where its target stands then (`TargetSpot`) and the routes with attacks after the move (`MoveRoute`). |
+| `Placement` | Moving an entity with a push or an attract before attacking (`Placement`): an enemy leek, or a bulb that blocks an attack on one; or swapping places with an enemy leek, with any bulb when it allows a kill, with an allied leek to heal it, or with a bulb or plant of its team when nothing else saves it from a possible death (inversion); where its target stands then (`TargetSpot`) and the routes with attacks after the move (`MoveRoute`). |
 | `Laser` | Cells a laser hits an enemy from through the entities in between, and who else its beam hits (never an allied leek or turret; through our own bulb only to kill). |
 | `Bulb` | The turns my bulbs play (`BulbBrain`), the rules they follow (`BulbTurnRules`) and what a bulb I could summon would do (`BulbForecast`). |
 | `Boost` | What I cast on myself in a Tactic: stat buffs cast first (`BoostChoice`), shields, heals, max life and summon cast after the attacks (`SelfCast`). |
@@ -40,7 +40,7 @@ sides, with vulnerability, nova, life damage and steal life items), `mirror_1v2.
 `mirror_movement.json` / `mirror_movement_1v2.json` (MP buffs, MP shackles, repel, push, attract, with 200 magic),
 `mirror_stats.json` / `mirror_stats_1v2.json` (stat buffs, stat shackles, damage return, j_laser, sword,
 enhanced lightninger, destroyer), `mirror_stats_life*.json` (prism, vaccine, vitality, nova vitality, shields, heals),
-`mirror_summon*.json` (attack bulbs and plants; `mirror_summon_support*.json`: savant, tactician, wizard, healer, metallic), `mirror_bulb_move*.json` (bulbs in the way, with grapple and boxing glove), `mirror_swap*.json` (the same with inversion), `mirror_cleanse*.json` (liberation, antidote, manumission, hemorrhage,
+`mirror_summon*.json` (attack bulbs and plants; `mirror_summon_support*.json`: savant, tactician, wizard, healer, metallic), `mirror_bulb_move*.json` (bulbs in the way, with grapple and boxing glove), `mirror_swap*.json` (the same with inversion; `mirror_swap_2v2.json`: with an allied leek), `mirror_cleanse*.json` (liberation, antidote, manumission, hemorrhage,
 covid, superinfection, sabers), `mirror_laser*.json` (four lasers, with bulbs and plants to shoot through). The test leeks have 10 RAM: the generator equips 10 chips at most.
 The summary also compares what the AI predicted for its own actions with what happened (hits, max life lost, its own
 life change, MP taken by shackles, enemies' landing cells) and shows the most operations used in one turn.
@@ -105,6 +105,6 @@ Effects marked "on caster" (for example the damage Dark Katana deals its wielder
 count for the caster. An effect whose target flags cannot reach the entity the item is fired at (summons only,
 allies only) is ignored: the AI fires items at an enemy or at itself. Expected critical hits (agility / 1000 chance, x1.3)
 and erosion (5 % of damage, 10 % of poison, +10 % on a critical hit) are part of the estimates. Not handled:
-permutation on allies (inversion is planned on enemy leeks, and on any bulb for a kill: see `Placement`), the dense and sterile states (enemy
+the dense and sterile states (enemy
 teleports and summons are not modelled), and the boss chips (awakening, kill, apocalypse, divine protection,
 exasperation), left out of the AI's items.

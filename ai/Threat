@@ -28,7 +28,8 @@ class Threat {
 	static lastId = 0
 	id                       // from 1, unique: names it in the caches
 
-	constructor(enemy, me, enemyCell, enemyMp, enemyTp, considerMpBuff, weaponsUsable) {
+	/** `goneEntityId`, `goneCell`: another entity that will have left its cell (-1: none). */
+	constructor(enemy, me, enemyCell, enemyMp, enemyTp, considerMpBuff, weaponsUsable, goneEntityId = -1, goneCell = -1) {
 		this.id = ++Threat.lastId
 		this.enemy = enemy
 		this.me = me
@@ -42,15 +43,15 @@ class Threat {
 			this.rankedItems = chipsOnly
 		}
 		for (var item in this.rankedItems) this.allItemsMask = this.allItemsMask | (1 << item.index)
-		this.enemyReachableCells = CellSet.reachableWithin(enemyCell, enemyMp, enemyCell == enemy.cell ? -1 : enemy.cell)
-		this.entitiesIgnoredByLineOfSight = [enemy.id]
+		this.enemyReachableCells = CellSet.reachableWithin(enemyCell, enemyMp, enemyCell == enemy.cell ? goneCell : enemy.cell)
+		this.entitiesIgnoredByLineOfSight = goneEntityId == -1 ? [enemy.id] : [enemy.id, goneEntityId]
 		if (considerMpBuff) {
 			var bestMpBuff = null
 			for (var item in enemy.mpBuffItems) {
 				if (item.isReady() && item.cost < enemyTp && (bestMpBuff == null || item.mpGained(enemy) > bestMpBuff.mpGained(enemy))) bestMpBuff = item
 			}
 			if (bestMpBuff != null && bestMpBuff.mpGained(enemy) > 0) {
-				this.mpBuffedThreat = new Threat(enemy, me, enemyCell, enemyMp + bestMpBuff.mpGained(enemy), enemyTp - bestMpBuff.cost, false, weaponsUsable)
+				this.mpBuffedThreat = new Threat(enemy, me, enemyCell, enemyMp + bestMpBuff.mpGained(enemy), enemyTp - bestMpBuff.cost, false, weaponsUsable, goneEntityId, goneCell)
 			}
 		}
 	}
