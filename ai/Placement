@@ -1,12 +1,18 @@
 /**
- * Placement: an entity I move with a push or an attract (boxing glove, grapple) before I attack.
+ * Placement: an entity I move before I attack, with a push or an attract (boxing glove, grapple),
+ * or by swapping places with it (inversion).
  *
- * V's rules: the entity moved is an enemy leek, or a bulb (theirs or ours) that prevents me from
- * attacking an enemy leek. This bulb only moves in a Tactic that then attacks an enemy leek with
- * an item that could not hit it before. At most one placement per Tactic.
+ * V's rules for a push or an attract: the entity moved is an enemy leek, or a bulb (theirs or ours)
+ * that prevents me from attacking an enemy leek. This bulb only moves in a Tactic that then attacks
+ * an enemy leek with an item that could not hit it before.
+ * V's rules for a swap: with an enemy leek if the same Tactic attacks it, if one of my bulbs can
+ * then kill it, or if it allows me to kill another enemy leek; with a bulb (theirs or ours) only if
+ * it allows me to kill an enemy leek (see Brain.respectsRules and Brain.respectsKillRule).
+ * At most one push or attract, then one swap per Tactic (`previous`).
  *
- * Game rules: the entity slides toward the cell aimed at and stops there, or before the first cell
- * that is not free: aiming closer gives the partial moves.
+ * Game rules: a pushed or attracted entity slides toward the cell aimed at and stops there, or
+ * before the first cell that is not free: aiming closer gives the partial moves. After a swap, the
+ * entity stands on the cell I fired from, and I stand on its cell.
  *
  * Everything that changes with the move is held here: where the target stands then (TargetSpot),
  * and the routes that take the move into account (MoveRoute).
@@ -66,7 +72,10 @@ class Placement {
 	rankingValue = 0         // what the move is worth, to choose the placements kept (then simulated)
 	threatCut = 0            // damage of the moved leek it prevents on my start cell
 	route = null             // MoveRoute, once kept
-	itemsAfterMoveMask = 0   // bits (Item.index) of the items that attack the moved enemy on its landing cell
+	isSwap = false           // I take the place of the entity, which lands on my fire cell
+	previous = null          // swap: the Placement of the same entity fired before it, or null
+	spot = null              // where its entity stands after it, when it is an enemy leek
+	itemsAfterMoveByEnemy = [:]  // enemy index -> bits (Item.index) of the items that attack it after the move
 	moveActionIndex = -1     // index of the move in Brain.possibleActions
 	actionIndexes = []       // the actions that can go with it, in the order of Brain.possibleActions
 
@@ -96,6 +105,32 @@ class Placement {
 		return placements
 	}
 
+	/** The swap with the entity `entityId` standing on `cell`, fired from `fireCell`. */
+	static swapWith(item, entityId, enemyIndex, cell, fireCell, previous) {
+		var placement = new Placement(item, entityId, enemyIndex, false, cell, fireCell, [fireCell: true])
+		placement.isSwap = true
+		placement.previous = previous
+		return placement
+	}
+
+	/** The moves it takes, in order. */
+	moves() { return this.previous == null ? [this] : [this.previous, this] }
+
+	/** Cell where its entity stands now, before any move. */
+	startCell() { return this.previous == null ? this.fromCell : this.previous.fromCell }
+
+	/** Cell the item is aimed at. */
+	aimCell() { return this.isSwap ? this.fromCell : this.landingCell }
+
+	canAttackAfter(item, enemyIndex) {
+		return mapContainsKey(this.itemsAfterMoveByEnemy, enemyIndex) && (this.itemsAfterMoveByEnemy[enemyIndex] & (1 << item.index)) != 0
+	}
+
+	addItemAfterMove(item, enemyIndex) {
+		var mask = mapContainsKey(this.itemsAfterMoveByEnemy, enemyIndex) ? this.itemsAfterMoveByEnemy[enemyIndex] : 0
+		this.itemsAfterMoveByEnemy[enemyIndex] = mask | (1 << item.index)
+	}
+
 	/** The fire cells an item had on a target standing on `targetCell`, those the moved entity now hides left out. */
 	visibleAfter(fireCells, targetCell) {
 		var visibleCells = [:]
@@ -112,13 +147,16 @@ class Placement {
  * of the attacks only possible after it. Once the move is fired:
  *   - its entity is on its landing cell: I walk through the cell it left, not through this one
  *   - the attacks after the move are allowed, those on the cell the entity left are not
- *   - the other attacks keep the fire cells from which the entity does not hide their target
+ *   - the other attacks keep the fire cells from which the entity does not hide their target.
+ *     After a swap they all have their own groups: I walk from another cell
+ * A swap fired after another move extends the MoveRoute of that move.
  */
 class MoveRoute extends Route {
 	baseRoute
 	placement
 	moveGroupIndex
 	moveBit
+	movesMask                    // bits of all its moves
 	afterMoveMask = 0            // groups that need the move
 	visibleFireCells = [:]       // group of the plan's Route -> its fire cells left after the move
 
@@ -133,9 +171,10 @@ class MoveRoute extends Route {
 		this.displacementGroupsByEnemy = clone(baseRoute.displacementGroupsByEnemy)
 		this.nonVulnerabilityGroupsByEnemy = clone(baseRoute.nonVulnerabilityGroupsByEnemy)
 		this.landingCellsCache = baseRoute.landingCellsCache
-		// The move deals no damage: a vulnerability may come after it
-		this.moveGroupIndex = this.registerGroup(placement.fireCells, placement.enemyIndex, false, Route.NO_SIGHT_TARGET)
+		// A push or an attract deals no damage: a vulnerability may come after it. A swap is one (on an enemy)
+		this.moveGroupIndex = this.registerGroup(placement.fireCells, placement.enemyIndex, placement.isSwap && placement.enemyIndex != -1, Route.NO_SIGHT_TARGET)
 		this.moveBit = 1 << this.moveGroupIndex
+		this.movesMask = this.moveBit | (placement.previous == null ? 0 : placement.previous.route.movesMask)
 	}
 
 	addGroupAfterMove(cells, enemyIndex, isVulnerability) {
@@ -146,20 +185,31 @@ class MoveRoute extends Route {
 
 	canFireAfter(groupIndex, firedBefore) {
 		var isMoved = (firedBefore & this.moveBit) != 0
-		if ((this.afterMoveMask & (1 << groupIndex)) != 0) {
+		var placement = this.placement
+		if (groupIndex == this.moveGroupIndex) {
+			var previousMoves = this.movesMask ^ this.moveBit
+			if ((firedBefore & previousMoves) != previousMoves) return false
+		} else if ((this.afterMoveMask & (1 << groupIndex)) != 0) {
 			if (!isMoved) return false
-		} else if (isMoved && (this.groupEnemyIndex[groupIndex] == this.placement.enemyIndex
-			|| this.sightTargetByGroup[groupIndex] == Route.ONLY_BEFORE_MOVE)) return false
+		} else {
+			if (isMoved && (placement.isSwap || this.groupEnemyIndex[groupIndex] == placement.enemyIndex
+				|| this.sightTargetByGroup[groupIndex] == Route.ONLY_BEFORE_MOVE)) return false
+			if (placement.previous != null && !this.baseRoute.canFireAfter(groupIndex, firedBefore)) return false
+		}
 		return super.canFireAfter(groupIndex, firedBefore)
 	}
 
 	fireCellsOf(groupIndex, firedBefore) {
-		if ((firedBefore & this.moveBit) == 0 || this.sightTargetByGroup[groupIndex] < 0) return this.fireCellGroups[groupIndex]
+		if (groupIndex >= this.moveGroupIndex) return this.fireCellGroups[groupIndex]
+		if ((firedBefore & this.moveBit) == 0) return this.baseRoute.fireCellsOf(groupIndex, firedBefore)
+		if (this.sightTargetByGroup[groupIndex] < 0) return this.fireCellGroups[groupIndex]
 		if (!mapContainsKey(this.visibleFireCells, groupIndex)) {
 			this.visibleFireCells[groupIndex] = this.placement.visibleAfter(this.fireCellGroups[groupIndex], this.sightTargetByGroup[groupIndex])
 		}
 		return this.visibleFireCells[groupIndex]
 	}
+
+	cellAfterFiring(fireCell, groupIndex) { return this.placement.isSwap && groupIndex == this.moveGroupIndex ? this.placement.fromCell : fireCell }
 
 	fireCellsAfter(groupMask, jumpUsed) {
 		return groupMask < this.moveBit ? this.baseRoute.fireCellsAfter(groupMask, jumpUsed) : super.fireCellsAfter(groupMask, jumpUsed)
@@ -170,12 +220,13 @@ class MoveRoute extends Route {
 	}
 
 	expandByWalking(startEntries, groupMask) {
-		if ((groupMask & this.moveBit) == 0) return super.expandByWalking(startEntries, groupMask)
-		var placement = this.placement
+		if ((groupMask & this.movesMask) == 0) return super.expandByWalking(startEntries, groupMask)
+		// Where the moved entity stands by then
+		var placement = (groupMask & this.moveBit) != 0 ? this.placement : this.placement.previous
 		if (mapContainsKey(startEntries, placement.landingCell)) mapRemove(startEntries, placement.landingCell)      // a jump cannot land there any more
-		Grid.moveBlockedCell(placement.fromCell, placement.landingCell)
+		Grid.moveBlockedCell(placement.startCell(), placement.landingCell)
 		var reached = super.expandByWalking(startEntries, groupMask)
-		Grid.moveBlockedCell(placement.landingCell, placement.fromCell)
+		Grid.moveBlockedCell(placement.landingCell, placement.startCell())
 		return reached
 	}
 }

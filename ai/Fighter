@@ -85,6 +85,7 @@ class Fighter {
 	reducibleRelativeVulnerability = 0
 	reducibleAbsoluteVulnerability = 0
 	isUnhealable = false         // states (getStates)
+	isDense = false              // cannot be teleported nor swapped
 	isAmputated = false          // cannot use its weapon
 	// Multipliers of its effects (game formulas; expected critical hits included in all but science)
 	criticalMultiplier           // raw effects: 1 + 0.3 x critical chance (see criticalChance)
@@ -243,10 +244,12 @@ class Fighter {
 		}
 		this.isUnhealable = false
 		this.isAmputated = false
+		this.isDense = false
 		var states = getStates(this.id)
 		if (states != null) for (var state in states) {
 			if (state == Item.STATE_UNHEALABLE) this.isUnhealable = true
 			else if (state == Item.STATE_AMPUTATED) this.isAmputated = true
+			else if (state == Item.STATE_DENSE) this.isDense = true
 		}
 	}
 

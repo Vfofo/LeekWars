@@ -248,6 +248,7 @@ class FightLog {
 				var color = this.colorOfTarget(targetCell)
 				this.addShot(cell, color, shotNumber)
 				this.addShot(targetCell, color, shotNumber)
+				if (action.isMove && action.placement.isSwap) cell = targetCell
 			}
 		}
 		this.addWalk(cell, lastWalk.jumpFromCell, lastWalk.jumpToCell, turn.endCell)
