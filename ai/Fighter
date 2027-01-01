@@ -4,6 +4,7 @@
  * (5 to 15 ops each call). The same model is used to plan my turn and to predict theirs.
  */
 include("Item")
+include("Contagion")
 class Fighter {
 	static CRITICAL_BONUS = 0.3      // a critical hit multiplies the effect by 1.3
 	static EROSION_DAMAGE = 0.05     // share of direct and life damage also taken from max life (erosion)
@@ -72,7 +73,7 @@ class Fighter {
 	agility
 	wisdom                       // life steal: wisdom / 1000 of the direct damage dealt
 	damageReturnPercent          // share of the raw direct damage it takes that hits back the attacker
-	poisonEffects                // active poisons: [item id, damage of the next tick]
+	tickingEffects               // active poisons and heals over time, in the order they tick: [item id, life it gives or takes (< 0)]
 	poisonTick                   // damage of the next tick of all its active poisons
 	activeVulnerabilityByItemId  // item id -> [relative, absolute] vulnerability it has from that item
 	activeItemIds                // item id -> true for each item with an effect active on it
@@ -84,6 +85,8 @@ class Fighter {
 	reducibleRelativeShield = 0
 	reducibleRelativeVulnerability = 0
 	reducibleAbsoluteVulnerability = 0
+	infection = null             // the Covid active on it (Contagion), null if none
+	ownsCovid = false
 	isUnhealable = false         // states (getStates)
 	isDense = false              // cannot be teleported nor swapped
 	isAmputated = false          // cannot use its weapon
@@ -130,6 +133,7 @@ class Fighter {
 			if (item.isShackle()) push(this.shackleItems, item)
 			if (item.hasVulnerability()) this.hasVulnerabilityItems = true
 			if (item.isTeleport) this.jumpChip = item
+			if (item.spreadsPoison) this.ownsCovid = true
 			if (item.summonTemplate > 0) push(this.summonItems, item)
 			if (item.removesShackles || (item.debuffPercent > 0 && !item.isFiredAtEnemy)) push(this.cleansingItems, item)
 		}
@@ -212,7 +216,8 @@ class Fighter {
 	 * effect = [type, value, caster id, turns left, critical, item id, target id, modifiers]
 	 */
 	readActiveEffects() {
-		this.poisonEffects = []
+		this.tickingEffects = []
+		this.infection = null
 		this.poisonTick = 0
 		this.healOverTimeNextTurn = 0
 		this.activeVulnerabilityByItemId = [:]
@@ -237,10 +242,13 @@ class Fighter {
 			}
 			if (effect[3] == 0) continue
 			if (effectType == EFFECT_POISON) {
-				push(this.poisonEffects, [effect[5], effect[1]])
+				push(this.tickingEffects, [effect[5], -effect[1]])
 				this.poisonTick += effect[1]
+				if (effect[5] == CHIP_COVID) this.infection = new Infection(effect[2], effect[3], effect[4])
+			} else if (effectType == EFFECT_HEAL) {
+				push(this.tickingEffects, [effect[5], effect[1]])
+				this.healOverTimeNextTurn += effect[1]
 			}
-			else if (effectType == EFFECT_HEAL) this.healOverTimeNextTurn += effect[1]
 		}
 		this.isUnhealable = false
 		this.isAmputated = false
@@ -280,10 +288,24 @@ class Fighter {
 	 */
 	poisonNextTurn(recastItemIds) {
 		var poison = 0
-		for (var poisonEffect in this.poisonEffects) {
-			if (!mapContainsKey(recastItemIds, poisonEffect[0])) poison += poisonEffect[1]
+		for (var tickingEffect in this.tickingEffects) {
+			if (tickingEffect[1] < 0 && !mapContainsKey(recastItemIds, tickingEffect[0])) poison -= tickingEffect[1]
 		}
 		return poison
+	}
+
+	/**
+	 * Its life once everything has ticked at the start of its next turn, from `life` and under
+	 * `totalLife`, 0 if it dies on the way: its active effects in their order, each keeping
+	 * `shareKept` of its value, then `newPoison`, cast this turn. `recastItemIds`: see poisonNextTurn.
+	 */
+	lifeAfterTicks(life, totalLife, recastItemIds, shareKept, newPoison) {
+		for (var tickingEffect in this.tickingEffects) {
+			if (tickingEffect[1] < 0 && mapContainsKey(recastItemIds, tickingEffect[0])) continue
+			life = min(totalLife, life + tickingEffect[1] * shareKept)
+			if (life <= 0) return 0
+		}
+		return max(0, life - newPoison)
 	}
 
 	/** Life is re-read: an attack can kill the target. */

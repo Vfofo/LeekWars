@@ -28,6 +28,12 @@ class Combo {
 	itemsInFiringOrder = []      // repeated for multiple uses
 
 	value() { return this.damage + this.attackerLifeChange }
+
+	/** Whether it casts Covid on its target. */
+	infectsTarget() {
+		for (var item in this.itemsInFiringOrder) if (item.spreadsPoison) return true
+		return false
+	}
 }
 
 class Tactics {

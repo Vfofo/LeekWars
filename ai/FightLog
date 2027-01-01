@@ -207,9 +207,23 @@ class FightLog {
 			if (lifeAfter < life) push(lifeLosses, join([getName(enemies[enemyIndex].id), " -", round(life - lifeAfter), lifeAfter == 0 ? " (dead)" : ""], ""))
 		}
 		if (turn.attackResult.maxLifeRemoved > 0) push(lifeLosses, "max life -" + round(turn.attackResult.maxLifeRemoved))
+		this.describeContagion(turn, enemies, lifeLosses)
 		var situation = turn.situation
 		return join([FightLog.listOf(steps), " | end ", turn.endCell, " | damage ", FightLog.listOf(lifeLosses), " | taken ", round(situation.lifeLost),
 			" | life ratio ", this.describeLifeRatio(situation.lifeRatio), " | readiness ", round(situation.readiness), " | cooldowns ", situation.cooldownTurns], "")
+	}
+
+	/** Covid: the tick of the enemies I infect from my end cell, and the one I may take after the enemies' turn. */
+	describeContagion(turn, enemies, lifeLosses) {
+		var contagion = turn.answer.contagion
+		if (contagion == null) return null
+		if (contagion.infectedEnemies != 0) for (var enemyIndex = 0; enemyIndex < count(enemies); enemyIndex++) {
+			var bit = 1 << enemyIndex
+			if ((contagion.infectedEnemies & bit) == 0) continue
+			push(lifeLosses, join(["Covid on ", getName(enemies[enemyIndex].id), " -", round(contagion.tickOnInfected), (contagion.killedEnemies & bit) != 0 ? " (dead)" : ""], ""))
+		}
+		var tickOnMe = contagion.tickOnMe(turn.selfCast)
+		if (tickOnMe > 0) push(lifeLosses, "Covid on me -" + round(tickOnMe))
 	}
 
 	static targetName(action, enemies) {

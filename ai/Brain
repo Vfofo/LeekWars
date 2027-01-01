@@ -16,6 +16,7 @@
  *                     shackles) - damage returned by their damage return
  *     their life then = their life - my direct damage - poison ticking on them (already there
  *                     and new) + their heals over time + their life steal on their attack
+ * Covid adds one tick on me on the cells a carrier can infect, and on the enemies I infect (Contagion).
  * With unchanged damage per turn on both sides, this ratio is how much longer I last than
  * them, so the turn with the highest one is the best (a kill wins outright, my death loses).
  * Equal ratios are split by what I hold for later: damage in reach from my end cell, active shields and
@@ -42,6 +43,7 @@ include("Fighter")
 include("Tactics")
 include("Placement")
 include("Threat")
+include("Contagion")
 include("Route")
 include("Laser")
 include("Bulb")
@@ -69,12 +71,12 @@ class Action {
 	agilityRemoved
 	wisdomRemoved
 	hasStatRemoval
-	// States, debuff and propagation (simulateTurn only reads them when hasSpecialEffects)
+	// States and debuff (simulateTurn only reads them when hasSpecialEffects)
 	hasSpecialEffects = false
 	amputates = false            // the enemy cannot use its weapons on its next turn
 	makesUnhealable = false      // the enemy gets no heal (over time, life steal) on its next turn
 	effectsReducedShare = 0      // debuff: share of the enemy's poisons and heals over time removed
-	propagationDistance = 0      // its poison spreads to the other enemies this close to its target
+	infectsTarget                // Covid: its enemy becomes a carrier (see Contagion)
 	relativeVulnerabilityGain    // shields it takes from the enemy (a non-stackable recast only adds the difference)
 	absoluteVulnerabilityGain
 	hasVulnerability
@@ -111,11 +113,11 @@ class Action {
 		this.agilityRemoved = outcome.agilityShackle
 		this.wisdomRemoved = outcome.wisdomShackle
 		this.hasStatRemoval = outcome.strengthShackle != 0 || outcome.agilityShackle != 0 || outcome.wisdomShackle != 0
-		if (count(item.statesOnTarget) > 0 || item.propagationDistance > 0) {
+		this.infectsTarget = item.spreadsPoison
+		if (count(item.statesOnTarget) > 0) {
 			this.hasSpecialEffects = true
 			this.amputates = item.putsState(Item.STATE_AMPUTATED)
 			this.makesUnhealable = item.putsState(Item.STATE_UNHEALABLE)
-			this.propagationDistance = item.propagationDistance
 		}
 		this.relativeVulnerabilityGain = vulnerabilityGain[0]
 		this.absoluteVulnerabilityGain = vulnerabilityGain[1]
@@ -222,6 +224,9 @@ class EndCellGroup {
 	entryByCell = [:]        // cell -> RouteEntry
 	bestCell = -1            // chosen when first needed (Brain.chooseCellOf)
 	nextTurnDamage = 0       // damage I can deal next turn from bestCell, without my boosts
+	// Only set when somebody carries Covid (ContagionSpread.describeGroup)
+	carriersReachingMe       // mask of the carriers that can infect me there
+	infectedEnemies          // mask of the enemies I infect from there, if I am infected
 
 	constructor(comboByEnemy) { this.comboByEnemy = comboByEnemy }
 }
@@ -255,6 +260,7 @@ class EnemyAnswer {
 	novaDamage = 0
 	enemiesLife = 0          // life of the enemies that are not summoned at the start of my next turn, under the max life my nova damage leaves
 	lifeLeftToWin = 0        // the part of it that must be taken to win: 0 = win
+	contagion = null         // ContagionOutcome, null when nobody carries Covid
 }
 
 /** What a Tactic leads to, at the start of my next turn: Tactics are compared on this only. */
@@ -340,6 +346,8 @@ class Brain {
 	beamEntityByCell                 // the same by cell
 	threatOfEnemy                    // Threat per enemy, same order as enemies
 	planningOperationsLimit          // operations past which planning stops simulating Tactics
+	contagion                        // Contagion: who carries Covid
+	canCureMyself                    // an antidote is among my self casts to try while I am infected
 	threatCache                      // threatFor() key -> Threat, for the turn
 	combosOnAllyByKey                // the same for combosOnAlly()
 	allyCellsToJudge                 // allied leek id -> cells where combosOnAlly() looks at it
@@ -384,6 +392,7 @@ class Brain {
 	constructor() {
 		Grid.init()
 		CellSet.init()
+		Contagion.init()
 		this.me = new Me(getEntity())
 		this.fightLog = new FightLog(this.me, Brain.OUTRIGHT)
 		this.fighterById = BulbBrain.fighterById
@@ -485,6 +494,7 @@ class Brain {
 		for (var enemyIndex = 0; enemyIndex < count(this.enemies); enemyIndex++) {
 			push(this.threatOfEnemy, this.threatFor(enemyIndex, this.enemies[enemyIndex].cell, 0, false))
 		}
+		this.contagion = new Contagion(me, this.enemies)
 	}
 
 	/** Register an entity my lasers may meet (`mayBeHit` false: no shot whose beam hits it). */
@@ -953,15 +963,19 @@ class Brain {
 		if (this.planningRecord != null) for (var cast in single) this.planningRecord.addOwnItem(cast.items[0])
 		var first = new SelfCast()
 		if (boostChoice.ownCast != null) first = first.plus(boostChoice.ownCast)
+		this.canCureMyself = false
+		if (me.infection != null) for (var cast in single) if (cast.curesPoison) this.canCureMyself = true
 		var casts = [first]
 		var lastIndexes = [-1]
 		var singleCount = count(single)
 		for (var position = 0; position < count(casts); position++) {
 			var cast = casts[position]
-			var cheapestLeft = 999       // of the items a set must take when they fit: not the once-per-fight ones, nor summons
+			// Of the items a set must take when they fit: not the once-per-fight ones, nor summons, nor
+			// an antidote while I am infected (staying infected may be better)
+			var cheapestLeft = 999
 			for (var index = 0; index < singleCount; index++) {
 				var other = single[index]
-				if (other.oncePerFightHeal > 0 || other.summonItem != null || other.tpCost >= cheapestLeft) continue
+				if (other.oncePerFightHeal > 0 || other.summonItem != null || other.tpCost >= cheapestLeft || (this.canCureMyself && other.curesPoison)) continue
 				if (!inArray(cast.items, other.items[0])) cheapestLeft = other.tpCost
 			}
 			cast.tpLimit = cast.tpCost + cheapestLeft
@@ -1647,16 +1661,11 @@ class Brain {
 			instantGains += hitDamage + nova
 			lastingGains += outcome.poisonDamage + vulnerabilityValue
 		}
-		// States, debuff and propagation (ranking only: the simulation measures them)
+		// States and debuff (ranking only: the simulation measures them)
 		if (effectsReducedShare > 0) lastingGains += effectsReducedShare * (enemy.healOverTimeNextTurn - enemy.poisonTick)
 		if (item.putsState(Item.STATE_AMPUTATED)) lastingGains += this.enemyDamagePerTurnOnMe[enemyIndex] / 2
 		if (item.putsState(Item.STATE_UNHEALABLE)) {
 			lastingGains += enemy.healOverTimeNextTurn + this.enemyDamagePerTurnOnMe[enemyIndex] * enemy.wisdom / 1000
-		}
-		if (item.propagationDistance > 0) {
-			for (var other in this.enemies) {
-				if (other != enemy && !other.isSummoned && Grid.distance(other.cell, enemy.cell) <= item.propagationDistance) lastingGains += outcome.poisonDamage
-			}
 		}
 		return [vulnerabilityGain, tpRemoved, mpRemoved, instantGains, lastingGains, effectsReducedShare]
 	}
@@ -1839,6 +1848,8 @@ class Brain {
 		var mySelfVulnerability = 0
 		var mySelfAbsoluteShield = 0     // shields my items give me
 		var mySelfRelativeShield = 0
+		var newlyInfected = 0            // Covid: mask of the enemies I infect, and its damage per turn
+		var infectionTick = 0
 		var enemiesToKill = []           // indexes of the enemies a laser hits through one of my summons
 		var myStolenLife = 0             // steal life effects and raw heals on me
 		// Vulnerability actions first (pass 0), then the others (pass 1)
@@ -1921,13 +1932,10 @@ class Brain {
 					if (action.amputates) amputated[enemyIndex] = true
 					if (action.makesUnhealable) unhealable[enemyIndex] = true
 					if (action.effectsReducedShare > 0) effectsReducedShare[enemyIndex] = min(1, effectsReducedShare[enemyIndex] + effectUses * action.effectsReducedShare)
-					if (action.propagationDistance > 0) {
-						for (var otherIndex = 0; otherIndex < enemyCount; otherIndex++) {
-							if (otherIndex != enemyIndex && Grid.distance(enemies[otherIndex].cell, action.targetCell) <= action.propagationDistance) {
-								newPoison[otherIndex] += effectUses * action.poisonDamage
-							}
-						}
-					}
+				}
+				if (action.infectsTarget) {
+					newlyInfected |= 1 << enemyIndex
+					infectionTick = action.poisonDamage
 				}
 				if (!item.isStackable) recastItemIds[enemyIndex][item.id] = true
 			}
@@ -1940,6 +1948,8 @@ class Brain {
 		var areAllAlive = true
 		var myLifeSteal = 0              // wisdom
 		var damageReturned = 0
+		var healsCounted = 0             // mask of the enemies that only survive their poison tick thanks to their heals over time: these are in their life already
+		var poisonSurvived = null        // for them: enemy index -> this tick
 		var predictedHitDamage = 0
 		var predictedMaxLifeDamage = 0   // erosion of my hits and nova damage
 		for (var enemyIndex = 0; enemyIndex < enemyCount; enemyIndex++) {
@@ -1954,9 +1964,22 @@ class Brain {
 			var poisonTick = enemy.poisonNextTurn(recastItemIds[enemyIndex])
 			if (anySpecialEffect) poisonTick *= 1 - effectsReducedShare[enemyIndex]   // my debuff fired first
 			poisonTick += newPoison[enemyIndex]
-			push(enemyLifeAfter, enemy.life - hitsDealt - poisonTick)
-			if (enemy.life - hitsDealt - poisonTick <= 0) areAllAlive = false
-			push(enemyTotalLifeAfter, enemy.totalLife - hitsDealt * me.damageErosion - novaDealt[enemyIndex])
+			var lifeAfter = enemy.life - hitsDealt - poisonTick
+			var totalLifeAfter = enemy.totalLife - hitsDealt * me.damageErosion - novaDealt[enemyIndex]
+			if (lifeAfter <= 0 && enemy.life > hitsDealt && enemy.healOverTimeNextTurn > 0 && !enemy.isUnhealable && !(anySpecialEffect && unhealable[enemyIndex])) {
+				// Its heals over time tick too, in the order they were cast, before my new poisons
+				var lifeAfterTicks = enemy.lifeAfterTicks(enemy.life - hitsDealt, totalLifeAfter, recastItemIds[enemyIndex],
+					anySpecialEffect ? 1 - effectsReducedShare[enemyIndex] : 1, newPoison[enemyIndex])
+				if (lifeAfterTicks > 0) {
+					lifeAfter = lifeAfterTicks
+					healsCounted |= 1 << enemyIndex
+					if (poisonSurvived == null) poisonSurvived = [:]
+					poisonSurvived[enemyIndex] = poisonTick
+				}
+			}
+			push(enemyLifeAfter, lifeAfter)
+			if (lifeAfter <= 0) areAllAlive = false
+			push(enemyTotalLifeAfter, totalLifeAfter)
 			if (!enemy.isSummoned) result.maxLifeRemoved += novaDealt[enemyIndex]
 			predictedMaxLifeDamage += hitsDealt * me.damageErosion + novaDealt[enemyIndex]
 			if (hitsDealt + poisonTick > mostDamage) {
@@ -1978,8 +2001,9 @@ class Brain {
 		}
 		// Erosion of the poison ticking at the start of their turn
 		for (var enemyIndex = 0; enemyIndex < enemyCount; enemyIndex++) {
-			enemyTotalLifeAfter[enemyIndex] -= (enemies[enemyIndex].life - directDealt[enemyIndex] - lifeDamageDealt[enemyIndex]
-				- max(0, enemyLifeAfter[enemyIndex])) * me.poisonErosion
+			var poisonTaken = (healsCounted & (1 << enemyIndex)) != 0 ? poisonSurvived[enemyIndex]
+				: enemies[enemyIndex].life - directDealt[enemyIndex] - lifeDamageDealt[enemyIndex] - max(0, enemyLifeAfter[enemyIndex])
+			enemyTotalLifeAfter[enemyIndex] -= poisonTaken * me.poisonErosion
 		}
 		// The summons of a dead enemy die with it
 		if (!areAllAlive) {
@@ -2036,6 +2060,9 @@ class Brain {
 			}
 			result.allyLifeGained = min(placement.allyHeal, max(0, ally.life + placement.allyHeal - dangerAfterSwap) - max(0, ally.life - dangerWithoutSwap))
 		}
+		// Covid: who can infect me before my next turn, and the enemies I can infect, null when nobody carries it
+		var spread = this.contagion.spreadAfter(threats, enemyLifeAfter, newlyInfected, infectionTick, this.canCureMyself)
+		if (spread != null) threatsKey = threatsKey * 1000003 + spread.key
 		// Their answer on each group of end cells: it depends on where we all stand, not on my boost
 		var cellGroups
 		var routeKey = actionSet.combination.fireCellGroupMask * 2 + jumpUsed
@@ -2044,21 +2071,44 @@ class Brain {
 		var cellGroupsByThreats = knownCellGroups[routeKey]
 		if (mapContainsKey(cellGroupsByThreats, threatsKey)) cellGroups = cellGroupsByThreats[threatsKey]
 		else {
-			cellGroups = this.groupEndCells(endCells, threats, enemyLifeAfter)
+			cellGroups = this.groupEndCells(endCells, threats, enemyLifeAfter, spread)
 			cellGroupsByThreats[threatsKey] = cellGroups
 		}
 		var calibration = this.threatCalibration
-		for (var cellGroup in cellGroups) {
+		var answerCases = spread == null ? cellGroups : spread.answerCases(cellGroups, this.canCureMyself)
+		for (var answerCase in answerCases) {
+			var cellGroup = spread == null ? answerCase : answerCase[0]
 			var answer = new EnemyAnswer()
 			answer.cellGroup = cellGroup
+			var killedByContagion = 0        // mask of the enemies my Covid kills before they act
+			var contagion = null
+			if (spread != null) {
+				contagion = spread.outcomeOf(cellGroup, answerCase[1])
+				answer.contagion = contagion
+				if (contagion.infectedEnemies != 0) {
+					// The enemies I infect: the tick comes after their heals over time, and kills before they act
+					for (var enemyIndex = 0; enemyIndex < enemyCount; enemyIndex++) {
+						if ((cellGroup.infectedEnemies & (1 << enemyIndex)) == 0) continue
+						var healBeforeTick = (healsCounted & (1 << enemyIndex)) != 0 || (anySpecialEffect && unhealable[enemyIndex]) ? 0 : enemies[enemyIndex].healOverTimeNextTurn
+						if (anySpecialEffect) healBeforeTick *= 1 - effectsReducedShare[enemyIndex]
+						if (min(enemyTotalLifeAfter[enemyIndex], enemyLifeAfter[enemyIndex] + healBeforeTick) <= spread.tickFromMe) killedByContagion |= 1 << enemyIndex
+					}
+					if (killedByContagion != 0) for (var enemyIndex = 0; enemyIndex < enemyCount; enemyIndex++) {
+						var summonerIndex = enemies[enemyIndex].summonerIndex
+						if (summonerIndex != -1 && (killedByContagion & (1 << summonerIndex)) != 0) killedByContagion |= 1 << enemyIndex
+					}
+					contagion.killedEnemies = killedByContagion
+				}
+			}
 			var isTurretDead = false         // its team loses at once
 			for (var enemyIndex = 0; enemyIndex < enemyCount; enemyIndex++) {
-				var combo = cellGroup.comboByEnemy[enemyIndex]
+				var combo = killedByContagion != 0 && (killedByContagion & (1 << enemyIndex)) != 0 ? null : cellGroup.comboByEnemy[enemyIndex]
 				var enemy = enemies[enemyIndex]
 				if (combo == null) {
 					if (enemy.entityType == ENTITY_TURRET) isTurretDead = true
 					continue
 				}
+				if (spread != null && contagion.tick > 0 && combo.infectsTarget()) contagion.tick = 0      // its own Covid is in the combo: one tick, not two
 				var share = shareOf[enemyIndex] * calibration
 				var directShare = anyStatRemoved ? share * directDamageFactorOf[enemyIndex] : share
 				answer.directDamage += combo.directDamage * directShare
@@ -2073,7 +2123,7 @@ class Brain {
 				// The enemy at the start of my next turn
 				var enemyWisdom = anyStatRemoved ? max(0, enemy.wisdom - wisdomRemoved[enemyIndex]) : enemy.wisdom
 				var enemyLifeGained = combo.directDamage * directShare * enemyWisdom / 1000 + combo.attackerLifeChange * share
-				var enemyHealOverTime = enemy.healOverTimeNextTurn
+				var enemyHealOverTime = healsCounted != 0 && (healsCounted & (1 << enemyIndex)) != 0 ? 0 : enemy.healOverTimeNextTurn
 				if (anySpecialEffect) {
 					if (unhealable[enemyIndex]) {        // no heal at all, life steal included
 						enemyLifeGained = min(0, combo.attackerLifeChange * share)
@@ -2086,7 +2136,11 @@ class Brain {
 					}
 				}
 				// My damage return hits it back on its raw direct damage
-				var enemyLife = min(enemyTotalLifeAfter[enemyIndex], enemyLifeAfter[enemyIndex] + enemyHealOverTime + enemyLifeGained)
+				var enemyLifeWhenActing = enemyLifeAfter[enemyIndex] + enemyHealOverTime
+				if (spread != null && (contagion.infectedEnemies & (1 << enemyIndex)) != 0) {
+					enemyLifeWhenActing = min(enemyTotalLifeAfter[enemyIndex], enemyLifeWhenActing) - contagion.tickOnInfected
+				}
+				var enemyLife = min(enemyTotalLifeAfter[enemyIndex], enemyLifeWhenActing + enemyLifeGained)
 					- combo.rawDirectDamage * directShare * me.damageReturnPercent / 100
 				if (enemyLife > 0) {
 					answer.enemiesLife += enemyLife
@@ -2096,7 +2150,7 @@ class Brain {
 			if (isTurretDead) answer.lifeLeftToWin = 0
 			push(result.answers, answer)
 		}
-		if (!this.isStandoff) result.answers = Brain.leastDamagingAnswers(result.answers)
+		if (!this.isStandoff) result.answers = Brain.leastDamagingAnswers(result.answers, spread != null)
 		for (var actionUse in actionSet.actionUses) result.cooldownTurns += actions[actionUse[0]].item.cooldownTurns()
 		result.attackTp = actionSet.tpCost
 		result.enemyLives = enemyLifeAfter
@@ -2118,6 +2172,7 @@ class Brain {
 			if (answer.cellGroup.bestCell == -1) this.chooseCellOf(answer.cellGroup, enemyLifeAfter, landingCell)
 			for (var selfCast in selfCasts) {
 				if (selfCast.tpCost > tpLeft || selfCast.tpLimit <= tpLeft) continue
+				if (spread != null && !answer.contagion.allows(selfCast)) continue
 				// Max life items after the attacks, or before them when my life steal overflows: the situation decides
 				var orders = result.lifeGained > lifeStealRoom && selfCast.maxLife > this.boostMaxLife() ? 2 : 1
 				for (var order = 0; order < orders; order++) {
@@ -2159,11 +2214,12 @@ class Brain {
 	}
 
 	/**
-	 * `endCells` grouped by the combos the living enemies would land on me there. Past the
-	 * operations limit of the planning, the cells not looked at yet are ignored: with a long
-	 * jump against a very long range, one cell costs up to 20 000 operations.
+	 * `endCells` grouped by the combos the living enemies would land on me there, and by who infects
+	 * whom there (`spread`: ContagionSpread, or null). Past the operations limit of the planning,
+	 * the cells not looked at yet are ignored: with a long jump against a very long range, one cell
+	 * costs up to 20 000 operations.
 	 */
-	groupEndCells(endCells, threats, enemyLifeAfter) {
+	groupEndCells(endCells, threats, enemyLifeAfter, spread) {
 		var groupByKey = [:]
 		var groups = []
 		var enemyCount = count(threats)
@@ -2177,8 +2233,10 @@ class Brain {
 				push(comboByEnemy, combo)
 				key = key * 10007 + (combo == null ? 0 : combo.id)
 			}
+			if (spread != null) key = (key * 10007 + spread.carriersReaching(cell)) * 10007 + spread.enemiesInfectedFrom(cell)
 			if (!mapContainsKey(groupByKey, key)) {
 				groupByKey[key] = new EndCellGroup(comboByEnemy)
+				if (spread != null) spread.describeGroup(groupByKey[key], cell)
 				push(groups, groupByKey[key])
 			}
 			groupByKey[key].entryByCell[cell] = entry
@@ -2186,8 +2244,8 @@ class Brain {
 		return groups
 	}
 
-	/** `answers` without the ones that hurt me at least as much as another in every way. */
-	static leastDamagingAnswers(answers) {
+	/** `answers` without the ones that hurt me at least as much as another in every way (`hasContagion`: Covid included). */
+	static leastDamagingAnswers(answers, hasContagion) {
 		var kept = []
 		for (var index = 0; index < count(answers); index++) {
 			var answer = answers[index]
@@ -2195,9 +2253,11 @@ class Brain {
 			for (var otherIndex = 0; otherIndex < count(answers) && isUseful; otherIndex++) {
 				var other = answers[otherIndex]
 				if (otherIndex == index || other.directDamage > answer.directDamage || other.otherDamage > answer.otherDamage
-					|| other.novaDamage > answer.novaDamage || other.hits > answer.hits) continue
+					|| other.novaDamage > answer.novaDamage || other.hits > answer.hits
+					|| (hasContagion && !other.contagion.isAtLeastAsGoodAs(answer.contagion))) continue
 				isUseful = other.directDamage == answer.directDamage && other.otherDamage == answer.otherDamage
-					&& other.novaDamage == answer.novaDamage && other.hits == answer.hits      // the same: both stay
+					&& other.novaDamage == answer.novaDamage && other.hits == answer.hits
+					&& (!hasContagion || other.contagion.tick == answer.contagion.tick)      // the same: both stay
 			}
 			if (isUseful) push(kept, answer)
 		}
@@ -2288,6 +2348,8 @@ class Brain {
 		if (directDamage > 0) totalLife -= answer.directErosion * directDamage / answer.directDamage
 		if (bulbTurn != null) totalLife += bulbTurn.maxLife
 		var poisonTick = selfCast.curesPoison ? 0 : me.poisonTick
+		// An antidote comes too early for the Covid a carrier gives me at the end of its turn
+		if (answer.contagion != null) poisonTick += answer.contagion.tickOnMe(selfCast)
 		var lifeBeforeAnswer = min(totalLife, lifeWithHeals) - result.mySelfDamage - result.damageReturned
 		if (bulbTurn != null) lifeBeforeAnswer = min(totalLife, lifeBeforeAnswer + bulbTurn.heal)
 		var lifeAfterAnswer = lifeBeforeAnswer - lifeLost
@@ -2339,7 +2401,9 @@ class Brain {
 		var damage = answer.rawDirectDamage * bulbTurn.damageReturnPercent / 100
 		for (var enemyIndex = 0; enemyIndex < count(result.enemyLives); enemyIndex++) {
 			var enemy = this.enemies[enemyIndex]
-			if (result.enemyLives[enemyIndex] > 0 && !enemy.isSummoned && (enemy.isNeededToWin || !onlyNeededToWin)) damage += min(bulbTurn.damageByEnemy[enemyIndex], result.enemyLives[enemyIndex])
+			if (result.enemyLives[enemyIndex] <= 0 || enemy.isSummoned || (onlyNeededToWin && !enemy.isNeededToWin)
+				|| (answer.contagion != null && (answer.contagion.killedEnemies & (1 << enemyIndex)) != 0)) continue
+			damage += min(bulbTurn.damageByEnemy[enemyIndex], result.enemyLives[enemyIndex])
 		}
 		return damage
 	}
@@ -2381,6 +2445,10 @@ class Brain {
 			if (turn.boostChoice.ownCast != null) lighter = lighter.plus(turn.boostChoice.ownCast)
 			var items = turn.selfCast.items
 			for (var kept = 0; kept < count(items); kept++) if (kept != index) lighter = lighter.plus(SelfCast.of(items[kept], this.me))
+			if (turn.answer.contagion != null && !turn.answer.contagion.allows(lighter)) {     // this answer needs the antidote
+				index--
+				continue
+			}
 			// Max life first may fill my life without the heal left out
 			for (var maxLifeFirst in turn.maxLifeFirst ? [true] : [false, true]) {
 				var situation = this.situationAfter(turn.attackResult, turn.answer, lighter, maxLifeFirst)
@@ -2745,10 +2813,11 @@ class Brain {
 		if (!isAnyDead) me.moveTo(turn.endCell)
 		else if (me.mp > 0) {
 			// A kill changed the threat: the safest cell left, ignoring the dead enemies
+			var spread = this.spreadAfterAttacks()
 			var safestCell = null
 			var safestDamage = 0
 			for (var cell in Grid.cellsReachableWithin(me.cell, me.mp)) {
-				var damage = this.incomingDamageAt(cell)
+				var damage = this.incomingDamageAt(cell) + (spread == null ? 0 : this.contagionBalanceAt(cell, spread))
 				if (safestCell == null || damage < safestDamage) {     // breadth-first order: the fewest MP on a tie
 					safestCell = cell
 					safestDamage = damage
@@ -2763,6 +2832,29 @@ class Brain {
 		this.equipNextTurnWeapon(me.cell)
 		this.lifeAtEndOfLastTurn = getLife(me.id)
 		this.damagePredictedAtEndOfLastTurn = this.incomingDamageAt(me.cell) * turn.situation.shieldedShare / this.threatCalibration
+	}
+
+	/** The ContagionSpread of the entities as they are after my attacks, null when nobody carries Covid. */
+	spreadAfterAttacks() {
+		var isCovidInFight = this.contagion.isAnyoneInfected || this.me.ownsCovid
+		if (!isCovidInFight) return null
+		this.me.readActiveEffects()
+		var enemyLives = []
+		for (var enemy in this.enemies) {
+			push(enemyLives, enemy.life)
+			if (enemy.life > 0) enemy.readActiveEffects()
+		}
+		return new Contagion(this.me, this.enemies).spreadAfter(this.threatOfEnemy, enemyLives, 0, 0, false)
+	}
+
+	/** Covid tick I may take if I end on `cell`, less the ticks on the enemies I infect from there (summoned ones left out). */
+	contagionBalanceAt(cell, spread) {
+		var balance = spread.tickOnMe(spread.carriersReaching(cell))
+		var infectedEnemies = spread.enemiesInfectedFrom(cell)
+		for (var enemyIndex = 0; enemyIndex < count(this.enemies) && infectedEnemies != 0; enemyIndex++) {
+			if ((infectedEnemies & (1 << enemyIndex)) != 0 && !this.enemies[enemyIndex].isSummoned) balance -= spread.tickFromMe
+		}
+		return balance
 	}
 
 	/**

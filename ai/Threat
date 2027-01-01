@@ -12,6 +12,7 @@
 include("Grid")
 include("CellSet")
 include("Tactics")
+include("Contagion")
 class Threat {
 	enemy
 	me
@@ -24,6 +25,7 @@ class Threat {
 	enemyCell                // where it starts its turn
 	enemyMp
 	enemyTp
+	infectableCellsKnown = null  // infectableCells(), once asked
 	mpBuffedThreat = null    // the same enemy after casting its best MP buff, or null
 	static lastId = 0
 	id                       // from 1, unique: names it in the caches
@@ -54,6 +56,15 @@ class Threat {
 				this.mpBuffedThreat = new Threat(enemy, me, enemyCell, enemyMp + bestMpBuff.mpGained(enemy), enemyTp - bestMpBuff.cost, false, weaponsUsable, goneEntityId, goneCell)
 			}
 		}
+	}
+
+	/** CellSet of the cells where it can infect me at the end of its turn, if it carries Covid (with its MP buff). */
+	big_integer infectableCells() {
+		if (this.infectableCellsKnown == null) {
+			var farthestThreat = this.mpBuffedThreat == null ? this : this.mpBuffedThreat
+			this.infectableCellsKnown = Contagion.cellsInfectedFrom(farthestThreat.enemyReachableCells as big_integer)
+		}
+		return this.infectableCellsKnown as big_integer
 	}
 
 	/** Best Combo the enemy can land on me if I end my turn on `myCell` (with or without its MP buff). */
