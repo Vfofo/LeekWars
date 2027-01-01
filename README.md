@@ -14,6 +14,7 @@ A LeekScript v4 AI for [Leek Wars](https://leekwars.com), written from scratch (
 | `Tactics` | Best TP split over a set of items on one target (`Combo`), for me and for the enemies. |
 | `Threat` | What one enemy can deal me next turn depending on the cell I end on (its reachable cells and its items' launch zones are `CellSet`s). |
 | `Route` | Fewest MP to fire a set of actions in any order, walking and jumping (subset dynamic programming over fire-cell groups). |
+| `Placement` | Moving an entity with a push or an attract before attacking (`Placement`): an enemy leek, or a bulb that blocks an attack on one; where its target stands then (`TargetSpot`) and the routes with attacks after the move (`MoveRoute`). |
 | `Laser` | Cells a laser hits an enemy from through the entities in between, and who else its beam hits (never an allied leek or turret; through our own bulb only to kill). |
 | `Bulb` | The turns my bulbs play (`BulbBrain`), the rules they follow (`BulbTurnRules`) and what a bulb I could summon would do (`BulbForecast`). |
 | `Boost` | What I cast on myself in a Tactic: stat buffs cast first (`BoostChoice`), shields, heals, max life and summon cast after the attacks (`SelfCast`). |
@@ -23,7 +24,7 @@ A LeekScript v4 AI for [Leek Wars](https://leekwars.com), written from scratch (
 ## Install in Leek Wars
 
 Create one AI per file in the same editor folder, named exactly like the file (each file includes what it uses, so every one compiles on its own)
-(`Main`, `Grid`, `CellSet`, `Item`, `Fighter`, `Tactics`, `Threat`, `Route`, `Laser`, `Bulb`, `Boost`, `FightLog`, `Brain`), LeekScript version 4, and give `Main` to the leek.
+(`Main`, `Grid`, `CellSet`, `Item`, `Fighter`, `Tactics`, `Threat`, `Route`, `Placement`, `Laser`, `Bulb`, `Boost`, `FightLog`, `Brain`), LeekScript version 4, and give `Main` to the leek.
 
 ## Local testing
 
@@ -39,7 +40,7 @@ sides, with vulnerability, nova, life damage and steal life items), `mirror_1v2.
 `mirror_movement.json` / `mirror_movement_1v2.json` (MP buffs, MP shackles, repel, push, attract, with 200 magic),
 `mirror_stats.json` / `mirror_stats_1v2.json` (stat buffs, stat shackles, damage return, j_laser, sword,
 enhanced lightninger, destroyer), `mirror_stats_life*.json` (prism, vaccine, vitality, nova vitality, shields, heals),
-`mirror_summon*.json` (attack bulbs and plants; `mirror_summon_support*.json`: savant, tactician, wizard, healer, metallic), `mirror_cleanse*.json` (liberation, antidote, manumission, hemorrhage,
+`mirror_summon*.json` (attack bulbs and plants; `mirror_summon_support*.json`: savant, tactician, wizard, healer, metallic), `mirror_bulb_move*.json` (bulbs in the way, with grapple and boxing glove), `mirror_cleanse*.json` (liberation, antidote, manumission, hemorrhage,
 covid, superinfection, sabers), `mirror_laser*.json` (four lasers, with bulbs and plants to shoot through). The test leeks have 10 RAM: the generator equips 10 chips at most.
 The summary also compares what the AI predicted for its own actions with what happened (hits, max life lost, its own
 life change, MP taken by shackles, enemies' landing cells) and shows the most operations used in one turn.

@@ -171,7 +171,7 @@ class Item {
 	statShackle = []        // per Stat: x magic (at least 0) and critical hits, not power
 	rawStatShackle = []     // per Stat: x critical hits only
 	hasStatShackle = false  // strength, agility, wisdom or magic
-	// Displacement of the target, in a straight line (see Grid.slide); the item is then fired last on it
+	// Displacement of the target, in a straight line (see Grid.slide): a repel is fired last on it, see Placement for the others
 	repelDistance = 0       // EFFECT_REPEL: cells away from the caster
 	pushesTarget = false    // EFFECT_PUSH: slides it away from the caster, onto the aimed cell
 	attractsTarget = false  // EFFECT_ATTRACT: slides it toward the caster, onto the aimed cell
@@ -615,20 +615,27 @@ class Item {
 			&& Grid.matchesLaunchType(this.launchType, fromCell, targetCell)
 	}
 
+	/** Whether it moves its target onto the cell aimed at (push, attract): see Placement. */
+	placesTarget() { return this.pushesTarget || this.attractsTarget }
+
 	/**
-	 * Where a displacement item fired from `fireCell` leaves a target standing on `targetCell`
-	 * (game rules: repel goes `repelDistance` cells away from the caster; push slides away from
-	 * the caster up to the item's max range, attract slides toward it; all stop at the first
-	 * cell that is not free). The cell to aim at for push and attract is the landing cell.
+	 * Cells on which this displacement item fired from `fireCell` can leave a target standing on
+	 * `targetCell`, the closest first (none if it cannot move). Game rules: repel goes
+	 * `repelDistance` cells away from the caster, always as far as it can; push slides away from the
+	 * caster up to the item's max range, attract slides toward it, both onto the cell aimed at;
+	 * all stop before the first cell that is not free.
 	 */
-	landingCell(fireCell, targetCell) {
+	landingCells(fireCell, targetCell) {
 		var stepX = Grid.stepX(fireCell, targetCell)
 		var stepY = Grid.stepY(fireCell, targetCell)
-		if (this.repelDistance > 0) return Grid.slide(targetCell, stepX, stepY, this.repelDistance, fireCell)
+		if (this.repelDistance > 0) {
+			var cells = Grid.slide(targetCell, stepX, stepY, this.repelDistance, fireCell)
+			return count(cells) == 0 ? cells : [cells[count(cells) - 1]]
+		}
 		var distance = Grid.distance(fireCell, targetCell)
 		if (this.pushesTarget) return Grid.slide(targetCell, stepX, stepY, this.maxRange - distance, fireCell)
 		if (this.attractsTarget) return Grid.slide(targetCell, -stepX, -stepY, distance - 1, fireCell)
-		return targetCell
+		return []
 	}
 
 	/** Cell a laser fired from `fireCell` is aimed at to hit `targetCell`: its min range away, the beam is the same (see Laser). */
