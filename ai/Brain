@@ -236,6 +236,7 @@ class AttackResult {
 	enemyLives               // per enemy: its life after my attacks and its poisons (0 or less: dead)
 	bulbTargetLives          // the same for the bulb I summon, 0 for an enemy I moved: its forecast only knows their cells of now
 	damageReturned = 0
+	allyLifeGained = 0       // by an allied leek I swap with
 	lifeGained = 0           // life steal, steal life effects and raw heals on me
 	myRelativeShieldChange = 0   // shields its items give or take from me
 	myAbsoluteShieldGain = 0
@@ -265,6 +266,9 @@ class Situation {
 	attackTp                 // TP spent on attacks
 	lifeLost
 	shieldedShare            // share of their direct and other damage left by this turn's shields
+
+	/** Whether I am alive then even if the enemies spend all they can on me (lifeRatio, see Brain.OUTRIGHT). */
+	isSafe() { return this.lifeRatio > 0 }
 
 	isBetterThan(other) {
 		if (other == null) return true
@@ -305,6 +309,7 @@ class Brain {
 	static PLANNINGS_FOR_MP_BUFF = 4 // castMpBuffIfWorthIt needs the operations of about this many plannings left
 	static MAX_HITS_PER_TURN = 4     // hits an absolute vulnerability is assumed to boost, at most (action ranking only)
 	static STANDOFF_TURNS = 3        // my turns in a row with no life lost by anyone before I engage (standoff breaker)
+	static ESCAPE_OPERATIONS_SHARE = 0.85    // the same when only an escape (combineEscapes) may save me
 	static PLANNING_OPERATIONS_SHARE = 0.7   // planning stops simulating Tactics past this share of the turn's operations
 	static COMBINING_OPERATIONS_SHARE = 0.4  // and stops combining actions past this one
 	static MAX_COMBINATIONS = 400
@@ -326,12 +331,15 @@ class Brain {
 	// Per-turn state
 	enemies
 	alliedSummonCells                // cells of the bulbs and plants of my team
+	alliedSummonCellById             // the same with the plants
+	alliedLeekCells                  // entity id -> cell of its other leeks
 	alliedBulbCells                  // entity id -> cell of its bulbs: those that can be moved
 	bulbThreatByKey                  // bulb id * 64 + enemy index -> Threat of my bulb on this enemy, built when first needed
 	leeksKilledWithoutSwap           // enemy index -> true: enemy leeks a Tactic of this planning kills without a swap meant for it
 	beamEntities                     // BeamEntity of everyone but me, when I have a laser
 	beamEntityByCell                 // the same by cell
 	threatOfEnemy                    // Threat per enemy, same order as enemies
+	planningOperationsLimit          // operations past which planning stops simulating Tactics
 	threatCache                      // threatFor() key -> Threat, for the turn
 	myDamagePerTurnOnEnemy           // per enemy: damage I deal it in one turn
 	enemiesDamagePerTurn             // their sum
@@ -448,6 +456,8 @@ class Brain {
 		if (hasLaser) for (var enemy in this.enemies) this.addBeamEntity(enemy.id, enemy.cell, true, false)
 		this.alliedSummonCells = []
 		this.alliedBulbCells = [:]
+		this.alliedSummonCellById = [:]
+		this.alliedLeekCells = [:]
 		this.bulbThreatByKey = [:]
 		for (var allyId in getAliveAllies()) {
 			if (allyId == me.id) continue
@@ -457,7 +467,8 @@ class Brain {
 			if (isAllySummoned) {
 				push(this.alliedSummonCells, allyCell)
 				if (!mapContainsKey(Fighter.IMMOVABLE_TYPES, getType(allyId))) this.alliedBulbCells[allyId] = allyCell
-			}
+				if (Brain.canBeSwapped(allyId)) this.alliedSummonCellById[allyId] = allyCell
+			} else if (Brain.canBeSwapped(allyId)) this.alliedLeekCells[allyId] = allyCell
 			if (hasLaser) this.addBeamEntity(allyId, allyCell, isAllySummoned, isAllySummoned)
 		}
 		this.canSummon = count(this.alliedSummonCells) < SUMMON_LIMIT
@@ -495,13 +506,14 @@ class Brain {
 
 	/**
 	 * Threat of enemy `enemyIndex` starting its turn on `enemyCell` with `mpRemoved` MP less,
-	 * without its weapons if `isAmputated` (cached for the turn).
+	 * without its weapons if `isAmputated` (cached for the turn). `goneAllyId`, `goneCell`: an
+	 * ally I swapped with and the cell it left, -1 if none.
 	 */
-	threatFor(enemyIndex, enemyCell, mpRemoved, isAmputated) {
-		var cacheKey = ((enemyIndex * 1024 + enemyCell) * 64 + mpRemoved) * 2 + (isAmputated ? 1 : 0)
+	threatFor(enemyIndex, enemyCell, mpRemoved, isAmputated, goneAllyId = -1, goneCell = -1) {
+		var cacheKey = (((goneAllyId + 1) * 64 + enemyIndex) * 1024 + enemyCell) * 128 + mpRemoved * 2 + (isAmputated ? 1 : 0)
 		if (mapContainsKey(this.threatCache, cacheKey)) return this.threatCache[cacheKey]
 		var enemy = this.enemies[enemyIndex]
-		var threat = new Threat(enemy, this.me, enemyCell, max(0, enemy.mp - mpRemoved), enemy.tp, true, !isAmputated)
+		var threat = new Threat(enemy, this.me, enemyCell, max(0, enemy.mp - mpRemoved), enemy.tp, true, !isAmputated, goneAllyId, goneCell)
 		this.threatCache[cacheKey] = threat
 		return threat
 	}
@@ -542,22 +554,34 @@ class Brain {
 		for (var boostChoice in boostChoices) mostTp = max(mostTp, me.tp - boostChoice.tpCost + boostChoice.tpGained)
 		var combinations = this.combineActions(mostTp, jumpChip)
 		var bestTurn = null
-		var operationsLimit = getMaxOperations() * Brain.PLANNING_OPERATIONS_SHARE
+		this.planningOperationsLimit = getMaxOperations() * Brain.PLANNING_OPERATIONS_SHARE
 		// The swaps allowed only for a kill come last: no Tactic without them may do this kill
 		this.leeksKilledWithoutSwap = [:]
 		var usualCombinations = []
 		var combinationsForKill = []
 		for (var combination in combinations) push(combination.needsKill ? combinationsForKill : usualCombinations, combination)
-		for (var combinationsTried in count(combinationsForKill) == 0 ? [usualCombinations] : [usualCombinations, combinationsForKill]) {
-			for (var boostChoice in boostChoices) {
-				// Past the limit, keep the best turn found (no turn lost to too many operations)
-				if (bestTurn != null && getOperations() > operationsLimit) break
-				bestTurn = this.bestTurnWithBoost(boostChoice, combinationsTried, jumpChip, bestTurn, operationsLimit)
-			}
+		bestTurn = this.bestTurnAmong(usualCombinations, boostChoices, jumpChip, bestTurn)
+		bestTurn = this.bestTurnAmong(combinationsForKill, boostChoices, jumpChip, bestTurn)
+		var isCut = getOperations() > this.planningOperationsLimit
+		// Nothing keeps me alive for sure: operations are kept to look for an escape
+		if (bestTurn != null && !bestTurn.situation.isSafe() && !mapIsEmpty(this.alliedSummonCellById)) {
+			this.planningOperationsLimit = getMaxOperations() * Brain.ESCAPE_OPERATIONS_SHARE
+			bestTurn = this.bestTurnAmong(this.combineEscapes(mostTp, jumpChip), boostChoices, jumpChip, bestTurn)
 		}
 		if (this.planningRecord != null) {
 			this.planningRecord.possibleActions = this.possibleActions
-			this.planningRecord.isCut = getOperations() > operationsLimit
+			this.planningRecord.isCut = isCut
+		}
+		return bestTurn
+	}
+
+	/** The best of `bestTurn` and the turns `combinations` allow, each with every boost choice. */
+	bestTurnAmong(combinations, boostChoices, jumpChip, bestTurn) {
+		if (count(combinations) == 0) return bestTurn
+		for (var boostChoice in boostChoices) {
+			// Past the limit, keep the best turn found (no turn lost to too many operations)
+			if (bestTurn != null && getOperations() > this.planningOperationsLimit) break
+			bestTurn = this.bestTurnWithBoost(boostChoice, combinations, jumpChip, bestTurn, this.planningOperationsLimit)
 		}
 		return bestTurn
 	}
@@ -577,25 +601,50 @@ class Brain {
 		}
 		var combinations = this.extendCombination(new Combination([], 0, 0, this.route, 0, false), actionIndexes, tp, jumpChip,
 			Brain.MAX_COMBINATIONS, Brain.COMBINING_OPERATIONS_SHARE)
-		for (var placement in this.placements) {
-			for (var index = 0; index < count(actions); index++) if (this.canGoWith(placement, actions[index])) push(placement.actionIndexes, index)
-			var moveIndexes = []
-			var tpCost = 0
-			for (var move in placement.moves()) {
-				push(moveIndexes, move.moveActionIndex)
-				tpCost += move.item.cost + me.weaponSwapCost(move.item)
-			}
-			if (tpCost > tp) continue
-			var moves = new Combination(moveIndexes, 0, tpCost, placement.route, placement.route.movesMask,
-				placement.enemyIndex != -1 && this.enemies[placement.enemyIndex].isSummoned)
-			for (var combination in this.extendCombination(moves, placement.actionIndexes, tp, jumpChip,
-				Brain.MAX_COMBINATIONS_PER_PLACEMENT, Brain.COMBINING_PLACEMENTS_SHARE)) {
-				combination.placement = placement
-				push(combinations, combination)
-			}
-		}
+		for (var placement in this.placements) pushAll(combinations, this.combineWith(placement, tp, jumpChip))
 		var allowedCombinations = []
 		for (var combination in combinations) if (this.respectsRules(combination)) push(allowedCombinations, combination)
+		return allowedCombinations
+	}
+
+	/** The combinations that contain `placement`: its moves, then the actions that can go with them. */
+	combineWith(placement, tp, jumpChip) {
+		var me = this.me
+		var actions = this.possibleActions
+		for (var index = 0; index < count(actions); index++) if (this.canGoWith(placement, actions[index])) push(placement.actionIndexes, index)
+		var moveIndexes = []
+		var tpCost = 0
+		for (var move in placement.moves()) {
+			push(moveIndexes, move.moveActionIndex)
+			tpCost += move.item.cost + me.weaponSwapCost(move.item)
+		}
+		if (tpCost > tp) return []
+		var moves = new Combination(moveIndexes, 0, tpCost, placement.route, placement.route.movesMask,
+			placement.enemyIndex != -1 && this.enemies[placement.enemyIndex].isSummoned)
+		var combinations = this.extendCombination(moves, placement.actionIndexes, tp, jumpChip, Brain.MAX_COMBINATIONS_PER_PLACEMENT, Brain.COMBINING_PLACEMENTS_SHARE)
+		for (var combination in combinations) combination.placement = placement
+		return combinations
+	}
+
+	/**
+	 * V's rule: I swap with a bulb or a plant of my team when the enemies could kill me next turn
+	 * whatever else I do. The combinations with the swaps that leave me where they hurt me the least;
+	 * the simulation then drops those that do not save me.
+	 */
+	combineEscapes(tp, jumpChip) {
+		var swapItem = this.readySwapItem()
+		if (swapItem == null) return []
+		var knownPlacements = count(this.placements)
+		var knownActions = count(this.possibleActions)
+		for (var placement in this.bestEscapes(swapItem)) this.addSwap(placement)
+		for (var index = knownActions; index < count(this.possibleActions); index++) {
+			var action = this.possibleActions[index]
+			if (action.isMove) action.placement.moveActionIndex = index
+		}
+		var allowedCombinations = []
+		for (var position = knownPlacements; position < count(this.placements); position++) {
+			for (var combination in this.combineWith(this.placements[position], tp, jumpChip)) if (this.respectsRules(combination)) push(allowedCombinations, combination)
+		}
 		return allowedCombinations
 	}
 
@@ -711,6 +760,7 @@ class Brain {
 			for (var otherIndex in indexes) if (actions[otherIndex].enemyIndex == action.enemyIndex && actions[otherIndex].dealsHit()) isEnemyHit = true
 			if (!isEnemyHit) return false
 		}
+		if (swap != null && (swap.allyLifeGained > 0 || swap.isEscape)) return true
 		if (swap != null && !(isSwappedLeek && isSwappedLeekAttacked)) {
 			combination.needsKill = true
 			if (!isOtherLeekAttackedAfter && !(isSwappedLeek && !mapIsEmpty(this.alliedBulbCells))) return false
@@ -813,6 +863,8 @@ class Brain {
 					turn = this.simulateTurn(actionSet, actions, jumpUsed, endCells, tp - tpSpent, selfCasts)
 					if (this.unpaidWeaponSwaps(turn) > unpaidSwaps) continue
 				}
+				// An escape that does not save me for sure is not allowed
+				if (combination.placement != null && combination.placement.isEscape && !turn.situation.isSafe()) continue
 				if (!combination.needsKill) for (var enemyIndex = 0; enemyIndex < count(this.enemies); enemyIndex++) {
 					if (turn.attackResult.enemyLives[enemyIndex] <= 0) this.leeksKilledWithoutSwap[enemyIndex] = true
 				}
@@ -1048,8 +1100,7 @@ class Brain {
 		for (var item in me.items) {
 			if (item.placesTarget() && item.isReady() && item.cost <= me.tp && !(item.isWeapon && me.isAmputated)) push(movingItems, item)
 		}
-		var swapItem = null
-		for (var item in me.items) if (item.permutes && item.isReady() && item.cost <= me.tp && !me.isDense) swapItem = item
+		var swapItem = this.readySwapItem()
 		if ((count(movingItems) == 0 && swapItem == null) || count(route.fireCellGroups) >= Route.MAX_GROUPS) return null
 		for (var enemyIndex = 0; enemyIndex < count(this.enemies); enemyIndex++) {
 			if (!this.enemies[enemyIndex].isSummoned && !this.enemies[enemyIndex].isImmovable) this.placeLeek(enemyIndex, movingItems, spots[enemyIndex], reachableCells)
@@ -1167,8 +1218,9 @@ class Brain {
 				.firedFrom(placement.route.moveGroupIndex, placement.fromCell, placement.landingCell, placement)
 			if (displacementValue > 0) move.addDisplacementValue(displacementValue)
 		} else {
-			// A bulb of mine: nothing happens to the enemies
+			// An ally: nothing happens to the enemies
 			move = new Action(item, 0, new UseOutcome(), [0, 0], 0, 0, 0, 0, 0).firedFrom(placement.route.moveGroupIndex, -1, -1, placement)
+			if (displacementValue > 0) move.addDisplacementValue(displacementValue)
 			move.aimCellByFireCell = [:]
 			for (var cell : var reachable in placement.fireCells) move.aimCellByFireCell[cell] = placement.aimCell()
 		}
@@ -1193,6 +1245,92 @@ class Brain {
 			}
 		}
 		for (var placement in this.bestSwapsForKill(swapItem, spots)) this.addSwap(placement)
+		for (var leekId : var leekCell in this.alliedLeekCells) {
+			for (var placement in this.bestHealingSwaps(swapItem, leekId, leekCell)) this.addSwap(placement)
+		}
+	}
+
+	/** The item that swaps me with its target, if I can use it now, or null. */
+	readySwapItem() {
+		var me = this.me
+		if (me.isDense) return null
+		for (var item in me.items) if (item.permutes && item.isReady() && item.cost <= me.tp) return item
+		return null
+	}
+
+	/** A turret or a chest keeps its place, so does a dense entity. */
+	static canBeSwapped(entityId) {
+		if (mapContainsKey(Fighter.IMMOVABLE_TYPES, getType(entityId))) return false
+		var states = getStates(entityId)
+		if (states != null) for (var state in states) if (state == Item.STATE_DENSE) return false
+		return true
+	}
+
+	/**
+	 * V's rule: I swap with an allied leek to heal it. The swaps that give it the most life: the heal
+	 * it has room for, less what the enemies can deal it on my cell and not on its own.
+	 */
+	bestHealingSwaps(swapItem, leekId, leekCell) {
+		var me = this.me
+		var leek = this.fighter(leekId)
+		leek.refreshSnapshot()
+		var heal = leek.isUnhealable ? 0 : min(leek.totalLife - leek.life, swapItem.healOnAlly * me.healMultiplier)
+		if (heal <= 0) return []
+		var candidates = []
+		for (var fireCell : var mpLeft in this.swapCells(swapItem, new TargetSpot(leekCell, null, this.beamEntityByCell), null)) {
+			var placement = Placement.swapWith(swapItem, leekId, -1, leekCell, fireCell, null)
+			placement.rankingValue = mpLeft
+			push(candidates, placement)
+		}
+		candidates = Brain.bestRanked(candidates, Brain.SWAP_CANDIDATES)
+		if (count(candidates) == 0) return []
+		for (var placement in candidates) placement.allyLifeGained = heal
+		for (var enemy in this.enemies) {
+			var threat = new Threat(enemy, leek, enemy.cell, enemy.mp, enemy.tp, false, !enemy.isAmputated, me.id, -1)
+			var damageNow = threat.comboAgainstMeAt(leekCell).damage
+			for (var placement in candidates) {
+				placement.allyLifeGained -= max(0, threat.comboAgainstMeAt(placement.landingCell).damage - damageNow) * this.threatCalibration
+			}
+			Tactics.rankOffensiveItems(enemy, me)        // its items' per-use fields are about me again
+		}
+		var useful = []
+		for (var placement in candidates) {
+			if (placement.allyLifeGained <= 0) continue
+			placement.rankingValue = placement.allyLifeGained
+			push(useful, placement)
+		}
+		return Brain.bestRanked(useful, Brain.PLACEMENTS_PER_TARGET)
+	}
+
+	/** The swaps with the bulbs and plants of my team after which the enemies can deal me the least on a cell within my MP. */
+	bestEscapes(swapItem) {
+		var candidates = []
+		for (var summonId : var summonCell in this.alliedSummonCellById) {
+			// I always arrive on its cell: only the MP left change with my fire cell
+			var bestFireCell = -1
+			var mostMpLeft = -1
+			for (var fireCell : var mpLeft in this.swapCells(swapItem, new TargetSpot(summonCell, null, this.beamEntityByCell), null)) {
+				if (mpLeft <= mostMpLeft) continue
+				bestFireCell = fireCell
+				mostMpLeft = mpLeft
+			}
+			if (bestFireCell == -1) continue
+			var leastDamage = -1
+			for (var cell in CellSet.toList(CellSet.reachableWithin(summonCell, mostMpLeft, -1))) {
+				if (cell == bestFireCell) continue       // the bulb is there
+				var damage = 0
+				for (var enemyIndex = 0; enemyIndex < count(this.enemies); enemyIndex++) {
+					damage += this.threatFor(enemyIndex, this.enemies[enemyIndex].cell, 0, false, summonId, summonCell).comboAgainstMeAt(cell).damage
+				}
+				if (leastDamage == -1 || damage < leastDamage) leastDamage = damage
+				if (leastDamage == 0) break
+			}
+			var placement = Placement.swapWith(swapItem, summonId, -1, summonCell, bestFireCell, null)
+			placement.isEscape = true
+			placement.rankingValue = -leastDamage
+			push(candidates, placement)
+		}
+		return Brain.bestRanked(candidates, Brain.PLACEMENTS_PER_TARGET)
 	}
 
 	/** A turret or a chest keeps its place. */
@@ -1291,7 +1429,7 @@ class Brain {
 	/** Plan with the swap `placement`: its action, then my attacks on every enemy leek from the cells I reach after it. */
 	addSwap(placement) {
 		var me = this.me
-		this.addMove(placement, max(0, placement.threatCut))
+		this.addMove(placement, max(0, placement.threatCut + placement.allyLifeGained))
 		var route = placement.route
 		var cellsAfterSwap = [:]
 		for (var jumpUsed = 0; jumpUsed <= (route.jumpChip == null ? 0 : 1); jumpUsed++) {
@@ -1808,15 +1946,18 @@ class Brain {
 		// Their answer on the safest end cell (an enemy killed by then does not act), from where my
 		// displacements leave them and with the MP my shackles leave them
 		var threats = []
+		// An ally I swapped with no longer hides its old cell
+		var goneAllyId = placement != null && placement.isSwap && placement.enemyIndex == -1 ? placement.entityId : -1
+		var goneCell = goneAllyId == -1 ? -1 : placement.fromCell
 		var predictedMpRemoved = 0
 		var predictedLandingCells = [:]
 		var threatsKey = 0               // the Threats of the enemies still alive
 		for (var enemyIndex = 0; enemyIndex < enemyCount; enemyIndex++) {
 			var enemy = enemies[enemyIndex]
 			var isAmputated = anySpecialEffect && amputated[enemyIndex]
-			if (landingCell[enemyIndex] == -1 && mpRemoved[enemyIndex] == 0 && !isAmputated) push(threats, this.threatOfEnemy[enemyIndex])
+			if (landingCell[enemyIndex] == -1 && mpRemoved[enemyIndex] == 0 && !isAmputated && goneAllyId == -1) push(threats, this.threatOfEnemy[enemyIndex])
 			else {
-				push(threats, this.threatFor(enemyIndex, landingCell[enemyIndex] == -1 ? enemy.cell : landingCell[enemyIndex], mpRemoved[enemyIndex], isAmputated))
+				push(threats, this.threatFor(enemyIndex, landingCell[enemyIndex] == -1 ? enemy.cell : landingCell[enemyIndex], mpRemoved[enemyIndex], isAmputated, goneAllyId, goneCell))
 				predictedMpRemoved += mpRemoved[enemyIndex]
 				if (landingCell[enemyIndex] != -1) predictedLandingCells[enemy.id] = landingCell[enemyIndex]
 			}
@@ -1906,6 +2047,7 @@ class Brain {
 		}
 		result.mySelfDamage = mySelfDamage
 		result.damageReturned = damageReturned
+		if (placement != null) result.allyLifeGained = placement.allyLifeGained
 		result.lifeGained = myLifeSteal + myStolenLife
 		// The relative shield my items take from me (vulnerability) or give me changes what they deal
 		result.myRelativeShieldChange = mySelfRelativeShield - mySelfVulnerability
@@ -1966,7 +2108,7 @@ class Brain {
 		var groupByKey = [:]
 		var groups = []
 		var enemyCount = count(threats)
-		var operationsLimit = getMaxOperations() * Brain.PLANNING_OPERATIONS_SHARE
+		var operationsLimit = this.planningOperationsLimit
 		for (var cell : var entry in endCells) {
 			if (getOperations() > operationsLimit && count(groups) > 0) break
 			var key = 0
@@ -2105,7 +2247,7 @@ class Brain {
 		if (lifeLeftToWin <= 0) situation.lifeRatio = Brain.OUTRIGHT + myLife        // all killed: win
 		else if (myLife <= 0) situation.lifeRatio = -Brain.OUTRIGHT - enemiesLife    // I die: lose
 		else {
-			situation.lifeRatio = max(1, myLife) / max(1, enemiesLife)
+			situation.lifeRatio = (max(1, myLife) + result.allyLifeGained) / max(1, enemiesLife)
 			if (myLifeAtFullDamage <= 0) situation.lifeRatio -= Brain.OUTRIGHT      // I die if they spend it all on me: only better than a sure death
 		}
 		// Equal lives: what I hold for later. Shields and boosts against the enemies' usual turn
