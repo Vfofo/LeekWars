@@ -12,7 +12,7 @@ A LeekScript v4 AI for [Leek Wars](https://leekwars.com), written from scratch (
 | `Item` | `Item` base class, `Weapon` and `Chip`: costs, ranges and effects read once by one generic reader (one method per effect type), one generic `evaluateUse()` for what a use does; recoded "can I hit from this cell". |
 | `Fighter` | `Fighter` (per-turn snapshot of any entity: stats, items) and `Me` (using items, moving, jumping). |
 | `Tactics` | Best TP split over a set of items on one target (`Combo`), for me and for the enemies. |
-| `Threat` | What one enemy can deal me next turn depending on the cell I end on (its reachable cells and its items' launch zones are `CellSet`s). |
+| `Threat` | What one enemy can deal me next turn depending on the cell I end on (its reachable cells and its items' launch zones are `CellSet`s), and what I can deal from each cell (`Reach`, `ItemsInReach`, with `CellSet`s too). |
 | `Route` | Fewest MP to fire a set of actions in any order, walking and jumping (subset dynamic programming over fire-cell groups). |
 | `Placement` | Moving an entity with a push or an attract before attacking (`Placement`): an enemy leek, or a bulb that blocks an attack on one; or swapping places with an enemy leek, or with any bulb when it allows a kill (inversion); where its target stands then (`TargetSpot`) and the routes with attacks after the move (`MoveRoute`). |
 | `Laser` | Cells a laser hits an enemy from through the entities in between, and who else its beam hits (never an allied leek or turret; through our own bulb only to kill). |

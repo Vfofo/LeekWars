@@ -90,13 +90,20 @@ class CellSet {
 		return reachableCells
 	}
 
+	/** The cells of a set. */
+	static toList(big_integer cells) {
+		var list = []
+		for (var bit = trailingZeros(cells); bit >= 0; bit = trailingZeros(cells)) {
+			push(list, CellSet.CELL_BY_BIT[bit])
+			cells = setBit(cells, bit, 0)
+		}
+		return list
+	}
+
 	/** The cells of a set, as a map cell -> true. */
 	static toMap(big_integer cells) {
 		var map = [:]
-		for (var bit = trailingZeros(cells); bit >= 0; bit = trailingZeros(cells)) {
-			map[CellSet.CELL_BY_BIT[bit]] = true
-			cells = setBit(cells, bit, 0)
-		}
+		for (var cell in CellSet.toList(cells)) map[cell] = true
 		return map
 	}
 

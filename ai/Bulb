@@ -513,7 +513,7 @@ class BulbForecast extends Fighter {
 	enemies = []                 // in priority order
 	enemyIndexes = []            // their indexes in Brain.enemies
 	enemyCount                   // of Brain.enemies
-	reachMaskByCell = []         // per enemy: cell -> mask of the attack items the bulb can fire on it from there
+	itemsInReachByEnemy = []         // per enemy: the attack items the bulb can fire on it, per cell
 	laterValue                   // laterTurnValue(), null until needed
 	turnByKey = [:]              // end cell, whether I am hurt, living enemies -> BulbTurnForecast
 
@@ -558,24 +558,24 @@ class BulbForecast extends Fighter {
 		this.enemies = []
 		this.enemyIndexes = []
 		this.enemyCount = count(enemies)
-		this.reachMaskByCell = []
+		this.itemsInReachByEnemy = []
 		if (this.isPlant || count(this.attackBits) == 0) return null
 		for (var enemy in BulbTurnRules.rankTargets(BulbTurnRules.ATTACK, enemies, this.id)) {
 			if (count(this.enemies) == BulbForecast.MAX_ENEMIES) break
 			push(this.enemies, enemy)
 			push(this.enemyIndexes, search(enemies, enemy))
-			push(this.reachMaskByCell, null)
+			push(this.itemsInReachByEnemy, null)
 		}
 	}
 
-	/** Cell -> mask of the attack items the bulb can fire on its `position`-th enemy after walking from there. */
-	reachMasksOn(position) {
-		var masks = this.reachMaskByCell[position]
-		if (masks == null) {
-			masks = Reach.itemMasks(this.itemsByPhase[BulbTurnRules.ATTACK], this.attackBits, this.enemies[position].cell, this.mp, [this.id], null)
-			this.reachMaskByCell[position] = masks
+	/** The attack items the bulb can fire on its `position`-th enemy after walking from there. */
+	itemsInReachOf(position) {
+		var itemsInReach = this.itemsInReachByEnemy[position]
+		if (itemsInReach == null) {
+			itemsInReach = new ItemsInReach(this.itemsByPhase[BulbTurnRules.ATTACK], this.attackBits, this.enemies[position].cell, this.mp, [this.id], CellSet.currentFreeCells())
+			this.itemsInReachByEnemy[position] = itemsInReach
 		}
-		return masks
+		return itemsInReach
 	}
 
 	/**
@@ -658,7 +658,7 @@ class BulbForecast extends Fighter {
 			var key = 0
 			var masks = []
 			for (var position = 0; position < count(this.enemies); position++) {
-				var mask = (livingMask & (1 << position)) == 0 ? 0 : this.reachMasksOn(position)[cell]
+				var mask = (livingMask & (1 << position)) == 0 ? 0 : this.itemsInReachOf(position).maskFrom(cell)
 				push(masks, mask)
 				key = key * 64 + mask
 			}
