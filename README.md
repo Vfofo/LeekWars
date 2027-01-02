@@ -51,6 +51,12 @@ It compiles both AIs (`[]` = no error) and runs `fights` 1v1 fights (default 5) 
 Each seed gives a different random map with 30 to 80 obstacles, drawn by the generator like a real fight (it ignores any `map` field of the scenario). The leeks' levels, stats and equipment are in `test/1v1.json`. `test/Expert` is an Expert-style
 opponent written for these tests: the site's Expert bot is server-side and not public.
 
+`python3 test/boss/run.py <generator folder> [fights] [kit] [first fight]` plays the Fennel King boss with 4 leeks. The
+generator has no mob, so `test/boss/com/leekwars/BossMain.java` adds them and `test/boss/Graal` imitates the Graal. Fight 1 is
+the layout of the real fight 56959772, fight 0 the same with the crystals already aligned, the others place the Graal and the
+crystals at random. It prints the turn of the alignment, the crystals we destroyed, the dead leeks and the most operations
+used in one turn. The Fennels are played by `test/Expert`, not by their real AI.
+
 ## Reading a fight
 
 Each turn, `FightLog` marks the selected Tactic on the map until my next turn: path in light blue, each firing cell and its
@@ -61,6 +67,14 @@ After a kill I may end elsewhere: `END` moves there and the planned cell reads `
 The text logs list the entities, the items kept on each enemy and on me, and the 5 best Tactics (selected one first): enemies' life
 lost, damage taken, life ratio, readiness and cooldowns. It costs about 8 000 operations and 1 300 characters per turn; it stops
 at 400 000 of the 500 000 characters the game allows per fight and farmer. Bulbs log nothing.
+
+## Boss fights
+
+Fennel King: while the Graal lives, the Fennels are invincible and a destroyed crystal kills my whole team. Until then the
+Graal and its crystals are not enemies to fight (`Fighter.fightersAmong`) and nothing may hit a crystal: no item aimed at it,
+no area around another target, no laser beam, no Covid, for me and my bulbs (`Item.protectedCells`). Damage on an invincible
+enemy counts for nothing, shackles still do. Once the Graal is gone, the crystals are enemies like the others. Aligning the
+crystals is not coded yet.
 
 ## Effect types handled
 

@@ -328,6 +328,7 @@ class Brain {
 	static MAX_ACTION_SETS_PER_PLACEMENT = 400
 	static SWAP_CANDIDATES = 8               // fire cells of a swap whose threat is looked at, those where I hit the most
 	static SWAP_KILL_MARGIN = 1.5            // a swap for a kill is looked at when my damage x this reaches the enemy's life (boosts, vulnerabilities)
+	static SWAPPING_OPERATIONS_SHARE = 0.3   // no other swap is looked at past this share of the turn's operations (many enemies)
 	static COMBINING_PLACEMENTS_SHARE = 0.5  // share of the turn's operations where their combining stops
 
 	me
@@ -349,7 +350,7 @@ class Brain {
 	contagion                        // Contagion: who carries Covid
 	canCureMyself                    // an antidote is among my self casts to try while I am infected
 	threatCache                      // threatFor() key -> Threat, for the turn
-	combosOnAllyByKey                // the same for combosOnAlly()
+	combosOnAllyByKey                // the same for combosOnAlly(), for one planning
 	allyCellsToJudge                 // allied leek id -> cells where combosOnAlly() looks at it
 	myDamagePerTurnOnEnemy           // per enemy: damage I deal it in one turn
 	enemiesDamagePerTurn             // their sum
@@ -456,6 +457,8 @@ class Brain {
 			push(this.enemies, enemy)
 			push(blockedCells, enemy.cell)
 		}
+		var everyEnemy = this.enemies
+		this.enemies = Fighter.fightersAmong(everyEnemy)
 		for (var enemy in this.enemies) {
 			if (!enemy.isSummoned) continue
 			enemy.summonerIndex = -1
@@ -464,7 +467,10 @@ class Brain {
 		this.beamEntities = []
 		this.beamEntityByCell = [:]
 		var hasLaser = me.longestLaserRange > 0
-		if (hasLaser) for (var enemy in this.enemies) this.addBeamEntity(enemy.id, enemy.cell, true, false)
+		if (hasLaser) for (var enemy in everyEnemy) {
+			this.addBeamEntity(enemy.id, enemy.cell, !inArray(Item.protectedCells, enemy.cell), false)
+			if (enemy.isInvincible) this.beamEntityByCell[enemy.cell].life = 0       // nothing to steal from it
+		}
 		this.alliedSummonCells = []
 		this.alliedBulbCells = [:]
 		this.alliedSummonCellById = [:]
@@ -489,7 +495,6 @@ class Brain {
 		this.measureDamagePerTurn()
 		this.threatOfEnemy = []
 		this.threatCache = [:]
-		this.combosOnAllyByKey = [:]
 		this.allyCellsToJudge = [:]
 		for (var enemyIndex = 0; enemyIndex < count(this.enemies); enemyIndex++) {
 			push(this.threatOfEnemy, this.threatFor(enemyIndex, this.enemies[enemyIndex].cell, 0, false))
@@ -558,6 +563,7 @@ class Brain {
 	planBestTurn() {
 		var me = this.me
 		this.myReachOnEnemy = [:]
+		this.combosOnAllyByKey = [:]         // another planning looks at other cells of my allies
 		this.offencePerTurn = [:]
 		this.currentBoost = null
 		this.planningRecord = this.fightLog.newPlanningRecord()
@@ -1256,19 +1262,21 @@ class Brain {
 	 * attract leaves it, then with the bulbs, theirs and mine, when a kill is within my reach.
 	 */
 	placeSwaps(swapItem, spots) {
+		var operationsLimit = getMaxOperations() * Brain.SWAPPING_OPERATIONS_SHARE
 		var previousPlacements = []
 		for (var placement in this.placements) if (!placement.isBlockingBulb && placement.item.cost + swapItem.cost <= this.me.tp) push(previousPlacements, placement)
 		for (var enemyIndex = 0; enemyIndex < count(this.enemies); enemyIndex++) {
 			var enemy = this.enemies[enemyIndex]
-			if (!this.canSwapWithLeek(enemy)) continue
+			if (!this.canSwapWithLeek(enemy) || getOperations() > operationsLimit) continue
 			for (var placement in this.bestSwapsWithLeek(swapItem, enemyIndex, spots[enemyIndex], null, Brain.PLACEMENTS_PER_TARGET)) this.addSwap(placement)
 			for (var previous in previousPlacements) {
-				if (previous.enemyIndex != enemyIndex) continue
+				if (previous.enemyIndex != enemyIndex || getOperations() > operationsLimit) continue
 				for (var placement in this.bestSwapsWithLeek(swapItem, enemyIndex, previous.spot, previous, 1)) this.addSwap(placement)
 			}
 		}
-		for (var placement in this.bestSwapsForKill(swapItem, spots)) this.addSwap(placement)
+		if (getOperations() <= operationsLimit) for (var placement in this.bestSwapsForKill(swapItem, spots)) this.addSwap(placement)
 		for (var leekId : var leekCell in this.alliedLeekCells) {
+			if (getOperations() > operationsLimit) break
 			for (var placement in this.bestSwapsWithAlly(swapItem, leekId, leekCell)) this.addSwap(placement)
 		}
 	}
@@ -1392,8 +1400,8 @@ class Brain {
 		return Brain.bestRanked(candidates, Brain.PLACEMENTS_PER_TARGET)
 	}
 
-	/** A turret or a chest keeps its place. */
-	canSwapWithLeek(enemy) { return !enemy.isSummoned && !enemy.isImmovable && !enemy.isDense }
+	/** A turret or a chest keeps its place, and V's rules need an attack on the leek: useless on an invincible one. */
+	canSwapWithLeek(enemy) { return !enemy.isSummoned && !enemy.isImmovable && !enemy.isDense && !enemy.isInvincible }
 
 	/** Cells I can fire `swapItem` from at a target on `spot`, after the move of `previous`: cell -> MP left there. */
 	swapCells(swapItem, spot, previous) {
@@ -1606,14 +1614,7 @@ class Brain {
 	}
 
 	/** Whether a summon of my team stands in the area of `item` aimed at `aimedCell`. */
-	hitsMySummons(item, aimedCell) {
-		for (var summonCell in this.alliedSummonCells) {
-			for (var offset in item.areaOffsets) {
-				if (Grid.CELL_X[summonCell] == Grid.CELL_X[aimedCell] + offset[0] && Grid.CELL_Y[summonCell] == Grid.CELL_Y[aimedCell] + offset[1]) return true
-			}
-		}
-		return false
-	}
+	hitsMySummons(item, aimedCell) { return item.reachesAnyOf(this.alliedSummonCells, aimedCell) }
 
 	/**
 	 * One use of `item` on enemy `enemyIndex`, with my current stats: fills Brain.outcome and returns
@@ -1745,7 +1746,7 @@ class Brain {
 				var x = Grid.CELL_X[targetCell]
 				var y = Grid.CELL_Y[targetCell]
 				// The area masks are symmetric: a target is in the area of every cell of its own area
-				for (var offset in item.areaOffsets) {
+				for (var offset in Item.areaOffsetsOf(item.areaType)) {
 					var key = Grid.coordinatesKey(x + offset[0], y + offset[1])
 					if (!mapContainsKey(cellByCoordinates, key)) continue
 					var aimCell = cellByCoordinates[key]
@@ -1784,8 +1785,10 @@ class Brain {
 	 */
 	debuffOnEnemyOutcome(item, enemy, outcome) {
 		var share = min(1, item.debuffPercent * this.me.criticalMultiplier / 100)
-		outcome.relativeVulnerability = share * (enemy.reducibleRelativeShield - enemy.reducibleRelativeVulnerability)
-		outcome.absoluteVulnerability = share * (enemy.reducibleAbsoluteShield - enemy.reducibleAbsoluteVulnerability)
+		if (!enemy.isInvincible) {       // its shields do not matter then
+			outcome.relativeVulnerability = share * (enemy.reducibleRelativeShield - enemy.reducibleRelativeVulnerability)
+			outcome.absoluteVulnerability = share * (enemy.reducibleAbsoluteShield - enemy.reducibleAbsoluteVulnerability)
+		}
 		outcome.strengthShackle = share * (enemy.buffedStats[Stat.STRENGTH] - enemy.shackledStats[Stat.STRENGTH])
 		outcome.agilityShackle = share * (enemy.buffedStats[Stat.AGILITY] - enemy.shackledStats[Stat.AGILITY])
 		outcome.wisdomShackle = share * (enemy.buffedStats[Stat.WISDOM] - enemy.shackledStats[Stat.WISDOM])

@@ -135,7 +135,7 @@ class BulbTurnRules {
 
 	/** An effect already active on an ally is not cast again, and long cooldowns are kept for the leeks. */
 	static isAllowedOn(phase, item, target) {
-		if (phase == BulbTurnRules.ATTACK) return true
+		if (phase == BulbTurnRules.ATTACK) return !item.isForbiddenAt(target.cell)
 		if (mapContainsKey(target.activeItemIds, item.id)) return false
 		return item.cooldownTurns() <= BulbTurnRules.SUMMON_MAX_COOLDOWN || !target.isSummoned
 	}
@@ -275,6 +275,7 @@ class BulbBrain {
 		var blockedCells = []
 		for (var allyId in getAliveAllies()) if (allyId != bulb.id) this.addFighter(allyId, this.allies, blockedCells)
 		for (var enemyId in getAliveEnemies()) this.addFighter(enemyId, this.enemies, blockedCells)
+		this.enemies = Fighter.fightersAmong(this.enemies)
 		Grid.setBlockedCells(blockedCells)
 	}
 
@@ -695,6 +696,7 @@ class BulbForecast extends Fighter {
 			for (var itemPosition = 0; itemPosition < count(items); itemPosition++) {
 				var itemBit = 1 << itemPosition
 				if ((masks[position] & itemBit & ~usedMask) == 0 || items[itemPosition].cost > tp) continue
+				if (!BulbTurnRules.isAllowedOn(BulbTurnRules.ATTACK, items[itemPosition], enemy)) continue
 				push(candidates, new BulbCandidate(items[itemPosition], BulbTurnRules.useValue(BulbTurnRules.ATTACK, items[itemPosition], this, enemy), itemBit))
 			}
 			var combination = BulbTurnRules.bestCombination(candidates, tp, enemy.life, null)
