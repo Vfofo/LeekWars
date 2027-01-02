@@ -243,7 +243,7 @@ class AttackResult {
 	enemyLives               // per enemy: its life after my attacks and its poisons (0 or less: dead)
 	bulbTargetLives          // the same for the bulb I summon, 0 for an enemy I moved: its forecast only knows their cells of now
 	damageReturned = 0
-	allyLifeGained = 0       // by an allied leek I swap with, after the enemies' turn (negative: it loses more there)
+	allyLifeGained = 0       // by my allied leeks after the enemies' turn: the damage of the enemies killed, and what a swap changes for one of them (negative: it loses more there)
 	lifeGained = 0           // life steal, steal life effects and raw heals on me
 	myRelativeShieldChange = 0   // shields its items give or take from me
 	myAbsoluteShieldGain = 0
@@ -342,6 +342,7 @@ class Brain {
 	static MAX_ACTION_SETS_PER_PLACEMENT = 400
 	static SWAP_CANDIDATES = 8               // fire cells of a swap whose threat is looked at, those where I hit the most
 	static SWAP_KILL_MARGIN = 1.5            // a swap for a kill is looked at when my damage x this reaches the enemy's life (boosts, vulnerabilities)
+	static KILL_MARGIN = 1.5                 // the same for any kill: its sets of attacks are not skipped
 	static SWAPPING_OPERATIONS_SHARE = 0.3   // no other swap is looked at past this share of the turn's operations (many enemies)
 	static COMBINING_PLACEMENTS_SHARE = 0.5  // share of the turn's operations where their combining stops
 
@@ -368,6 +369,8 @@ class Brain {
 	threatCache                      // threatFor() key -> Threat, for the turn
 	combosOnAllyByKey                // the same for combosOnAlly(), for one planning
 	allyCellsToJudge                 // allied leek id -> cells where combosOnAlly() looks at it
+	alliedLeeks                      // Fighters of the other leeks of my team, null until a Tactic kills (see damageOnAlliesOf)
+	damageOnAlliesByEnemy            // enemy index -> damageOnAlliesOf(), for the turn
 	myDamagePerTurnOnEnemy           // per enemy: damage I deal it in one turn
 	enemiesDamagePerTurn             // their sum
 	enemyDamagePerTurnOnMe           // per enemy: damage it deals me in one turn (calibrated)
@@ -571,6 +574,8 @@ class Brain {
 		this.graalThreat = null
 		if (!this.isGraalDying) for (var enemy in this.everyEnemy) if (enemy.isGraal) this.graalThreat = new Threat(enemy, me, enemy.cell, enemy.mp, enemy.tp, false, true)
 		this.allyCellsToJudge = [:]
+		this.alliedLeeks = null
+		this.damageOnAlliesByEnemy = [:]
 		for (var enemyIndex = 0; enemyIndex < count(this.enemies); enemyIndex++) {
 			push(this.threatOfEnemy, this.threatFor(enemyIndex, this.enemies[enemyIndex].cell, 0, false))
 		}
@@ -905,6 +910,58 @@ class Brain {
 		return false
 	}
 
+	/** Mask of the enemies, bulbs left out, that my damage of one turn may kill (KILL_MARGIN: boosts, vulnerabilities). */
+	killableEnemies() {
+		var mask = 0
+		for (var enemyIndex = 0; enemyIndex < count(this.enemies); enemyIndex++) {
+			var enemy = this.enemies[enemyIndex]
+			if (!enemy.isSummoned && enemy.life <= this.myDamagePerTurnOnEnemy[enemyIndex] * Brain.KILL_MARGIN) mask |= 1 << enemyIndex
+		}
+		return mask
+	}
+
+	/** Mask of the enemies of `candidates` that the attacks of `actionSet` kill, each use counted with their shields of now. */
+	enemiesKilledBy(actionSet, actions, candidates) {
+		var damageByEnemy = [:]
+		for (var actionUse in actionSet.actionUses) {
+			var action = actions[actionUse[0]]
+			var enemyIndex = action.enemyIndex
+			if ((candidates & (1 << enemyIndex)) == 0) continue
+			var damage = (action.directDamage + action.lifeDamage) * actionUse[1] + action.poisonDamage * action.effectUses(actionUse[1])
+			damageByEnemy[enemyIndex] = (mapContainsKey(damageByEnemy, enemyIndex) ? damageByEnemy[enemyIndex] : 0) + damage
+		}
+		var mask = 0
+		for (var enemyIndex : var damage in damageByEnemy) if (damage >= this.enemies[enemyIndex].life) mask |= 1 << enemyIndex
+		return mask
+	}
+
+	/**
+	 * Damage enemy `enemyIndex` can deal next turn to one of my allied leeks, the one it hurts the most
+	 * where it stands now: what killing it saves my team. The TP are spent once, so not their sum.
+	 */
+	damageOnAlliesOf(enemyIndex) {
+		if (mapContainsKey(this.damageOnAlliesByEnemy, enemyIndex)) return this.damageOnAlliesByEnemy[enemyIndex]
+		var leeks = this.alliedLeeks
+		if (leeks == null) {
+			leeks = []
+			for (var allyId in getAliveAllies()) {
+				if (allyId == this.me.id || isSummon(allyId)) continue
+				var ally = this.fighter(allyId)
+				ally.refreshSnapshot()
+				push(leeks, ally)
+			}
+			this.alliedLeeks = leeks
+		}
+		var mostDamage = 0
+		for (var ally in leeks) {
+			if (!mapContainsKey(this.allyCellsToJudge, ally.id)) this.setAllyCells(ally, ally.cell, [])
+			var combo = this.combosOnAlly(ally, enemyIndex, this.enemies[enemyIndex].cell, 0, false)[ally.cell]
+			mostDamage = max(mostDamage, min(ally.life, combo.damage * this.threatCalibration))
+		}
+		this.damageOnAlliesByEnemy[enemyIndex] = mostDamage
+		return mostDamage
+	}
+
 	/** `bestTurn`, or a better one casting the buffs of `boostChoice` first. */
 	bestTurnWithBoost(boostChoice, combinations, jumpChip, bestTurn, operationsLimit) {
 		var me = this.me
@@ -931,7 +988,8 @@ class Brain {
 		for (var setsWithMove in setsWithMoveByRoute) pushAll(actionSets, setsWithMove)
 		actionSets = arraySort(actionSets, function(setA, setB) { return setB.upperBoundValue - setA.upperBoundValue })
 		var bestHere = null
-		var variantsByRoute = [this.route: []]   // [TP spent, MP left] of the variants simulated so far, apart for each Placement
+		var variantsByRoute = [this.route: []]   // [TP spent, MP left, mask of the enemies killed] of the variants simulated so far, apart for each Placement
+		var killableEnemies = this.killableEnemies()
 		for (var actionSet in actionSets) {
 			var combination = actionSet.combination
 			if (!mapContainsKey(variantsByRoute, combination.route)) variantsByRoute[combination.route] = []
@@ -944,10 +1002,15 @@ class Brain {
 				var endCells = combination.endCells(jumpUsed)
 				if (mapIsEmpty(endCells)) continue
 				var mpLeft = me.mp - combination.route.fewestMpSpentAfter(combination.fireCellGroupMask, jumpUsed)
-				// Skipped when one already simulated costs no more TP and leaves as many MP (it was worth more)
+				// Skipped when one already simulated costs no more TP, leaves as many MP (it was worth more) and kills the same enemies
 				var dominated = false
+				var enemiesKilled = -1           // by this set, counted when first needed
 				for (var variant in simulatedVariants) {
 					if (variant[0] <= tpSpent && variant[1] >= mpLeft) {
+						if (killableEnemies != 0) {
+							if (enemiesKilled == -1) enemiesKilled = this.enemiesKilledBy(actionSet, actions, killableEnemies)
+							if ((enemiesKilled & ~variant[2]) != 0) continue
+						}
 						dominated = true
 						break
 					}
@@ -969,7 +1032,11 @@ class Brain {
 					if (turn.attackResult.enemyLives[enemyIndex] <= 0) this.leeksKilledWithoutSwap[enemyIndex] = true
 				}
 				// Attacks on a summoned enemy may be worth nothing if it survives them: they skip no other set
-				if (!combination.hasSummonedTarget) push(simulatedVariants, [tpSpent, mpLeft])
+				if (!combination.hasSummonedTarget) {
+					var killedMask = 0
+					if (killableEnemies != 0) for (var enemyIndex = 0; enemyIndex < count(this.enemies); enemyIndex++) if (turn.attackResult.enemyLives[enemyIndex] <= 0) killedMask |= 1 << enemyIndex
+					push(simulatedVariants, [tpSpent, mpLeft, killedMask])
+				}
 				if (bestHere != null && turn.situation.lifeRatio == bestHere.situation.lifeRatio && turn.situation.readiness == bestHere.situation.readiness) {
 					// Equal lives: the one spending the fewest items wins, useless self casts left out
 					this.dropUselessSelfCasts(bestHere)
@@ -2138,6 +2205,10 @@ class Brain {
 				dangerWithoutSwap += comboByCell[placement.fromCell].damage * share
 			}
 			result.allyLifeGained = min(placement.allyHeal, max(0, ally.life + placement.allyHeal - dangerAfterSwap) - max(0, ally.life - dangerWithoutSwap))
+		}
+		// The enemies killed no longer hurt my allied leeks
+		if (!areAllAlive) for (var enemyIndex = 0; enemyIndex < enemyCount; enemyIndex++) {
+			if (enemyLifeAfter[enemyIndex] <= 0) result.allyLifeGained += this.damageOnAlliesOf(enemyIndex)
 		}
 		// Covid: who can infect me before my next turn, and the enemies I can infect, null when nobody carries it
 		var spread = this.contagion.spreadAfter(threats, enemyLifeAfter, newlyInfected, infectionTick, this.canCureMyself)

@@ -83,6 +83,12 @@ glove or an inversion for the team, and ends its turn close to its next move (te
 Known limits, in the local imitation: a Graal in a corner can be closed in by a crystal aligned too early, and a crystal far
 away in a narrow corridor can wait for one inversion after another. The team then holds, until the draw at turn 64.
 
+## Kills
+
+A set of attacks that can kill an enemy is always simulated, even when a more damaging one costs no more (`Brain.enemiesKilledBy`),
+unless the operations limit is reached first. Each enemy killed also counts for the damage it could have dealt next turn to the
+allied leek it hurts the most where that leek stands (`Brain.damageOnAlliesOf`, computed only when a Tactic kills).
+
 ## Effect types handled
 
 - Damage: damage, life damage, poison, aftereffect, nova damage, vulnerability, absolute vulnerability, steal life.
