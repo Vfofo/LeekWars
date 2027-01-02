@@ -615,6 +615,9 @@ class Item {
 	/** Usable on the owner's next action turn (cooldown). Overridden by Chip. */
 	isReady() { return true }
 
+	/** Usable on the owner's turn after this one, if it is not used before. Overridden by Chip. */
+	isReadyNextTurn() { return true }
+
 	/** Re-read the cooldown once per turn. Overridden by Chip. */
 	refreshCooldown(forOwnerNextTurn) {}
 
@@ -776,6 +779,8 @@ class Chip extends Item {
 	}
 
 	isReady() { return this.readyThisTurn }
+
+	isReadyNextTurn() { return this.cooldown == 0 || getCooldown(this.id, this.ownerId) <= 1 }
 
 	isKeptUp() { return this.cooldown > 0 && this.effectDuration >= this.cooldown }
 

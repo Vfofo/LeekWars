@@ -46,6 +46,7 @@ include("Threat")
 include("Contagion")
 include("Route")
 include("Laser")
+include("GraalPuzzle")
 include("Bulb")
 include("Boost")
 include("FightLog")
@@ -337,6 +338,7 @@ class Brain {
 
 	// Per-turn state
 	enemies
+	everyEnemy                       // the enemies, with the Graal and its crystals while it lives (`enemies` leaves them out)
 	alliedSummonCells                // cells of the bulbs and plants of my team
 	alliedSummonCellById             // the same with the plants
 	alliedLeekCells                  // entity id -> cell of its other leeks
@@ -380,6 +382,11 @@ class Brain {
 	quietTurns = 0                       // my turns in a row that started with no life lost since the previous one
 	isStandoff = false
 
+	// Fennel King fight (see GraalPuzzle)
+	graalPuzzle = null                   // once a Graal is seen
+	isGraalAlive = false
+	isHoldingCell = false                // the puzzle has chosen my end cell: the planning does not move me
+
 	fightLog                             // FightLog: text logs and cell marks
 	planningRecord = null                // its record of the current planning, null when nothing is logged
 
@@ -417,10 +424,52 @@ class Brain {
 		if (this.castLiberationToSave()) isCleansed = true
 		if (isCleansed) this.refreshFightState()
 		this.castTpBuffsPayingForThemselves()
+		this.playGraalPuzzle()
 		var turn = this.planBestTurn()
-		if (this.castMpBuffIfWorthIt(turn)) turn = this.planBestTurn()
+		if (!this.isHoldingCell && this.castMpBuffIfWorthIt(turn)) turn = this.planBestTurn()
 		this.fightLog.logPlanning(this.planningRecord, this.enemies, turn)
 		this.executeTurn(turn)
+	}
+
+	/**
+	 * Fennel King fight, while the Graal lives: move its crystals as much as I can and take my end cell,
+	 * with an MP buff first if it leaves fewer moves or brings me closer to the next one. The planning
+	 * then spends the TP left without moving me, unless the crystals are all aligned.
+	 */
+	playGraalPuzzle() {
+		this.isGraalAlive = false
+		this.isHoldingCell = false
+		if (count(this.everyEnemy) == count(this.enemies)) return null      // no Graal
+		if (this.graalPuzzle == null) this.graalPuzzle = new GraalPuzzle(this)
+		var me = this.me
+		var puzzle = this.graalPuzzle
+		puzzle.refresh(this.everyEnemy)
+		this.isGraalAlive = true
+		this.fightLog.logPuzzle("before my moves", puzzle)
+		if (puzzle.isSolved()) return null
+		puzzle.lookForAnotherWayWhenStuck()
+		var ending = puzzle.bestEnding(me.mp, me.tp)
+		var mpBuff = null
+		if (ending.state.usesLeft > 0) for (var item in me.mpBuffItems) {
+			if (!item.isReady() || item.cost > me.tp || item.isFiredAtEnemy || !item.canHit(me.cell, me.cell)) continue
+			var buffedEnding = puzzle.bestEnding(me.mp + item.mpGained(me), me.tp - item.cost)
+			if (!buffedEnding.isBetterThan(ending)) continue
+			ending = buffedEnding
+			mpBuff = item
+		}
+		if (mpBuff != null) {
+			me.useItemOn(mpBuff, me.id)
+			me.refreshSnapshot()
+			ending = puzzle.bestEnding(me.mp, me.tp)     // the MP it really gave
+		}
+		puzzle.play(ending)
+		me.refreshSnapshot()
+		this.refreshFightState()
+		puzzle.refresh(this.everyEnemy)
+		this.fightLog.logPuzzle("after my moves", puzzle)
+		if (puzzle.isSolved()) return null
+		this.isHoldingCell = true
+		me.mp = 0
 	}
 
 	/** Count the quiet turns (nobody lost life since my last turn start) and switch the standoff breaker. */
@@ -457,8 +506,8 @@ class Brain {
 			push(this.enemies, enemy)
 			push(blockedCells, enemy.cell)
 		}
-		var everyEnemy = this.enemies
-		this.enemies = Fighter.fightersAmong(everyEnemy)
+		this.everyEnemy = this.enemies
+		this.enemies = Fighter.fightersAmong(this.everyEnemy)
 		for (var enemy in this.enemies) {
 			if (!enemy.isSummoned) continue
 			enemy.summonerIndex = -1
@@ -467,7 +516,7 @@ class Brain {
 		this.beamEntities = []
 		this.beamEntityByCell = [:]
 		var hasLaser = me.longestLaserRange > 0
-		if (hasLaser) for (var enemy in everyEnemy) {
+		if (hasLaser) for (var enemy in this.everyEnemy) {
 			this.addBeamEntity(enemy.id, enemy.cell, !inArray(Item.protectedCells, enemy.cell), false)
 			if (enemy.isInvincible) this.beamEntityByCell[enemy.cell].life = 0       // nothing to steal from it
 		}
@@ -567,7 +616,7 @@ class Brain {
 		this.offencePerTurn = [:]
 		this.currentBoost = null
 		this.planningRecord = this.fightLog.newPlanningRecord()
-		var jumpChip = me.jumpChip != null && me.jumpChip.isReady() && me.jumpChip.cost <= me.tp ? me.jumpChip : null
+		var jumpChip = !this.isHoldingCell && me.jumpChip != null && me.jumpChip.isReady() && me.jumpChip.cost <= me.tp ? me.jumpChip : null
 		this.route = new Route(me.cell, me.mp, jumpChip)
 		this.collectPossibleActions(jumpChip)
 		this.prepareSelfCare()
@@ -1125,6 +1174,7 @@ class Brain {
 		}
 		this.collectPerTargetActions(reachableCells)
 		this.placements = []
+		if (this.isGraalAlive) return null       // the items that move entities are for its crystals
 		var movingItems = []
 		for (var item in me.items) {
 			if (item.placesTarget() && item.isReady() && item.cost <= me.tp && !(item.isWeapon && me.isAmputated)) push(movingItems, item)

@@ -1,0 +1,400 @@
+/**
+ * Fighter: any entity of the fight (me, an enemy, an ally), with its own items and a per-turn
+ * snapshot of its stats, so that simulations read fields instead of native getters
+ * (5 to 15 ops each call). The same model is used to plan my turn and to predict theirs.
+ */
+include("Item")
+include("Contagion")
+class Fighter {
+	static CRITICAL_BONUS = 0.3      // a critical hit multiplies the effect by 1.3
+	static EROSION_DAMAGE = 0.05     // share of direct and life damage also taken from max life (erosion)
+	static EROSION_POISON = 0.10     // same for poison
+	static EROSION_CRITICAL_BONUS = 0.10 // added to both on a critical hit
+	static CRITICAL_MIN_AGILITY = 400    // below, critical hits are too unlikely: no estimate counts them
+	// Active effect type -> [kind, Stat]: what cleansing (debuff, remove shackles) can take away
+	static KIND_SHACKLE = 0
+	static KIND_BUFF = 1
+	static KIND_ABSOLUTE_SHIELD = 2
+	static KIND_RELATIVE_SHIELD = 3
+	static KIND_RELATIVE_VULNERABILITY = 4
+	static KIND_ABSOLUTE_VULNERABILITY = 5
+	static ACTIVE_EFFECT_KINDS = [
+		EFFECT_SHACKLE_TP: [0, Stat.TP], EFFECT_SHACKLE_MP: [0, Stat.MP], EFFECT_SHACKLE_STRENGTH: [0, Stat.STRENGTH],
+		EFFECT_RAW_SHACKLE_STRENGTH: [0, Stat.STRENGTH], EFFECT_SHACKLE_AGILITY: [0, Stat.AGILITY],
+		EFFECT_SHACKLE_WISDOM: [0, Stat.WISDOM], EFFECT_SHACKLE_MAGIC: [0, Stat.MAGIC],
+		EFFECT_BUFF_STRENGTH: [1, Stat.STRENGTH], EFFECT_RAW_BUFF_STRENGTH: [1, Stat.STRENGTH],
+		EFFECT_BUFF_AGILITY: [1, Stat.AGILITY], EFFECT_RAW_BUFF_AGILITY: [1, Stat.AGILITY],
+		EFFECT_BUFF_WISDOM: [1, Stat.WISDOM], EFFECT_RAW_BUFF_WISDOM: [1, Stat.WISDOM],
+		EFFECT_BUFF_RESISTANCE: [1, Stat.RESISTANCE], EFFECT_RAW_BUFF_RESISTANCE: [1, Stat.RESISTANCE],
+		EFFECT_RAW_BUFF_MAGIC: [1, Stat.MAGIC], EFFECT_RAW_BUFF_SCIENCE: [1, Stat.SCIENCE], EFFECT_RAW_BUFF_POWER: [1, Stat.POWER],
+		EFFECT_BUFF_TP: [1, Stat.TP], EFFECT_RAW_BUFF_TP: [1, Stat.TP], EFFECT_BUFF_MP: [1, Stat.MP], EFFECT_RAW_BUFF_MP: [1, Stat.MP],
+		EFFECT_DAMAGE_RETURN: [1, Stat.DAMAGE_RETURN],
+		EFFECT_ABSOLUTE_SHIELD: [2, 0], EFFECT_RAW_ABSOLUTE_SHIELD: [2, 0], EFFECT_STEAL_ABSOLUTE_SHIELD: [2, 0],
+		EFFECT_RELATIVE_SHIELD: [3, 0], EFFECT_RAW_RELATIVE_SHIELD: [3, 0],
+		EFFECT_VULNERABILITY: [4, 0], EFFECT_ABSOLUTE_VULNERABILITY: [5, 0]
+	]
+
+	// Entity types (getType): leek, bulb, turret, chest, mob, plant. Bulbs and plants are summoned:
+	// they die with their summoner. Plants and turrets can never be moved by an item
+	static SUMMONED_TYPES = [ENTITY_BULB: true, ENTITY_PLANT: true]
+	static IMMOVABLE_TYPES = [ENTITY_PLANT: true, ENTITY_TURRET: true]
+	static CRYSTAL_TYPES = [MOB_RED_CRYSTAL: true, MOB_GREEN_CRYSTAL: true, MOB_BLUE_CRYSTAL: true, MOB_YELLOW_CRYSTAL: true]
+
+	id
+	entityType                   // ENTITY_*, read once
+	isSummoned                   // a bulb or a plant: its life does not count in the Situation (V's rule)
+	isImmovable
+	mobType = -1                 // MOB_* of a mob (boss fights)
+	isGraal = false              // Fennel King fight: see fightersAmong
+	isCrystal = false
+	summonerId = -1              // of a summoned entity
+	summonerIndex = -1           // of a summoned enemy: its summoner's index in Brain.enemies
+	isNeededToWin                // the fight cannot be won while it lives
+	items                        // its weapons and chips (Item.allItemsOf), read once
+	offensiveItems = []
+	supportItems = []            // heals, vitality and shields
+	buffItems = []
+	shackleItems = []            // items that take TP, MP or stats from an enemy
+	summonItems = []             // chips that summon a bulb
+	cleansingItems = []          // remove shackles, or a debuff it can cast on itself
+	jumpChip = null              // teleport item, if any
+	longestOffensiveRange = 0
+	hasVulnerabilityItems = false    // Tactics then evaluates its combos hit by hit
+
+	// Snapshot (see refreshSnapshot)
+	cell
+	life
+	totalLife
+	tp                           // TP / MP it will have when it acts
+	mp
+	mpAtTurnStart
+	tpAtTurnStart
+	equippedWeaponId
+	absoluteShield
+	relativeShield
+	stats = []                   // per Stat: its current stats (computeMultipliers() reads them)
+	strength
+	agility
+	wisdom                       // life steal: wisdom / 1000 of the direct damage dealt
+	damageReturnPercent          // share of the raw direct damage it takes that hits back the attacker
+	tickingEffects               // active poisons and heals over time, in the order they tick: [item id, life it gives or takes (< 0)]
+	poisonTick                   // damage of the next tick of all its active poisons
+	activeVulnerabilityByItemId  // item id -> [relative, absolute] vulnerability it has from that item
+	activeItemIds                // item id -> true for each item with an effect active on it
+	healOverTimeNextTurn         // heal its active heals over time give at the start of its next turn
+	// Reducible active effects (not IRREDUCTIBLE), for debuffs and remove shackles
+	shackledStats = []           // per Stat: stats its shackles take
+	buffedStats = []             // per Stat: stats its buffs give
+	reducibleAbsoluteShield = 0
+	reducibleRelativeShield = 0
+	reducibleRelativeVulnerability = 0
+	reducibleAbsoluteVulnerability = 0
+	infection = null             // the Covid active on it (Contagion), null if none
+	ownsCovid = false
+	isUnhealable = false         // states (getStates)
+	isDense = false              // cannot be teleported nor swapped
+	isAmputated = false          // cannot use its weapon
+	isInvincible = false         // loses no life, whatever hits it (the Fennels while the Graal lives)
+	// Multipliers of its effects (game formulas; expected critical hits included in all but science)
+	criticalMultiplier           // raw effects: 1 + 0.3 x critical chance (see criticalChance)
+	powerMultiplier              // life damage: power
+	strengthMultiplier           // damage: strength (at least 0) and power
+	magicMultiplier              // poison: magic and power
+	scienceMultiplier            // science alone
+	novaMultiplier               // nova damage: science and power
+	buffMultiplier               // relative buffs, aftereffect, nova vitality: science
+	damageReturnBuffMultiplier   // damage return buffs: agility
+	healMultiplier               // heals and vitality: wisdom (no power)
+	shieldMultiplier             // shields: resistance (no power)
+	shackleMultiplier            // shackles: magic (at least 0), no power
+	damageErosion                // expected erosion of its damage and of its poison (critical hits erode more)
+	poisonErosion
+	longestLaserRange = 0        // max range of its lasers, 0 if it has none
+	mpBuffItems = []             // items that give MP to their caster
+	perTargetItems = []          // non-offensive gains per target in the area (Item.gainsPerTarget)
+
+	/** `items` and `entityType`: given when it is not an entity of the fight yet (BulbForecast), else null. */
+	constructor(id, items = null, entityType = null) {
+		this.id = id
+		this.entityType = entityType == null ? getType(id) : entityType
+		if (this.entityType == ENTITY_MOB) {
+			this.mobType = getMobType(id)
+			this.isGraal = this.mobType == MOB_GRAAL
+			this.isCrystal = mapContainsKey(Fighter.CRYSTAL_TYPES, this.mobType)
+		}
+		this.isSummoned = mapContainsKey(Fighter.SUMMONED_TYPES, this.entityType)
+		this.isImmovable = mapContainsKey(Fighter.IMMOVABLE_TYPES, this.entityType)
+		this.isNeededToWin = !this.isSummoned && (this.entityType != ENTITY_CHEST || getFightType() == FIGHT_TYPE_CHEST_HUNT)
+		if (this.isSummoned && entityType == null) this.summonerId = getSummoner(id)
+		fill(this.stats, 0, Stat.COUNT)
+		fill(this.shackledStats, 0, Stat.COUNT)
+		fill(this.buffedStats, 0, Stat.COUNT)
+		this.items = items == null ? Item.allItemsOf(id) : items
+		for (var item in this.items) {
+			if (item.isLaser) this.longestLaserRange = max(this.longestLaserRange, item.maxRange)
+			if (item.isOffensive()) {
+				push(this.offensiveItems, item)
+				if (item.maxRange > this.longestOffensiveRange) this.longestOffensiveRange = item.maxRange
+			}
+			if (item.isSupport()) push(this.supportItems, item)
+			if (item.isBuff()) push(this.buffItems, item)
+			if (item.isMpBuff()) push(this.mpBuffItems, item)
+			if (item.gainsPerTarget && !item.isOffensive()) push(this.perTargetItems, item)
+			if (item.isShackle()) push(this.shackleItems, item)
+			if (item.hasVulnerability()) this.hasVulnerabilityItems = true
+			if (item.isTeleport) this.jumpChip = item
+			if (item.spreadsPoison) this.ownsCovid = true
+			if (item.summonTemplate > 0) push(this.summonItems, item)
+			if (item.removesShackles || (item.debuffPercent > 0 && !item.isFiredAtEnemy)) push(this.cleansingItems, item)
+		}
+	}
+
+	/**
+	 * Snapshot for this turn. Another entity is modelled as it will be on its next turn:
+	 * full TP / MP and cooldowns one turn lower.
+	 */
+	refreshSnapshot() {
+		var id = this.id
+		var modelNextTurn = id != getEntity()
+		this.cell = getCell(id)
+		this.life = getLife(id)
+		this.totalLife = getTotalLife(id)
+		// Shackles can push TP and MP below 0: count them as 0
+		this.tp = max(0, modelNextTurn ? getTotalTP(id) : getTP(id))
+		this.tpAtTurnStart = max(0, getTotalTP(id))
+		this.mpAtTurnStart = max(0, getTotalMP(id))
+		this.mp = max(0, modelNextTurn ? this.mpAtTurnStart : getMP(id))
+		this.equippedWeaponId = getWeapon(id)
+		this.absoluteShield = getAbsoluteShield(id)
+		this.relativeShield = getRelativeShield(id)
+		var stats = this.stats
+		stats[Stat.STRENGTH] = getStrength(id)
+		stats[Stat.AGILITY] = getAgility(id)
+		stats[Stat.WISDOM] = getWisdom(id)
+		stats[Stat.RESISTANCE] = getResistance(id)
+		stats[Stat.MAGIC] = getMagic(id)
+		stats[Stat.SCIENCE] = getScience(id)
+		stats[Stat.POWER] = getPower(id)
+		stats[Stat.DAMAGE_RETURN] = getDamageReturn(id)
+		this.computeMultipliers()
+		this.readActiveEffects()
+		for (var item in this.items) item.refreshCooldown(modelNextTurn)
+	}
+
+	/** Multipliers from `stats` (game formulas): called by refreshSnapshot() and when a buff is tried. */
+	computeMultipliers() {
+		var stats = this.stats
+		this.strength = stats[Stat.STRENGTH]
+		this.agility = stats[Stat.AGILITY]
+		this.wisdom = stats[Stat.WISDOM]
+		this.damageReturnPercent = stats[Stat.DAMAGE_RETURN]
+		var criticalChance = Fighter.criticalChance(this.agility)
+		var criticalMultiplier = 1 + Fighter.CRITICAL_BONUS * criticalChance
+		var criticalErosion = Fighter.EROSION_CRITICAL_BONUS * criticalChance
+		this.damageErosion = Fighter.EROSION_DAMAGE + criticalErosion
+		this.poisonErosion = Fighter.EROSION_POISON + criticalErosion
+		var powerMultiplier = (1 + stats[Stat.POWER] / 100) * criticalMultiplier
+		this.criticalMultiplier = criticalMultiplier
+		this.powerMultiplier = powerMultiplier
+		this.strengthMultiplier = (1 + max(0, this.strength) / 100) * powerMultiplier
+		this.magicMultiplier = (1 + stats[Stat.MAGIC] / 100) * powerMultiplier
+		this.scienceMultiplier = 1 + stats[Stat.SCIENCE] / 100
+		this.novaMultiplier = this.scienceMultiplier * powerMultiplier
+		this.buffMultiplier = this.scienceMultiplier * criticalMultiplier
+		this.damageReturnBuffMultiplier = (1 + this.agility / 100) * criticalMultiplier
+		this.healMultiplier = max(0, 1 + this.wisdom / 100) * criticalMultiplier
+		this.shieldMultiplier = (1 + stats[Stat.RESISTANCE] / 100) * criticalMultiplier
+		this.shackleMultiplier = (1 + max(0, stats[Stat.MAGIC]) / 100) * criticalMultiplier
+	}
+
+	/** Critical hit chance counted for `agility`: 0 below CRITICAL_MIN_AGILITY, then the game rule (agility / 1000, at most 1). */
+	static criticalChance(agility) { return agility < Fighter.CRITICAL_MIN_AGILITY ? 0 : min(1, agility / 1000) }
+
+	/**
+	 * Add (`sign` 1) or remove (-1) the stats `gains` (per Stat, Item.statGained) and rebuild the
+	 * multipliers: Brain tries a buff this way. TP and MP are left to the caller.
+	 */
+	addStats(gains, sign) {
+		for (var stat = 0; stat < Stat.TP; stat++) this.stats[stat] += sign * gains[stat]
+		this.stats[Stat.DAMAGE_RETURN] += sign * gains[Stat.DAMAGE_RETURN]
+		this.computeMultipliers()
+	}
+
+	/**
+	 * Poisons and heals over time still active, which tick at the start of its next turn, and the
+	 * vulnerabilities on it (already in its shields; a new cast of the same item replaces them).
+	 * effect = [type, value, caster id, turns left, critical, item id, target id, modifiers]
+	 */
+	readActiveEffects() {
+		this.tickingEffects = []
+		this.infection = null
+		this.poisonTick = 0
+		this.healOverTimeNextTurn = 0
+		this.activeVulnerabilityByItemId = [:]
+		this.activeItemIds = [:]
+		fill(this.shackledStats, 0, Stat.COUNT)
+		fill(this.buffedStats, 0, Stat.COUNT)
+		this.reducibleAbsoluteShield = 0
+		this.reducibleRelativeShield = 0
+		this.reducibleRelativeVulnerability = 0
+		this.reducibleAbsoluteVulnerability = 0
+		for (var effect in getEffects(this.id)) {
+			var effectType = effect[0]
+			this.activeItemIds[effect[5]] = true
+			if (effectType == EFFECT_VULNERABILITY || effectType == EFFECT_ABSOLUTE_VULNERABILITY) {
+				var itemId = effect[5]
+				if (!mapContainsKey(this.activeVulnerabilityByItemId, itemId)) this.activeVulnerabilityByItemId[itemId] = [0, 0]
+				this.activeVulnerabilityByItemId[itemId][effectType == EFFECT_VULNERABILITY ? 0 : 1] += effect[1]
+			}
+			if ((effect[7] & EFFECT_MODIFIER_IRREDUCTIBLE) == 0) {
+				var kind = Fighter.ACTIVE_EFFECT_KINDS[effectType]
+				if (kind != null) this.addReducibleEffect(kind[0], kind[1], effect[1])
+			}
+			if (effect[3] == 0) continue
+			if (effectType == EFFECT_POISON) {
+				push(this.tickingEffects, [effect[5], -effect[1]])
+				this.poisonTick += effect[1]
+				if (effect[5] == CHIP_COVID) this.infection = new Infection(effect[2], effect[3], effect[4])
+			} else if (effectType == EFFECT_HEAL) {
+				push(this.tickingEffects, [effect[5], effect[1]])
+				this.healOverTimeNextTurn += effect[1]
+			}
+		}
+		this.isUnhealable = false
+		this.isAmputated = false
+		this.isDense = false
+		this.isInvincible = false
+		var states = getStates(this.id)
+		if (states != null) for (var state in states) {
+			if (state == Item.STATE_UNHEALABLE) this.isUnhealable = true
+			else if (state == Item.STATE_AMPUTATED) this.isAmputated = true
+			else if (state == Item.STATE_DENSE) this.isDense = true
+			else if (state == Item.STATE_INVINCIBLE) this.isInvincible = true
+		}
+		if (this.isInvincible) this.stopPoisons()
+	}
+
+	/** Its poisons take nothing from an invincible entity. */
+	stopPoisons() {
+		this.poisonTick = 0
+		for (var tickingEffect in this.tickingEffects) if (tickingEffect[1] < 0) tickingEffect[1] = 0
+	}
+
+	/**
+	 * Those of `enemies` to fight, for me or my bulbs. Fennel King fight: while the Graal lives, the
+	 * Graal and its crystals are left out, and the crystals' cells are protected: a crystal dies from
+	 * any hit, and the Graal then kills my whole team. Once the Graal is gone, they are enemies like
+	 * the others.
+	 */
+	static fightersAmong(enemies) {
+		if (count(Item.protectedCells) > 0) Item.protectedCells = []
+		var isGraalAlive = false
+		for (var enemy in enemies) if (enemy.isGraal) isGraalAlive = true
+		if (!isGraalAlive) return enemies
+		var fighters = []
+		for (var enemy in enemies) {
+			if (enemy.isCrystal) push(Item.protectedCells, enemy.cell)
+			else if (!enemy.isGraal) push(fighters, enemy)
+		}
+		return fighters
+	}
+
+	addReducibleEffect(kind, stat, value) {
+		if (kind == Fighter.KIND_SHACKLE) this.shackledStats[stat] += abs(value)
+		else if (kind == Fighter.KIND_BUFF) this.buffedStats[stat] += value
+		else if (kind == Fighter.KIND_ABSOLUTE_SHIELD) this.reducibleAbsoluteShield += value
+		else if (kind == Fighter.KIND_RELATIVE_SHIELD) this.reducibleRelativeShield += value
+		else if (kind == Fighter.KIND_RELATIVE_VULNERABILITY) this.reducibleRelativeVulnerability += value
+		else this.reducibleAbsoluteVulnerability += value
+	}
+
+	/**
+	 * Vulnerability [relative, absolute] a non-stackable `item` would add on this fighter: its
+	 * new effect replaces the one from its last cast. A stackable item adds its full value.
+	 */
+	vulnerabilityGainFrom(item, outcome) {
+		if (item.isStackable || !mapContainsKey(this.activeVulnerabilityByItemId, item.id)) {
+			return [outcome.relativeVulnerability, outcome.absoluteVulnerability]
+		}
+		var active = this.activeVulnerabilityByItemId[item.id]
+		return [max(0, outcome.relativeVulnerability - active[0]), max(0, outcome.absoluteVulnerability - active[1])]
+	}
+
+	/**
+	 * Poison it takes at the start of its next turn, without the poisons of the items in
+	 * `recastItemIds` (map item id -> true): casting a non-stackable item again replaces its effect.
+	 */
+	poisonNextTurn(recastItemIds) {
+		var poison = 0
+		for (var tickingEffect in this.tickingEffects) {
+			if (tickingEffect[1] < 0 && !mapContainsKey(recastItemIds, tickingEffect[0])) poison -= tickingEffect[1]
+		}
+		return poison
+	}
+
+	/**
+	 * Its life once everything has ticked at the start of its next turn, from `life` and under
+	 * `totalLife`, 0 if it dies on the way: its active effects in their order, each keeping
+	 * `shareKept` of its value, then `newPoison`, cast this turn. `recastItemIds`: see poisonNextTurn.
+	 */
+	lifeAfterTicks(life, totalLife, recastItemIds, shareKept, newPoison) {
+		for (var tickingEffect in this.tickingEffects) {
+			if (tickingEffect[1] < 0 && mapContainsKey(recastItemIds, tickingEffect[0])) continue
+			life = min(totalLife, life + tickingEffect[1] * shareKept)
+			if (life <= 0) return 0
+		}
+		return max(0, life - newPoison)
+	}
+
+	/** Life is re-read: an attack can kill the target. */
+	isAlive() {
+		this.life = getLife(this.id)
+		return this.life > 0
+	}
+
+	/** Extra TP needed before `item` can be used (equipping a weapon costs 1 TP). */
+	weaponSwapCost(item) { return item.isWeapon && item.id != this.equippedWeaponId ? 1 : 0 }
+}
+
+/** The entity running the AI: adds firing and moving. */
+class Me extends Fighter {
+	constructor(id) { super(id) }
+
+	/** Use `item` on entity `targetId`, equipping it first if it is another weapon. */
+	useItemOn(item, targetId) {
+		if (item.isWeapon && item.id != this.equippedWeaponId) {
+			setWeapon(item.id)
+			this.equippedWeaponId = item.id
+		}
+		var result = item.useOnEntity(targetId)
+		this.tp = max(0, getTP(this.id))
+		return result
+	}
+
+	/** Fire `item` on `cell` (push, attract), equipping it first if it is another weapon. */
+	useItemOnCell(item, cell) {
+		if (item.isWeapon && item.id != this.equippedWeaponId) {
+			setWeapon(item.id)
+			this.equippedWeaponId = item.id
+		}
+		var result = item.useOnCell(cell)
+		this.tp = max(0, getTP(this.id))
+		return result
+	}
+
+	/** Teleport onto `cell` with the teleport chip `item`. */
+	jumpTo(item, cell) {
+		var result = item.useOnCell(cell)
+		this.cell = getCell(this.id)
+		this.tp = max(0, getTP(this.id))
+		return result
+	}
+
+	moveTo(cell) {
+		if (cell != this.cell) {
+			moveTowardCell(cell)
+			this.cell = getCell(this.id)
+			this.mp = max(0, getMP(this.id))
+		}
+	}
+}

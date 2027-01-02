@@ -1,0 +1,3126 @@
+/**
+ * Brain: one instance per fight (kept in a global), plays one turn per call.
+ *
+ * Every turn is chosen by simulating the situation at the start of my next turn: my actions,
+ * then the enemies' answer (Threat: their own items, stats, reach and line of sight), each item
+ * counted for one turn only (one tick of poison or heal over time, direct damage once), since
+ * nobody knows who will reach whom after that. This direct damage decides who dies. The lives of
+ * the survivors are then exact: nova damage only lowers max life, so it counts when it stops a
+ * heal, and otherwise splits equal lives (total damage). The situation is judged by
+ *     lifeRatio = my life then / the enemies' total life then
+ * Only the enemies that are not summoned count there (see Fighter.isSummoned): bulbs and plants
+ * die with their summoner. Attacking one is worth what it changes for me: the damage it would
+ * have dealt, the life I steal.
+ *     my life then  = my life + life steal on my hits + heals I cast + my heals over time
+ *                     - poison on me - their attack on my end cell (after my shields and
+ *                     shackles) - damage returned by their damage return
+ *     their life then = their life - my direct damage - poison ticking on them (already there
+ *                     and new) + their heals over time + their life steal on their attack
+ * Covid adds one tick on me on the cells a carrier can infect, and on the enemies I infect (Contagion).
+ * With unchanged damage per turn on both sides, this ratio is how much longer I last than
+ * them, so the turn with the highest one is the best (a kill wins outright, my death loses).
+ * Equal ratios are split by what I hold for later: damage in reach from my end cell, active shields and
+ * boosts; then by the fewest cooldown turns, then the fewest TP spent on attacks.
+ *
+ * Candidates are action sets, not cells: an Action is an item fired on an enemy. A Tactic is
+ * built in this order, each step leaving fewer candidates to the next one:
+ *   1. the item and enemy pairs our rules allow this turn, and that I can really fire (TP,
+ *      cooldown, a fire cell in reach): collectPossibleActions
+ *   2. their combinations without repetition that one route can fire in some order, with my MP
+ *      and the jump chip: "move, attack, move, attack, jump" is one route among others. One that
+ *      no route can fire is never extended: combineActions, Route
+ *      A grapple or a boxing glove can go first (Placement): the best moves of each enemy leek, or of a
+ *      bulb that prevents an attack on one, are combined with the attacks possible after them
+ *   3. the repetitions my TP allows, best first: addRepetitions. A set is skipped when one
+ *      already simulated costs no more TP and leaves at least as many MP (it was worth more)
+ *   4. my buffs cast first (BoostChoice), shields, heals and summon cast after (SelfCast; max life
+ *      before or after the attacks, both are tried when my life steal overflows), and
+ *      the end cell, all judged together: the best Situation wins. Nothing cast on myself has a
+ *      value of its own. At equal lives, the situation with more shields and boosts active wins
+ */
+include("Grid")
+include("Fighter")
+include("Tactics")
+include("Placement")
+include("Threat")
+include("Contagion")
+include("Route")
+include("Laser")
+include("GraalPuzzle")
+include("Bulb")
+include("Boost")
+include("FightLog")
+
+/** An item that can be fired on an enemy this turn, from the cells of its fire-cell group. */
+class Action {
+	item
+	enemyIndex
+	fireCellGroupIndex   // Route group of the cells it can be fired from
+	// One use, with the enemy's shields at the start of the turn (see UseOutcome)
+	rawDirectDamage
+	directDamage
+	rawLifeDamage
+	lifeDamage
+	poisonDamage
+	novaDamage           // before the cap (the enemy's max life - life)
+	selfDamage
+	selfRelativeVulnerability
+	selfHeal             // raw heal on me (capped later at my max life, with my life steal)
+	selfAbsoluteShield   // shields it gives me (steal absolute shield, raw relative shield)
+	selfRelativeShield
+	strengthRemoved      // stats it takes from the enemy for its next turn
+	agilityRemoved
+	wisdomRemoved
+	hasStatRemoval
+	// States and debuff (simulateTurn only reads them when hasSpecialEffects)
+	hasSpecialEffects = false
+	amputates = false            // the enemy cannot use its weapons on its next turn
+	makesUnhealable = false      // the enemy gets no heal (over time, life steal) on its next turn
+	effectsReducedShare = 0      // debuff: share of the enemy's poisons and heals over time removed
+	infectsTarget                // Covid: its enemy becomes a carrier (see Contagion)
+	relativeVulnerabilityGain    // shields it takes from the enemy (a non-stackable recast only adds the difference)
+	absoluteVulnerabilityGain
+	hasVulnerability
+	tpRemoved            // TP it takes from the enemy (after my magic)
+	mpRemoved            // MP it takes from the enemy for its next turn
+	landingCell          // displacement: where the enemy ends up (fired from this action's fire cells), else -1
+	targetCell           // where its enemy stands when it is fired
+	placement = null     // the Placement it is the move of, or that it needs fired before it
+	isMove = false       // it is the move of `placement`
+	firstUseValue        // upper bound of what the first use is worth: damage, prevented damage, my life change
+	displacementValue = 0        // ranking value of its landing cell
+	aimCellByFireCell = null     // no effect on its enemy (gain per target, move of a bulb of mine): fire cell -> cell to aim at, else null
+	nextUseValue         // what each further use adds (a non-stackable effect is replaced, not added)
+	otherEntitiesHit = 0         // laser: mask of the entities its beam hits besides the enemy (BeamEntity.bit)
+	crossesMySummon = false      // laser: its beam goes through one of my summons, only allowed to kill the enemy
+	lifeStolenFromOthers = null  // laser: number of uses -> life steal (wisdom) on these entities, null if none
+
+	/** Its fire cells and target cell come after: see firedFrom(). */
+	constructor(item, enemyIndex, outcome, vulnerabilityGain, tpRemoved, mpRemoved, effectsReducedShare, instantValue, lastingValue) {
+		this.item = item
+		this.enemyIndex = enemyIndex
+		this.rawDirectDamage = outcome.rawDirectDamage
+		this.directDamage = outcome.directDamage
+		this.rawLifeDamage = outcome.rawLifeDamage
+		this.lifeDamage = outcome.lifeDamage
+		this.poisonDamage = outcome.poisonDamage
+		this.novaDamage = outcome.novaDamage
+		this.selfDamage = outcome.selfDamage
+		this.selfRelativeVulnerability = outcome.selfRelativeVulnerability
+		this.selfHeal = outcome.selfHeal
+		this.selfAbsoluteShield = outcome.selfAbsoluteShield
+		this.selfRelativeShield = outcome.selfRelativeShield
+		this.strengthRemoved = outcome.strengthShackle
+		this.agilityRemoved = outcome.agilityShackle
+		this.wisdomRemoved = outcome.wisdomShackle
+		this.hasStatRemoval = outcome.strengthShackle != 0 || outcome.agilityShackle != 0 || outcome.wisdomShackle != 0
+		this.infectsTarget = item.spreadsPoison
+		if (count(item.statesOnTarget) > 0) {
+			this.hasSpecialEffects = true
+			this.amputates = item.putsState(Item.STATE_AMPUTATED)
+			this.makesUnhealable = item.putsState(Item.STATE_UNHEALABLE)
+		}
+		this.relativeVulnerabilityGain = vulnerabilityGain[0]
+		this.absoluteVulnerabilityGain = vulnerabilityGain[1]
+		this.hasVulnerability = vulnerabilityGain[0] > 0 || vulnerabilityGain[1] > 0
+		this.tpRemoved = tpRemoved
+		this.mpRemoved = mpRemoved
+		if (effectsReducedShare > 0) {
+			this.hasSpecialEffects = true
+			this.effectsReducedShare = effectsReducedShare
+		}
+		this.firstUseValue = instantValue + lastingValue
+		this.nextUseValue = item.isStackable ? this.firstUseValue : instantValue
+	}
+
+	/** A copy of this action fired from the Route group `fireCellGroupIndex` on its enemy standing on `targetCell`. */
+	firedFrom(fireCellGroupIndex, targetCell, landingCell, placement) {
+		var action = clone(this)
+		action.fireCellGroupIndex = fireCellGroupIndex
+		action.targetCell = targetCell
+		action.landingCell = landingCell
+		action.placement = placement
+		return action
+	}
+
+	addDisplacementValue(value) {
+		this.displacementValue = value
+		this.firstUseValue += value
+		if (this.item.isStackable) this.nextUseValue += value
+	}
+
+	/** Make it the move of its placement: one use. */
+	setMove() {
+		this.isMove = true
+		this.nextUseValue = 0
+	}
+
+	/** Whether it takes life from its enemy, at once or later. */
+	isAttack() { return this.aimCellByFireCell == null && !this.isMove && this.directDamage + this.lifeDamage + this.poisonDamage + this.novaDamage > 0 }
+
+	/** Whether it is an attack that its placement made possible. */
+	isAfterMove() { return this.placement != null && !this.isMove }
+
+	dealsHit() { return this.directDamage + this.lifeDamage > 0 }
+
+	/** V's rule: a liberation on an enemy only in a set that also deals it direct or life damage. */
+	needsHitOnEnemy() { return this.item.debuffPercent > 0 && this.item.canTargetEnemies }
+
+	/** Life steal of a laser on the other entities its beam hits, see Brain.lifeStolenFromOthers. */
+	setOtherEntitiesHit(otherEntitiesHit, lifeStolenFromOthers) {
+		if (otherEntitiesHit == 0) return null
+		this.otherEntitiesHit = otherEntitiesHit
+		this.crossesMySummon = (otherEntitiesHit & LaserLines.CROSSES_MY_SUMMON) != 0
+		this.lifeStolenFromOthers = lifeStolenFromOthers
+		this.firstUseValue += lifeStolenFromOthers[1]
+		this.nextUseValue += lifeStolenFromOthers[1]
+	}
+
+	/** Uses whose effects count, out of `uses`: one for a non-stackable effect. */
+	effectUses(uses) { return this.item.isStackable ? uses : min(uses, 1) }
+}
+
+/** A set of uses of possible actions. */
+class ActionSet {
+	upperBoundValue
+	tpCost               // weapon swaps included
+	combination          // the Combination it repeats: its route and its groups
+	actionUses           // [action index, uses] pairs
+
+	constructor(upperBoundValue, tpCost, combination, actionUses) {
+		this.upperBoundValue = upperBoundValue
+		this.tpCost = tpCost
+		this.combination = combination
+		this.actionUses = actionUses
+	}
+}
+
+/** Distinct actions that one route can fire this turn, in some order, before counting repetitions. */
+class Combination {
+	actionIndexes            // the move first when there is one, then increasing
+	nextPosition             // where the actions it can be extended with start, in the list it was made from
+	tpCost                   // one use of each, weapon swaps included
+	route                    // the Route its groups belong to: the plan's, or the MoveRoute of its Placement
+	fireCellGroupMask        // Route groups to visit
+	hasSummonedTarget        // one of its actions is fired at a summoned enemy
+	placement = null         // the Placement its last move belongs to, or null
+	needsKill = false        // V's rules allow its swap only if it makes a kill possible (Brain.respectsKillRule)
+
+	constructor(actionIndexes, nextPosition, tpCost, route, fireCellGroupMask, hasSummonedTarget) {
+		this.actionIndexes = actionIndexes
+		this.nextPosition = nextPosition
+		this.tpCost = tpCost
+		this.route = route
+		this.fireCellGroupMask = fireCellGroupMask
+		this.hasSummonedTarget = hasSummonedTarget
+	}
+
+	/** Cells where I can be once its actions are fired (see Route.cellsReachableAfter). */
+	endCells(jumpUsed) { return this.route.cellsReachableAfter(this.fireCellGroupMask, jumpUsed) }
+}
+
+/** End cells where the enemies would answer with the same combos. */
+class EndCellGroup {
+	comboByEnemy             // null for a dead enemy
+	entryByCell = [:]        // cell -> RouteEntry
+	bestCell = -1            // chosen when first needed (Brain.chooseCellOf)
+	nextTurnDamage = 0       // damage I can deal next turn from bestCell, without my boosts
+	// Only set when somebody carries Covid (ContagionSpread.describeGroup)
+	carriersReachingMe       // mask of the carriers that can infect me there
+	infectedEnemies          // mask of the enemies I infect from there, if I am infected
+
+	constructor(comboByEnemy) { this.comboByEnemy = comboByEnemy }
+}
+
+/** What the attacks of a Tactic leave, whatever I cast on myself. */
+class AttackResult {
+	mainTargetIndex = -1     // enemy taking the most damage
+	mySelfDamage = 0
+	cooldownTurns = 0            // turns its items are unavailable, in all
+	attackTp                 // TP it spends
+	maxLifeRemoved = 0       // by my nova damage, from the enemies that are not summoned
+	enemyLives               // per enemy: its life after my attacks and its poisons (0 or less: dead)
+	bulbTargetLives          // the same for the bulb I summon, 0 for an enemy I moved: its forecast only knows their cells of now
+	damageReturned = 0
+	allyLifeGained = 0       // by an allied leek I swap with, after the enemies' turn (negative: it loses more there)
+	lifeGained = 0           // life steal, steal life effects and raw heals on me
+	myRelativeShieldChange = 0   // shields its items give or take from me
+	myAbsoluteShieldGain = 0
+	answers = []             // EnemyAnswer per group of end cells worth comparing
+}
+
+/** The enemies' answer on one group of end cells. */
+class EnemyAnswer {
+	cellGroup
+	directDamage = 0         // on me, before the shields of this turn (calibrated)
+	otherDamage = 0          // on me, not reduced by shields
+	hits = 0
+	directErosion = 0        // max life directDamage takes from me
+	otherErosion = 0         // and otherDamage
+	rawDirectDamage = 0      // directDamage before my shields: what my damage return applies to
+	novaDamage = 0
+	enemiesLife = 0          // life of the enemies that are not summoned at the start of my next turn, under the max life my nova damage leaves
+	lifeLeftToWin = 0        // the part of it that must be taken to win: 0 = win
+	contagion = null         // ContagionOutcome, null when nobody carries Covid
+}
+
+/** What a Tactic leads to, at the start of my next turn: Tactics are compared on this only. */
+class Situation {
+	isWorthEngaging = false  // standoff: I take no more than I can deal back next turn
+	lifeRatio                // my life / the enemies' life (see Brain)
+	readiness                // what I hold for later, in life points: damage in reach next turn, active shields and boosts, max life taken by nova damage
+	cooldownTurns            // items spent, attacks included
+	attackTp                 // TP spent on attacks
+	lifeLost
+	shieldedShare            // share of their direct and other damage left by this turn's shields
+
+	/** Whether I am alive then even if the enemies spend all they can on me (lifeRatio, see Brain.OUTRIGHT). */
+	isSafe() { return this.lifeRatio > 0 }
+
+	isBetterThan(other) {
+		if (other == null) return true
+		if (this.lifeRatio != other.lifeRatio) return this.lifeRatio > other.lifeRatio
+		if (this.readiness != other.readiness) return this.readiness > other.readiness
+		if (this.cooldownTurns != other.cooldownTurns) return this.cooldownTurns < other.cooldownTurns
+		return this.attackTp < other.attackTp
+	}
+}
+
+/** A Tactic ready to be played: boosts, attacks and their route, then shields, heals and summon. */
+class Turn {
+	actionSet
+	actions                  // Actions its action set refers to
+	jumpUsed                 // 1 if the jump chip is used (before, between or after the actions)
+	boostChoice              // buffs cast first
+	selfCast                 // SelfCast: what I cast on myself after the attacks
+	maxLifeFirst = false     // its max life items go before the attacks (their life steal has more room)
+	attackResult
+	answer                   // EnemyAnswer on endCell
+	situation
+	endCell
+	mainTarget               // enemy taking the most damage, or null
+	// Predictions of my actions, compared with what happens when Brain.ESTIMATE_LOG is on
+	predictedHitDamage = 0       // life the enemies lose to my hits (direct and life damage)
+	predictedMaxLifeDamage = 0   // max life they lose: nova damage and erosion
+	predictedMyLifeChange = 0    // life steal (wisdom and steal life) - my own items' damage - damage returned
+	predictedMpRemoved = 0       // MP my shackles take from the enemies
+	predictedLandingCells = [:]  // entity id -> cell my displacement leaves it on
+
+	isBetterThan(other) { return other == null || this.situation.isBetterThan(other.situation) }
+}
+
+class Brain {
+	static OUTRIGHT = 1000000000     // life ratio bonus of a kill (malus of my death, sure or possible), above any real ratio
+	static ESTIMATE_LOG = true      // test/run.sh turns it on: logs predicted vs real effects of my turn (debug: 100 ops)
+	static outcome = new UseOutcome()    // scratch of Item.evaluateUse
+	static PLANNINGS_FOR_MP_BUFF = 4 // castMpBuffIfWorthIt needs the operations of about this many plannings left
+	static MAX_HITS_PER_TURN = 4     // hits an absolute vulnerability is assumed to boost, at most (action ranking only)
+	static STANDOFF_TURNS = 3        // my turns in a row with no life lost by anyone before I engage (standoff breaker)
+	static ESCAPE_OPERATIONS_SHARE = 0.85    // the same when only an escape (combineEscapes) may save me
+	static PLANNING_OPERATIONS_SHARE = 0.7   // planning stops simulating Tactics past this share of the turn's operations
+	static COMBINING_OPERATIONS_SHARE = 0.4  // and stops combining actions past this one
+	static MAX_COMBINATIONS = 400
+	static MAX_BOOST_CHOICES = 12
+	static MAX_SELF_CASTS = 300
+	static MAX_ACTION_SETS = 2000    // enumeration cap (many cheap long-range items would make it explode)
+	// The same for the Tactics that move an entity first (see Placement)
+	static PLACEMENTS_PER_TARGET = 3         // moves of one entity that are simulated, the best first
+	static MAX_COMBINATIONS_PER_PLACEMENT = 100
+	static MAX_ACTION_SETS_PER_PLACEMENT = 400
+	static SWAP_CANDIDATES = 8               // fire cells of a swap whose threat is looked at, those where I hit the most
+	static SWAP_KILL_MARGIN = 1.5            // a swap for a kill is looked at when my damage x this reaches the enemy's life (boosts, vulnerabilities)
+	static SWAPPING_OPERATIONS_SHARE = 0.3   // no other swap is looked at past this share of the turn's operations (many enemies)
+	static COMBINING_PLACEMENTS_SHARE = 0.5  // share of the turn's operations where their combining stops
+
+	me
+	fighterById                      // entity id -> Fighter, created once and refreshed each turn (shared with my bulbs)
+	bulbForecasts = [:]              // summon item index -> BulbForecast, created once
+
+	// Per-turn state
+	enemies
+	everyEnemy                       // the enemies, with the Graal and its crystals while it lives (`enemies` leaves them out)
+	alliedSummonCells                // cells of the bulbs and plants of my team
+	alliedSummonCellById             // the same with the plants
+	alliedLeekCells                  // entity id -> cell of its other leeks
+	alliedBulbCells                  // entity id -> cell of its bulbs: those that can be moved
+	bulbThreatByKey                  // bulb id * 64 + enemy index -> Threat of my bulb on this enemy, built when first needed
+	leeksKilledWithoutSwap           // enemy index -> true: enemy leeks a Tactic of this planning kills without a swap meant for it
+	beamEntities                     // BeamEntity of everyone but me, when I have a laser
+	beamEntityByCell                 // the same by cell
+	threatOfEnemy                    // Threat per enemy, same order as enemies
+	planningOperationsLimit          // operations past which planning stops simulating Tactics
+	contagion                        // Contagion: who carries Covid
+	canCureMyself                    // an antidote is among my self casts to try while I am infected
+	threatCache                      // threatFor() key -> Threat, for the turn
+	combosOnAllyByKey                // the same for combosOnAlly(), for one planning
+	allyCellsToJudge                 // allied leek id -> cells where combosOnAlly() looks at it
+	myDamagePerTurnOnEnemy           // per enemy: damage I deal it in one turn
+	enemiesDamagePerTurn             // their sum
+	enemyDamagePerTurnOnMe           // per enemy: damage it deals me in one turn (calibrated)
+	myReachOnEnemy                   // enemy index * 1024 + its cell -> my Reach on it next turn (built when first needed)
+	route                            // Route of this turn's plan, without any Placement
+	placements                       // the Placements kept, this turn
+	usableActions                    // per enemy: the attacks worth using on it, wherever they can be fired from (Action without fire cells)
+	attacksOutOfReach                // those of them on the enemy leeks that hit from no cell I can reach
+	possibleActions                  // Actions of this turn
+	forecastByItem = [:]             // summon item index -> its BulbForecast, once ready for the turn
+	canSummon                        // my team is under the game's limit of summons
+	perTargetAimsByItem = [:]        // item index -> perTargetAims() of the turn
+
+	// Calibration: the threat model assumes each enemy spends all its TP on me; what it really
+	// deals is learnt as threatCalibration = damage taken / damage predicted, over the fight
+	threatCalibration = 1
+	fullDamageFactor = 1                 // calibrated damage x this = the whole prediction: decides whether I can die
+	totalDamageTaken = 0
+	totalDamagePredicted = 0
+	lifeAtEndOfLastTurn = -1
+	damagePredictedAtEndOfLastTurn = 0   // uncalibrated
+
+	// Standoff: both sides staying just out of each other's reach end in a draw. After
+	// STANDOFF_TURNS quiet turns, end cells are chosen by (damage taken - damage I can deal next turn)
+	totalLifeAtLastTurnStart = -1        // my life + the enemies' life at the start of my last turn
+	quietTurns = 0                       // my turns in a row that started with no life lost since the previous one
+	isStandoff = false
+
+	// Fennel King fight (see GraalPuzzle)
+	graalPuzzle = null                   // once a Graal is seen
+	isGraalAlive = false
+	isHoldingCell = false                // the puzzle has chosen my end cell: the planning does not move me
+
+	fightLog                             // FightLog: text logs and cell marks
+	planningRecord = null                // its record of the current planning, null when nothing is logged
+
+	// Self care of the current planning (see planBestTurn)
+	currentBoost                     // BoostChoice being planned: my stats are raised by it
+	offencePerTurn                   // enemy index -> what one turn of mine on it is worth without boost
+	ownedScalingMask                 // stats that scale at least one of my items
+	vitalityBoost                    // max life item index -> the buff to cast first (its stat not active yet)
+	vitalityBlocked                  // max life item index -> true: its boost is owned, not active and not ready: wait
+
+	constructor() {
+		Grid.init()
+		CellSet.init()
+		Contagion.init()
+		this.me = new Me(getEntity())
+		this.fightLog = new FightLog(this.me, Brain.OUTRIGHT)
+		this.fighterById = BulbBrain.fighterById
+		this.ownedScalingMask = (1 << Stat.AGILITY) | (1 << Stat.TP) | (1 << Stat.DAMAGE_RETURN)
+		for (var item in this.me.items) {
+			this.ownedScalingMask |= item.scalingStatMask
+			if (item.damage > 0) this.ownedScalingMask |= 1 << Stat.WISDOM     // life steal
+		}
+	}
+
+	playTurn() {
+		var me = this.me
+		me.refreshSnapshot()
+		this.updateThreatCalibration()
+		this.refreshFightState()
+		if (count(this.enemies) == 0) return null
+		this.fightLog.logEntities(this.enemies)
+		this.updateStandoff()
+		this.castResurrectionIfPossible()
+		var isCleansed = this.castCleansingIfWorthIt()
+		if (this.castLiberationToSave()) isCleansed = true
+		if (isCleansed) this.refreshFightState()
+		this.castTpBuffsPayingForThemselves()
+		this.playGraalPuzzle()
+		var turn = this.planBestTurn()
+		if (!this.isHoldingCell && this.castMpBuffIfWorthIt(turn)) turn = this.planBestTurn()
+		this.fightLog.logPlanning(this.planningRecord, this.enemies, turn)
+		this.executeTurn(turn)
+	}
+
+	/**
+	 * Fennel King fight, while the Graal lives: move its crystals as much as I can and take my end cell,
+	 * with an MP buff first if it leaves fewer moves or brings me closer to the next one. The planning
+	 * then spends the TP left without moving me, unless the crystals are all aligned.
+	 */
+	playGraalPuzzle() {
+		this.isGraalAlive = false
+		this.isHoldingCell = false
+		if (count(this.everyEnemy) == count(this.enemies)) return null      // no Graal
+		if (this.graalPuzzle == null) this.graalPuzzle = new GraalPuzzle(this)
+		var me = this.me
+		var puzzle = this.graalPuzzle
+		puzzle.refresh(this.everyEnemy)
+		this.isGraalAlive = true
+		this.fightLog.logPuzzle("before my moves", puzzle)
+		if (puzzle.isSolved()) return null
+		puzzle.lookForAnotherWayWhenStuck()
+		var ending = puzzle.bestEnding(me.mp, me.tp)
+		var mpBuff = null
+		if (ending.state.usesLeft > 0) for (var item in me.mpBuffItems) {
+			if (!item.isReady() || item.cost > me.tp || item.isFiredAtEnemy || !item.canHit(me.cell, me.cell)) continue
+			var buffedEnding = puzzle.bestEnding(me.mp + item.mpGained(me), me.tp - item.cost)
+			if (!buffedEnding.isBetterThan(ending)) continue
+			ending = buffedEnding
+			mpBuff = item
+		}
+		if (mpBuff != null) {
+			me.useItemOn(mpBuff, me.id)
+			me.refreshSnapshot()
+			ending = puzzle.bestEnding(me.mp, me.tp)     // the MP it really gave
+		}
+		puzzle.play(ending)
+		me.refreshSnapshot()
+		this.refreshFightState()
+		puzzle.refresh(this.everyEnemy)
+		this.fightLog.logPuzzle("after my moves", puzzle)
+		if (puzzle.isSolved()) return null
+		this.isHoldingCell = true
+		me.mp = 0
+	}
+
+	/** Count the quiet turns (nobody lost life since my last turn start) and switch the standoff breaker. */
+	updateStandoff() {
+		var totalLife = this.me.life
+		for (var enemy in this.enemies) if (!enemy.isSummoned) totalLife += enemy.life
+		this.quietTurns = this.totalLifeAtLastTurnStart >= 0 && totalLife >= this.totalLifeAtLastTurnStart ? this.quietTurns + 1 : 0
+		this.totalLifeAtLastTurnStart = totalLife
+		this.isStandoff = this.quietTurns >= Brain.STANDOFF_TURNS
+	}
+
+	/** Compare the damage predicted on my last end cell with the life I actually lost. */
+	updateThreatCalibration() {
+		var predicted = this.damagePredictedAtEndOfLastTurn
+		if (this.lifeAtEndOfLastTurn < 0 || predicted <= 0) return null
+		if (this.totalDamagePredicted == 0) {   // prior: the first prediction counts as one exact turn
+			this.totalDamageTaken = predicted
+			this.totalDamagePredicted = predicted
+		}
+		this.totalDamageTaken += max(0, this.lifeAtEndOfLastTurn - this.me.life)
+		this.totalDamagePredicted += predicted
+		this.threatCalibration = this.totalDamageTaken / this.totalDamagePredicted
+		this.fullDamageFactor = max(1, 1 / this.threatCalibration)
+	}
+
+	/** Refresh alive enemies, block every other entity's cell, model what each enemy can do. */
+	refreshFightState() {
+		var me = this.me
+		this.enemies = []
+		var blockedCells = []
+		for (var enemyId in getAliveEnemies()) {
+			var enemy = this.fighter(enemyId)
+			enemy.refreshSnapshot()
+			push(this.enemies, enemy)
+			push(blockedCells, enemy.cell)
+		}
+		this.everyEnemy = this.enemies
+		this.enemies = Fighter.fightersAmong(this.everyEnemy)
+		for (var enemy in this.enemies) {
+			if (!enemy.isSummoned) continue
+			enemy.summonerIndex = -1
+			for (var index = 0; index < count(this.enemies); index++) if (this.enemies[index].id == enemy.summonerId) enemy.summonerIndex = index
+		}
+		this.beamEntities = []
+		this.beamEntityByCell = [:]
+		var hasLaser = me.longestLaserRange > 0
+		if (hasLaser) for (var enemy in this.everyEnemy) {
+			this.addBeamEntity(enemy.id, enemy.cell, !inArray(Item.protectedCells, enemy.cell), false)
+			if (enemy.isInvincible) this.beamEntityByCell[enemy.cell].life = 0       // nothing to steal from it
+		}
+		this.alliedSummonCells = []
+		this.alliedBulbCells = [:]
+		this.alliedSummonCellById = [:]
+		this.alliedLeekCells = [:]
+		this.bulbThreatByKey = [:]
+		for (var allyId in getAliveAllies()) {
+			if (allyId == me.id) continue
+			var allyCell = getCell(allyId)
+			var isAllySummoned = isSummon(allyId)
+			push(blockedCells, allyCell)
+			if (isAllySummoned) {
+				push(this.alliedSummonCells, allyCell)
+				if (!mapContainsKey(Fighter.IMMOVABLE_TYPES, getType(allyId))) this.alliedBulbCells[allyId] = allyCell
+				if (Brain.canBeSwapped(allyId)) this.alliedSummonCellById[allyId] = allyCell
+			} else if (Brain.canBeSwapped(allyId)) this.alliedLeekCells[allyId] = allyCell
+			if (hasLaser) this.addBeamEntity(allyId, allyCell, isAllySummoned, isAllySummoned)
+		}
+		this.canSummon = count(this.alliedSummonCells) < SUMMON_LIMIT
+		this.forecastByItem = [:]
+		Grid.setBlockedCells(blockedCells)
+		this.perTargetAimsByItem = [:]
+		this.measureDamagePerTurn()
+		this.threatOfEnemy = []
+		this.threatCache = [:]
+		this.allyCellsToJudge = [:]
+		for (var enemyIndex = 0; enemyIndex < count(this.enemies); enemyIndex++) {
+			push(this.threatOfEnemy, this.threatFor(enemyIndex, this.enemies[enemyIndex].cell, 0, false))
+		}
+		this.contagion = new Contagion(me, this.enemies)
+	}
+
+	/** Register an entity my lasers may meet (`mayBeHit` false: no shot whose beam hits it). */
+	addBeamEntity(entityId, cell, mayBeHit, isMySummon) {
+		var beamEntity = new BeamEntity(entityId, mayBeHit, isMySummon, 2 << count(this.beamEntities))   // bit 1: CROSSES_MY_SUMMON
+		push(this.beamEntities, beamEntity)
+		this.beamEntityByCell[cell] = beamEntity
+	}
+
+	/** Damage per turn, mine on each enemy and each enemy's on me. */
+	measureDamagePerTurn() {
+		var me = this.me
+		this.myDamagePerTurnOnEnemy = []
+		this.enemyDamagePerTurnOnMe = []
+		this.enemiesDamagePerTurn = 0
+		for (var enemy in this.enemies) {
+			push(this.myDamagePerTurnOnEnemy, Tactics.damagePerTurn(me, enemy))
+			var damageOnMe = Tactics.damagePerTurn(enemy, me) * this.threatCalibration
+			push(this.enemyDamagePerTurnOnMe, damageOnMe)
+			this.enemiesDamagePerTurn += damageOnMe
+		}
+	}
+
+	static threatKey(allyId, enemyIndex, enemyCell, mpRemoved, isAmputated) {
+		return (((allyId + 1) * 64 + enemyIndex) * 1024 + enemyCell) * 128 + mpRemoved * 2 + (isAmputated ? 1 : 0)
+	}
+
+	/**
+	 * Threat of enemy `enemyIndex` starting its turn on `enemyCell` with `mpRemoved` MP less,
+	 * without its weapons if `isAmputated` (cached for the turn). `goneAllyId`, `goneCell`: an
+	 * ally I swapped with and the cell it left, -1 if none.
+	 */
+	threatFor(enemyIndex, enemyCell, mpRemoved, isAmputated, goneAllyId = -1, goneCell = -1) {
+		var cacheKey = Brain.threatKey(goneAllyId, enemyIndex, enemyCell, mpRemoved, isAmputated)
+		if (mapContainsKey(this.threatCache, cacheKey)) return this.threatCache[cacheKey]
+		var enemy = this.enemies[enemyIndex]
+		var threat = new Threat(enemy, this.me, enemyCell, max(0, enemy.mp - mpRemoved), enemy.tp, true, !isAmputated, goneAllyId, goneCell)
+		this.threatCache[cacheKey] = threat
+		return threat
+	}
+
+	fighter(entityId) {
+		if (!mapContainsKey(this.fighterById, entityId)) this.fighterById[entityId] = new Fighter(entityId)
+		return this.fighterById[entityId]
+	}
+
+	/** Calibrated damage the enemies still alive (life last read) land on me at `cell`. */
+	incomingDamageAt(cell) {
+		var damage = 0
+		for (var enemyIndex = 0; enemyIndex < count(this.threatOfEnemy); enemyIndex++) {
+			if (this.enemies[enemyIndex].life > 0) damage += this.threatOfEnemy[enemyIndex].comboAgainstMeAt(cell).damage
+		}
+		return damage * this.threatCalibration
+	}
+
+	/**
+	 * Best Turn: the actions I may and can do are combined without repetition, only the
+	 * combinations one route can fire are kept, then each is tried with its repetitions, my
+	 * boosts, shields, heals and end cells, and the best situation wins.
+	 */
+	planBestTurn() {
+		var me = this.me
+		this.myReachOnEnemy = [:]
+		this.combosOnAllyByKey = [:]         // another planning looks at other cells of my allies
+		this.offencePerTurn = [:]
+		this.currentBoost = null
+		this.planningRecord = this.fightLog.newPlanningRecord()
+		var jumpChip = !this.isHoldingCell && me.jumpChip != null && me.jumpChip.isReady() && me.jumpChip.cost <= me.tp ? me.jumpChip : null
+		this.route = new Route(me.cell, me.mp, jumpChip)
+		this.collectPossibleActions(jumpChip)
+		this.prepareSelfCare()
+		// Most valuable actions first: their combinations come first, before the caps
+		this.possibleActions = arraySort(this.possibleActions, function(actionA, actionB) { return actionB.firstUseValue - actionA.firstUseValue })
+		var boostChoices = this.listBoostChoices()
+		var mostTp = me.tp
+		for (var boostChoice in boostChoices) mostTp = max(mostTp, me.tp - boostChoice.tpCost + boostChoice.tpGained)
+		var combinations = this.combineActions(mostTp, jumpChip)
+		var bestTurn = null
+		this.planningOperationsLimit = getMaxOperations() * Brain.PLANNING_OPERATIONS_SHARE
+		// The swaps allowed only for a kill come last: no Tactic without them may do this kill
+		this.leeksKilledWithoutSwap = [:]
+		var usualCombinations = []
+		var combinationsForKill = []
+		for (var combination in combinations) push(combination.needsKill ? combinationsForKill : usualCombinations, combination)
+		bestTurn = this.bestTurnAmong(usualCombinations, boostChoices, jumpChip, bestTurn)
+		bestTurn = this.bestTurnAmong(combinationsForKill, boostChoices, jumpChip, bestTurn)
+		var isCut = getOperations() > this.planningOperationsLimit
+		// Nothing keeps me alive for sure: operations are kept to look for an escape
+		if (bestTurn != null && !bestTurn.situation.isSafe() && !mapIsEmpty(this.alliedSummonCellById)) {
+			this.planningOperationsLimit = getMaxOperations() * Brain.ESCAPE_OPERATIONS_SHARE
+			bestTurn = this.bestTurnAmong(this.combineEscapes(mostTp, jumpChip), boostChoices, jumpChip, bestTurn)
+		}
+		if (this.planningRecord != null) {
+			this.planningRecord.possibleActions = this.possibleActions
+			this.planningRecord.isCut = isCut
+		}
+		return bestTurn
+	}
+
+	/** The best of `bestTurn` and the turns `combinations` allow, each with every boost choice. */
+	bestTurnAmong(combinations, boostChoices, jumpChip, bestTurn) {
+		if (count(combinations) == 0) return bestTurn
+		for (var boostChoice in boostChoices) {
+			// Past the limit, keep the best turn found (no turn lost to too many operations)
+			if (bestTurn != null && getOperations() > this.planningOperationsLimit) break
+			bestTurn = this.bestTurnWithBoost(boostChoice, combinations, jumpChip, bestTurn, this.planningOperationsLimit)
+		}
+		return bestTurn
+	}
+
+	/**
+	 * Every combination of distinct possible actions that `tp` pays, that one route can fire in some
+	 * order and that V's rules allow: without any Placement, then with each of them.
+	 */
+	combineActions(tp, jumpChip) {
+		var me = this.me
+		var actions = this.possibleActions
+		var actionIndexes = []           // the actions that need no placement
+		for (var index = 0; index < count(actions); index++) {
+			var action = actions[index]
+			if (action.placement == null) push(actionIndexes, index)
+			else if (action.isMove) action.placement.moveActionIndex = index
+		}
+		var combinations = this.extendCombination(new Combination([], 0, 0, this.route, 0, false), actionIndexes, tp, jumpChip,
+			Brain.MAX_COMBINATIONS, Brain.COMBINING_OPERATIONS_SHARE)
+		for (var placement in this.placements) pushAll(combinations, this.combineWith(placement, tp, jumpChip))
+		var allowedCombinations = []
+		for (var combination in combinations) if (this.respectsRules(combination)) push(allowedCombinations, combination)
+		return allowedCombinations
+	}
+
+	/** The combinations that contain `placement`: its moves, then the actions that can go with them. */
+	combineWith(placement, tp, jumpChip) {
+		var me = this.me
+		var actions = this.possibleActions
+		for (var index = 0; index < count(actions); index++) if (this.canGoWith(placement, actions[index])) push(placement.actionIndexes, index)
+		var moveIndexes = []
+		var tpCost = 0
+		for (var move in placement.moves()) {
+			push(moveIndexes, move.moveActionIndex)
+			tpCost += move.item.cost + me.weaponSwapCost(move.item)
+		}
+		if (tpCost > tp) return []
+		var moves = new Combination(moveIndexes, 0, tpCost, placement.route, placement.route.movesMask,
+			placement.enemyIndex != -1 && this.enemies[placement.enemyIndex].isSummoned)
+		var combinations = this.extendCombination(moves, placement.actionIndexes, tp, jumpChip, Brain.MAX_COMBINATIONS_PER_PLACEMENT, Brain.COMBINING_PLACEMENTS_SHARE)
+		for (var combination in combinations) combination.placement = placement
+		return combinations
+	}
+
+	/**
+	 * V's rule: I swap with a bulb or a plant of my team when the enemies could kill me next turn
+	 * whatever else I do. The combinations with the swaps that leave me where they hurt me the least;
+	 * the simulation then drops those that do not save me.
+	 */
+	combineEscapes(tp, jumpChip) {
+		var swapItem = this.readySwapItem()
+		if (swapItem == null) return []
+		var knownPlacements = count(this.placements)
+		var knownActions = count(this.possibleActions)
+		for (var placement in this.bestEscapes(swapItem)) this.addSwap(placement)
+		for (var index = knownActions; index < count(this.possibleActions); index++) {
+			var action = this.possibleActions[index]
+			if (action.isMove) action.placement.moveActionIndex = index
+		}
+		var allowedCombinations = []
+		for (var position = knownPlacements; position < count(this.placements); position++) {
+			for (var combination in this.combineWith(this.placements[position], tp, jumpChip)) if (this.respectsRules(combination)) push(allowedCombinations, combination)
+		}
+		return allowedCombinations
+	}
+
+	/**
+	 * Whether `action` may be combined with the move of `placement`: the attacks it allows, and the
+	 * others. An item that hits the moved enemy on its new cell is not tried on its old one; after a
+	 * swap this goes for every enemy, and only vulnerabilities can come before it on its own target
+	 * (it is one itself).
+	 */
+	canGoWith(placement, action) {
+		if (action.placement != null) return action.placement == placement && !action.isMove
+		if (action.aimCellByFireCell != null) return true
+		if (action.enemyIndex == placement.enemyIndex && (action.item.isDisplacement || (placement.isSwap && !action.hasVulnerability))) return false
+		return !placement.canAttackAfter(action.item, action.enemyIndex)
+	}
+
+	/**
+	 * `first` and what it becomes with the actions of `actionIndexes` added, smallest first. A
+	 * combination that no route can fire is never extended: whatever is added to it could not be
+	 * fired either.
+	 */
+	extendCombination(first, actionIndexes, tp, jumpChip, maxCombinations, operationsShare) {
+		var me = this.me
+		var route = first.route
+		var actions = this.possibleActions
+		var actionCount = count(actionIndexes)
+		var operationsLimit = getMaxOperations() * operationsShare
+		var combinations = [first]
+		for (var position = 0; position < count(combinations); position++) {     // grows while it is read
+			var combination = combinations[position]
+			var indexes = combination.actionIndexes
+			for (var next = combination.nextPosition; next < actionCount; next++) {
+				var actionIndex = actionIndexes[next]
+				var action = actions[actionIndex]
+				var item = action.item
+				var usesAlready = 0
+				for (var index in indexes) if (actions[index].item == item) usesAlready++
+				if (usesAlready >= item.maxUsesPerTurn) continue
+				var tpCost = combination.tpCost + item.cost + (usesAlready == 0 ? me.weaponSwapCost(item) : 0)
+				if (tpCost > tp) continue
+				var groupMask = combination.fireCellGroupMask | (1 << action.fireCellGroupIndex)
+				if (mapIsEmpty(route.fireCellsAfter(groupMask, 0))
+					&& (jumpChip == null || tpCost + jumpChip.cost > tp || mapIsEmpty(route.cellsReachableAfter(groupMask, 1)))) continue
+				var newIndexes = []
+				for (var index in indexes) push(newIndexes, index)
+				push(newIndexes, actionIndex)
+				push(combinations, new Combination(newIndexes, next + 1, tpCost, route, groupMask,
+					combination.hasSummonedTarget || this.enemies[action.enemyIndex].isSummoned))
+				if (count(combinations) >= maxCombinations || getOperations() > operationsLimit) return combinations
+			}
+		}
+		return combinations
+	}
+
+	/**
+	 * Push into `actionSets` every number of uses of the actions of `combination`, from the
+	 * `position`-th on, that `tpLeft` (one use of each already paid) allows.
+	 */
+	addRepetitions(combination, actions, position, tpLeft, upperBoundValue, actionUses, actionSets, tp, maxActionSets) {
+		if (count(actionSets) >= maxActionSets) return null
+		var indexes = combination.actionIndexes
+		if (position == count(indexes)) {
+			push(actionSets, new ActionSet(upperBoundValue, tp - tpLeft, combination, actionUses))
+			return null
+		}
+		var action = actions[indexes[position]]
+		var item = action.item
+		// A non-stackable item without instant effects gains nothing from a second use
+		var maxUses = action.nextUseValue <= 0 ? 1 : item.maxUsesPerTurn
+		if (maxUses > 1) {
+			for (var other = 0; other < count(indexes); other++) {
+				if (other != position && actions[indexes[other]].item == item) maxUses -= other < position ? actionUses[other][1] : 1
+			}
+		}
+		var uses = 1
+		var value = upperBoundValue + action.firstUseValue
+		while (true) {
+			var newActionUses = []
+			for (var actionUse in actionUses) push(newActionUses, actionUse)
+			push(newActionUses, [indexes[position], uses])
+			this.addRepetitions(combination, actions, position + 1, tpLeft, value, newActionUses, actionSets, tp, maxActionSets)
+			uses++
+			tpLeft -= item.cost
+			value += action.nextUseValue
+			if (uses > maxUses || tpLeft < 0) break
+		}
+	}
+
+	/**
+	 * V's rules on a whole set: a liberation on an enemy only with a hit on this enemy, a move of a
+	 * bulb only with an attack it makes possible, a swap with an enemy leek only with an attack on it.
+	 * The other swaps allowed (Combination.needsKill) depend on what the Tactic kills: respectsKillRule.
+	 */
+	respectsRules(combination) {
+		var actions = this.possibleActions
+		var indexes = combination.actionIndexes
+		if (count(indexes) == 0) return true
+		var first = actions[indexes[0]]
+		var needsAttackAfterMove = first.isMove && first.placement.isBlockingBulb
+		var swap = combination.placement != null && combination.placement.isSwap ? combination.placement : null
+		var isSwappedLeek = swap != null && swap.enemyIndex != -1 && !this.enemies[swap.enemyIndex].isSummoned
+		var isSwappedLeekAttacked = false
+		var isOtherLeekAttackedAfter = false
+		for (var index in indexes) {
+			var action = actions[index]
+			if (action.isAfterMove()) needsAttackAfterMove = false
+			if (swap != null && action.isAttack()) {
+				if (action.enemyIndex == swap.enemyIndex) isSwappedLeekAttacked = true
+				else if (action.isAfterMove()) isOtherLeekAttackedAfter = true
+			}
+			if (!action.needsHitOnEnemy()) continue
+			var isEnemyHit = false
+			for (var otherIndex in indexes) if (actions[otherIndex].enemyIndex == action.enemyIndex && actions[otherIndex].dealsHit()) isEnemyHit = true
+			if (!isEnemyHit) return false
+		}
+		if (swap != null && (swap.allyHeal > 0 || swap.isEscape)) return true
+		if (swap != null && swap.allyLeek != null) return isOtherLeekAttackedAfter
+		if (swap != null && !(isSwappedLeek && isSwappedLeekAttacked)) {
+			combination.needsKill = true
+			if (!isOtherLeekAttackedAfter && !(isSwappedLeek && !mapIsEmpty(this.alliedBulbCells))) return false
+		}
+		return !needsAttackAfterMove
+	}
+
+	/**
+	 * V's rule for a swap that is not followed by an attack on the swapped leek: it must allow a
+	 * kill. Either my attacks after it kill another enemy leek that no Tactic kills without it, or one
+	 * of my bulbs can then kill the swapped leek (`isKilledByMyBulb`).
+	 */
+	respectsKillRule(actionSet, actions, enemyLifeAfter, isKilledByMyBulb) {
+		if (isKilledByMyBulb) return true
+		var swappedIndex = actionSet.combination.placement.enemyIndex
+		for (var actionUse in actionSet.actionUses) {
+			var action = actions[actionUse[0]]
+			if (action.isAfterMove() && action.isAttack() && action.enemyIndex != swappedIndex && enemyLifeAfter[action.enemyIndex] <= 0
+				&& !mapContainsKey(this.leeksKilledWithoutSwap, action.enemyIndex)) return true
+		}
+		return false
+	}
+
+	/**
+	 * Whether the swap makes one of my bulbs able to kill enemy `enemyIndex`, left with `life`: it
+	 * plays right after me. Not when the bulb already can where the enemy stands now.
+	 */
+	isKilledByMyBulbAt(enemyIndex, cell, life) {
+		var enemy = this.enemies[enemyIndex]
+		for (var bulbId : var bulbCell in this.alliedBulbCells) {
+			var key = bulbId * 64 + enemyIndex
+			if (!mapContainsKey(this.bulbThreatByKey, key)) {
+				var bulb = this.fighter(bulbId)
+				bulb.refreshSnapshot()
+				var threat = new Threat(bulb, enemy, bulbCell, bulb.mp, bulb.tp, false, !bulb.isAmputated)
+				push(threat.entitiesIgnoredByLineOfSight, enemy.id)
+				this.bulbThreatByKey[key] = threat
+			}
+			var bulbThreat = this.bulbThreatByKey[key]
+			if (bulbThreat.comboAgainstMeAt(cell).damage >= life && bulbThreat.comboAgainstMeAt(enemy.cell).damage < life) return true
+		}
+		return false
+	}
+
+	/** `bestTurn`, or a better one casting the buffs of `boostChoice` first. */
+	bestTurnWithBoost(boostChoice, combinations, jumpChip, bestTurn, operationsLimit) {
+		var me = this.me
+		var tp = me.tp - boostChoice.tpCost + boostChoice.tpGained
+		var actions = this.possibleActions
+		this.currentBoost = boostChoice
+		if (!boostChoice.isEmpty()) {
+			me.addStats(boostChoice.gains, 1)
+			actions = this.actionsWithCurrentStats()
+			boostChoice.computeOwnCast(me)
+		}
+		var selfCasts = this.listSelfCasts(boostChoice, tp)
+		var actionSets = []
+		var setsWithMoveByRoute = [:]
+		for (var combination in combinations) {
+			if (combination.tpCost > tp) continue
+			var route = combination.route
+			if (route == this.route) this.addRepetitions(combination, actions, 0, tp - combination.tpCost, 0, [], actionSets, tp, Brain.MAX_ACTION_SETS)
+			else {
+				if (!mapContainsKey(setsWithMoveByRoute, route)) setsWithMoveByRoute[route] = []
+				this.addRepetitions(combination, actions, 0, tp - combination.tpCost, 0, [], setsWithMoveByRoute[route], tp, Brain.MAX_ACTION_SETS_PER_PLACEMENT)
+			}
+		}
+		for (var setsWithMove in setsWithMoveByRoute) pushAll(actionSets, setsWithMove)
+		actionSets = arraySort(actionSets, function(setA, setB) { return setB.upperBoundValue - setA.upperBoundValue })
+		var bestHere = null
+		var variantsByRoute = [this.route: []]   // [TP spent, MP left] of the variants simulated so far, apart for each Placement
+		for (var actionSet in actionSets) {
+			var combination = actionSet.combination
+			if (!mapContainsKey(variantsByRoute, combination.route)) variantsByRoute[combination.route] = []
+			var simulatedVariants = variantsByRoute[combination.route]
+			if ((bestTurn != null || bestHere != null) && getOperations() > operationsLimit) break
+			for (var jumpUsed = 0; jumpUsed <= (jumpChip == null ? 0 : 1); jumpUsed++) {
+				if (bestHere != null && getOperations() > operationsLimit) break
+				var tpSpent = actionSet.tpCost + (jumpUsed == 1 ? jumpChip.cost : 0)
+				if (tpSpent > tp) continue
+				var endCells = combination.endCells(jumpUsed)
+				if (mapIsEmpty(endCells)) continue
+				var mpLeft = me.mp - combination.route.fewestMpSpentAfter(combination.fireCellGroupMask, jumpUsed)
+				// Skipped when one already simulated costs no more TP and leaves as many MP (it was worth more)
+				var dominated = false
+				for (var variant in simulatedVariants) {
+					if (variant[0] <= tpSpent && variant[1] >= mpLeft) {
+						dominated = true
+						break
+					}
+				}
+				if (dominated) continue
+				var turn = this.simulateTurn(actionSet, actions, jumpUsed, endCells, tp - tpSpent, selfCasts)
+				if (turn == null) continue
+				var unpaidSwaps = this.unpaidWeaponSwaps(turn)
+				if (unpaidSwaps > 0 && tpSpent + unpaidSwaps + turn.selfCast.tpCost > tp) {
+					// Again with the TP really left; dropped if it still cannot pay for every swap
+					tpSpent += unpaidSwaps
+					if (tpSpent > tp) continue
+					turn = this.simulateTurn(actionSet, actions, jumpUsed, endCells, tp - tpSpent, selfCasts)
+					if (this.unpaidWeaponSwaps(turn) > unpaidSwaps) continue
+				}
+				// An escape that does not save me for sure is not allowed
+				if (combination.placement != null && combination.placement.isEscape && !turn.situation.isSafe()) continue
+				if (!combination.needsKill) for (var enemyIndex = 0; enemyIndex < count(this.enemies); enemyIndex++) {
+					if (turn.attackResult.enemyLives[enemyIndex] <= 0) this.leeksKilledWithoutSwap[enemyIndex] = true
+				}
+				// Attacks on a summoned enemy may be worth nothing if it survives them: they skip no other set
+				if (!combination.hasSummonedTarget) push(simulatedVariants, [tpSpent, mpLeft])
+				if (bestHere != null && turn.situation.lifeRatio == bestHere.situation.lifeRatio && turn.situation.readiness == bestHere.situation.readiness) {
+					// Equal lives: the one spending the fewest items wins, useless self casts left out
+					this.dropUselessSelfCasts(bestHere)
+					this.dropUselessSelfCasts(turn)
+				}
+				if (this.planningRecord != null) this.planningRecord.addTurn(turn)
+				if (turn.isBetterThan(bestHere)) bestHere = turn
+			}
+		}
+		if (bestHere != null && bestHere.isBetterThan(bestTurn)) {
+			this.dropUselessSelfCasts(bestHere)
+			bestTurn = bestHere
+		}
+		if (!boostChoice.isEmpty()) me.addStats(boostChoice.gains, -1)
+		this.currentBoost = null
+		return bestTurn
+	}
+
+	/**
+	 * Sets of stat buffs I may cast first: none, each ready one, then two or more together. A buff
+	 * whose last cast is still active, or that raises nothing I own, is left out.
+	 */
+	listBoostChoices() {
+		var me = this.me
+		var candidates = []
+		for (var buff in me.buffItems) {
+			if (buff.isFiredAtEnemy || !buff.isReady() || buff.cost > me.tp || (buff.buffedStatMask & this.ownedScalingMask) == 0
+				|| mapContainsKey(me.activeItemIds, buff.id) || !buff.canHit(me.cell, me.cell)) continue
+			push(candidates, buff)
+			if (this.planningRecord != null) this.planningRecord.addOwnItem(buff)
+		}
+		var choices = [new BoostChoice([], me)]
+		var lastIndexes = [-1]           // per choice: index of its last buff in candidates
+		for (var position = 0; position < count(choices); position++) {
+			var choice = choices[position]
+			for (var index = lastIndexes[position] + 1; index < count(candidates); index++) {
+				if (count(choices) >= Brain.MAX_BOOST_CHOICES) return choices
+				if (choice.tpCost + candidates[index].cost > me.tp) continue
+				var buffs = []
+				for (var buff in choice.buffs) push(buffs, buff)
+				push(buffs, candidates[index])
+				push(choices, new BoostChoice(buffs, me))
+				push(lastIndexes, index)
+			}
+		}
+		return choices
+	}
+
+	/**
+	 * What I can cast on myself after `boostChoice` with `tp` TP: every set of distinct ready
+	 * support items (and at most one summon). Brain.simulateTurn only tries, for the TP left by the attacks, the
+	 * sets no other useful item fits in (SelfCast.tpLimit); useless items are dropped afterwards.
+	 */
+	listSelfCasts(boostChoice, tp) {
+		var me = this.me
+		var single = []                  // SelfCast of each item allowed
+		for (var item in me.supportItems) {
+			if (!item.isReady() || item.cost > tp || mapContainsKey(me.activeItemIds, item.id) || inArray(boostChoice.buffs, item)
+				|| mapContainsKey(this.vitalityBlocked, item.index) || !item.canHit(me.cell, me.cell)) continue
+			// Max life waits for the buff that scales it
+			if (mapContainsKey(this.vitalityBoost, item.index) && !inArray(boostChoice.buffs, this.vitalityBoost[item.index])) continue
+			var cast = SelfCast.of(item, me)
+			var isUseful = cast.maxLife > 0 || cast.absoluteShield > 0 || cast.relativeShield > 0 || cast.healOverTime > 0
+				|| (cast.instantHeal > 0 && me.life < me.totalLife) || (cast.curesPoison && me.poisonTick > 0)
+			if (isUseful) push(single, cast)
+		}
+		// Max life first: the heals after it have more room
+		single = arraySort(single, function(castA, castB) { return castB.maxLife - castA.maxLife })
+		for (var item in me.summonItems) {
+			if (this.canSummon && item.isReady() && item.cost <= tp && BulbForecast.isKnown(item.summonTemplate)) push(single, SelfCast.of(item, me))
+		}
+		if (this.planningRecord != null) for (var cast in single) this.planningRecord.addOwnItem(cast.items[0])
+		var first = new SelfCast()
+		if (boostChoice.ownCast != null) first = first.plus(boostChoice.ownCast)
+		this.canCureMyself = false
+		if (me.infection != null) for (var cast in single) if (cast.curesPoison) this.canCureMyself = true
+		var casts = [first]
+		var lastIndexes = [-1]
+		var singleCount = count(single)
+		for (var position = 0; position < count(casts); position++) {
+			var cast = casts[position]
+			// Of the items a set must take when they fit: not the once-per-fight ones, nor summons, nor
+			// an antidote while I am infected (staying infected may be better)
+			var cheapestLeft = 999
+			for (var index = 0; index < singleCount; index++) {
+				var other = single[index]
+				if (other.oncePerFightHeal > 0 || other.summonItem != null || other.tpCost >= cheapestLeft || (this.canCureMyself && other.curesPoison)) continue
+				if (!inArray(cast.items, other.items[0])) cheapestLeft = other.tpCost
+			}
+			cast.tpLimit = cast.tpCost + cheapestLeft
+			if (cast.summonItem != null) continue        // summons are last: one per set
+			for (var index = lastIndexes[position] + 1; index < singleCount && count(casts) < Brain.MAX_SELF_CASTS; index++) {
+				if (cast.tpCost + single[index].tpCost > tp) continue
+				push(casts, cast.plus(single[index]))
+				push(lastIndexes, index)
+			}
+		}
+		return casts
+	}
+
+	/** The possible actions with my stats raised by the current boost (same indexes and fire cells). */
+	actionsWithCurrentStats() {
+		var actions = []
+		var boostedByUse = [:]           // item and enemy -> its Action, whatever the cells
+		for (var action in this.possibleActions) {
+			if (action.aimCellByFireCell != null) {
+				push(actions, action)
+				continue
+			}
+			var key = action.enemyIndex * 64 + action.item.index
+			if (!mapContainsKey(boostedByUse, key)) boostedByUse[key] = this.newAction(action.item, action.enemyIndex, this.describeUse(action.item, action.enemyIndex))
+			var boosted = boostedByUse[key].firedFrom(action.fireCellGroupIndex, action.targetCell, action.landingCell, action.placement)
+			if (action.displacementValue != 0) boosted.addDisplacementValue(action.displacementValue)
+			if (action.isMove) boosted.setMove()
+			boosted.setOtherEntitiesHit(action.otherEntitiesHit, this.lifeStolenFromOthers(action.item, action.otherEntitiesHit))
+			push(actions, boosted)
+		}
+		return actions
+	}
+
+	/**
+	 * Per planning: for each max life item, whether a
+	 * buff of a stat scaling it must come first. If I own such a buff and none of its stats is
+	 * active, the item waits for it: cast it first if ready, otherwise wait (max life is kept).
+	 */
+	prepareSelfCare() {
+		var me = this.me
+		this.vitalityBoost = [:]
+		this.vitalityBlocked = [:]
+		for (var item in me.supportItems) {
+			if (!item.isReady() || !item.canHit(me.cell, me.cell)) continue
+			if (!item.raisesMaxLife()) continue
+			var isOwned = false
+			var isActive = false
+			var readyBoost = null
+			for (var buff in me.buffItems) {
+				if (buff.isFiredAtEnemy || !buff.boosts(item)) continue
+				isOwned = true
+				var commonStats = buff.buffedStatMask & item.scalingStatMask
+				for (var stat = 0; stat < Stat.COUNT; stat++) {
+					if ((commonStats & (1 << stat)) != 0 && me.buffedStats[stat] > 0) isActive = true
+				}
+				if (buff.isReady() && buff.canHit(me.cell, me.cell) && (readyBoost == null || buff.cost < readyBoost.cost)) readyBoost = buff
+			}
+			if (!isOwned || isActive) continue
+			if (readyBoost != null) this.vitalityBoost[item.index] = readyBoost
+			else this.vitalityBlocked[item.index] = true
+		}
+	}
+
+	/**
+	 * Every action possible this turn: a ready offensive item or TP shackle on an enemy, from at
+	 * least one cell I can reach (walking, or walking and jumping). Each gets its fire-cell group.
+	 * Then the moves (Placement) worth simulating, each with the attacks it makes possible.
+	 */
+	collectPossibleActions(jumpChip) {
+		var me = this.me
+		var route = this.route
+		var outcome = Brain.outcome
+		var reachableCells = [:]
+		for (var cell : var entry in route.cellsReachableAfter(0, 0)) reachableCells[cell] = true
+		if (jumpChip != null) for (var cell : var entry in route.cellsReachableAfter(0, 1)) reachableCells[cell] = true
+		this.possibleActions = []
+		this.usableActions = []
+		this.attacksOutOfReach = []
+		var spots = []                   // per enemy: its TargetSpot
+		for (var enemyIndex = 0; enemyIndex < count(this.enemies); enemyIndex++) {
+			var enemy = this.enemies[enemyIndex]
+			var spot = new TargetSpot(enemy.cell, null, this.beamEntityByCell)
+			push(spots, spot)
+			push(this.usableActions, [])
+			for (var item in me.items) {
+				var isDebuffOnEnemy = item.debuffPercent > 0 && item.canTargetEnemies
+				if (!item.isReady() || item.cost > me.tp || (!item.isOffensive() && !item.isShackle() && !item.isDisplacement && !isDebuffOnEnemy)) continue
+				if (!item.isAllowedOn(enemy) || item.placesTarget()) continue
+				// A swap is a Placement, see placeSwaps; an amputated leek cannot use its weapons
+				if (item.permutes || (item.isWeapon && me.isAmputated)) continue
+				var use = this.describeUse(item, enemyIndex)
+				var isUseful = use[3] + use[4] > 0
+				if (!isUseful && !item.isDisplacement) continue
+				var usableAction = this.newAction(item, enemyIndex, use)
+				if (isUseful) push(this.usableActions[enemyIndex], usableAction)
+				if (item.killsOwnSummons && this.hitsMySummons(item, enemy.cell)) continue
+				// Fire cells; a repel gets one action per landing cell of the enemy
+				var fireCellsByLanding = [:]     // landing cell (-1: no displacement) -> map cell -> mask of the other entities hit (laser)
+				var crossingFireCells = [:]      // the same, cells from which a laser goes through one of my summons
+				for (var cell : var othersHit in spot.fireCells(item, reachableCells, me.longestLaserRange, !enemy.isSummoned && usableAction.dealsHit())) {
+					if (item.isLaser && (othersHit & LaserLines.CROSSES_MY_SUMMON) != 0) {
+						crossingFireCells[cell] = othersHit
+						continue
+					}
+					var landing = -1
+					if (item.isDisplacement && !enemy.isImmovable) for (var landingCell in item.landingCells(cell, enemy.cell)) landing = landingCell
+					if (!mapContainsKey(fireCellsByLanding, landing)) fireCellsByLanding[landing] = [:]
+					fireCellsByLanding[landing][cell] = othersHit
+				}
+				// A repel keeps only the landing cell from which the enemy's reach lands the
+				// least damage on my cell (one action); what it cuts is its ranking value
+				var displacementValue = 0
+				if (item.isDisplacement) {
+					var bestLanding = -1
+					var bestThreatCut = 0
+					for (var landing : var fireCells in fireCellsByLanding) {
+						if (landing == -1) continue
+						var threatCut = this.threatCutBy(enemyIndex, landing)
+						if (bestLanding == -1 || threatCut > bestThreatCut) {
+							bestLanding = landing
+							bestThreatCut = threatCut
+						}
+					}
+					if (bestLanding != -1) {
+						var bestFireCells = fireCellsByLanding[bestLanding]
+						fireCellsByLanding = [:]
+						fireCellsByLanding[bestLanding] = bestFireCells
+						displacementValue = max(0, bestThreatCut)
+					}
+				}
+				// A shot through my summon has to kill the enemy: where it would land does not matter
+				if (!mapIsEmpty(crossingFireCells)) {
+					if (!mapContainsKey(fireCellsByLanding, -1)) fireCellsByLanding[-1] = [:]
+					for (var cell : var othersHit in crossingFireCells) fireCellsByLanding[-1][cell] = othersHit
+				}
+				if (mapIsEmpty(fireCellsByLanding) && isUseful && !enemy.isSummoned) push(this.attacksOutOfReach, usableAction)
+				for (var landing : var landingFireCells in fireCellsByLanding) {
+					if (landing != -1 || isUseful) this.addActionsFrom(usableAction, landingFireCells, spot, landing, displacementValue, null)
+				}
+			}
+		}
+		this.collectPerTargetActions(reachableCells)
+		this.placements = []
+		if (this.isGraalAlive) return null       // the items that move entities are for its crystals
+		var movingItems = []
+		for (var item in me.items) {
+			if (item.placesTarget() && item.isReady() && item.cost <= me.tp && !(item.isWeapon && me.isAmputated)) push(movingItems, item)
+		}
+		var swapItem = this.readySwapItem()
+		if ((count(movingItems) == 0 && swapItem == null) || count(route.fireCellGroups) >= Route.MAX_GROUPS) return null
+		for (var enemyIndex = 0; enemyIndex < count(this.enemies); enemyIndex++) {
+			if (!this.enemies[enemyIndex].isSummoned && !this.enemies[enemyIndex].isImmovable) this.placeLeek(enemyIndex, movingItems, spots[enemyIndex], reachableCells)
+		}
+		if (count(this.attacksOutOfReach) > 0) this.placeBlockingBulbs(movingItems, reachableCells)
+		if (swapItem != null) this.placeSwaps(swapItem, spots)
+	}
+
+	/** The Action of `item` on enemy `enemyIndex` described by `use` (describeUse, just called), without its fire cells. */
+	newAction(item, enemyIndex, use) {
+		return new Action(item, enemyIndex, Brain.outcome, use[0], use[1], use[2], use[5], use[3] - Brain.outcome.selfDamage, use[4])
+	}
+
+	/**
+	 * `usableAction` becomes possible from `fireCells` on its enemy standing on `spot`, after the move
+	 * of `placement` unless it is null. `landing`: where it leaves the enemy (-1: where it is).
+	 */
+	addActionsFrom(usableAction, fireCells, spot, landing, displacementValue, placement) {
+		var item = usableAction.item
+		var enemyIndex = usableAction.enemyIndex
+		// A laser gets one action per group of other entities hit when it steals life from them,
+		// otherwise only the shots through my summons are apart
+		var separatingBits = item.damage > 0 && this.me.wisdom > 0 ? -1 : LaserLines.CROSSES_MY_SUMMON
+		var fireCellsByOthersHit = item.isLaser ? Brain.groupByBits(fireCells, separatingBits) : [0: fireCells]
+		var sightTarget = item.isLaser ? Route.ONLY_BEFORE_MOVE : (item.needsLineOfSight ? spot.cell : Route.NO_SIGHT_TARGET)
+		var route = placement == null ? this.route : placement.route
+		for (var othersHit : var groupCells in fireCellsByOthersHit) {
+			if (count(route.fireCellGroups) >= Route.MAX_GROUPS) return null
+			var groupIndex = placement == null
+				? route.addFireCellGroup(groupCells, enemyIndex, landing != -1, usableAction.hasVulnerability, sightTarget)
+				: route.addGroupAfterMove(groupCells, enemyIndex, usableAction.hasVulnerability)
+			var action = usableAction.firedFrom(groupIndex, spot.cell, landing, placement)
+			if (landing != -1) action.addDisplacementValue(displacementValue)
+			action.setOtherEntitiesHit(othersHit, this.lifeStolenFromOthers(item, othersHit))
+			push(this.possibleActions, action)
+		}
+	}
+
+	/** Damage on my start cell that moving enemy `enemyIndex` to `landingCell` prevents (calibrated, negative if it gets worse). */
+	threatCutBy(enemyIndex, landingCell) {
+		var myCell = this.me.cell
+		return (this.threatOfEnemy[enemyIndex].comboAgainstMeAt(myCell).damage
+			- this.threatFor(enemyIndex, landingCell, 0, false).comboAgainstMeAt(myCell).damage) * this.threatCalibration
+	}
+
+	/** beamEntityByCell once nobody stands on `fromCell`, its entity being on `toCell` (-1: gone). */
+	beamEntitiesAfterMove(fromCell, toCell) {
+		if (!mapContainsKey(this.beamEntityByCell, fromCell)) return this.beamEntityByCell
+		var beamEntityByCell = clone(this.beamEntityByCell)
+		if (toCell != -1) beamEntityByCell[toCell] = beamEntityByCell[fromCell]
+		mapRemove(beamEntityByCell, fromCell)
+		return beamEntityByCell
+	}
+
+	/**
+	 * Keep the best ways to move the enemy leek `enemyIndex`: the one that cuts most of its damage on
+	 * my start cell, then those with the most damage cut and damage my items can deal it there.
+	 */
+	placeLeek(enemyIndex, movingItems, spot, reachableCells) {
+		var me = this.me
+		var enemy = this.enemies[enemyIndex]
+		var candidates = []
+		for (var item in movingItems) {
+			if (!item.isAllowedOn(enemy)) continue
+			var placements = Placement.allOf(item, enemy.id, enemyIndex, false, spot, reachableCells)
+			if (count(placements) == 0) continue
+			// What my items do on each landing cell: me as the Threat of this enemy, with the TP left
+			var myThreat = new Threat(me, enemy, me.cell, me.mp, me.tp - item.cost, false, !me.isAmputated)
+			push(myThreat.entitiesIgnoredByLineOfSight, enemy.id)
+			for (var placement in placements) {
+				placement.threatCut = this.threatCutBy(enemyIndex, placement.landingCell)
+				placement.rankingValue = placement.threatCut + myThreat.comboAgainstMeAt(placement.landingCell).damage
+				push(candidates, placement)
+			}
+		}
+		if (count(candidates) == 0) return null
+		var safest = candidates[0]
+		for (var placement in candidates) if (placement.threatCut > safest.threatCut) safest = placement
+		this.addPlacement(safest, reachableCells)
+		var keptCount = 1
+		for (var placement in arraySort(candidates, function(placementA, placementB) { return placementB.rankingValue - placementA.rankingValue })) {
+			if (keptCount >= Brain.PLACEMENTS_PER_TARGET) break
+			if (placement == safest) continue
+			this.addPlacement(placement, reachableCells)
+			keptCount++
+		}
+	}
+
+	/** Plan with `placement` of an enemy leek: its move, and my attacks on the leek where it lands. */
+	addPlacement(placement, reachableCells) {
+		var me = this.me
+		var enemyIndex = placement.enemyIndex
+		var landingCell = placement.landingCell
+		this.addMove(placement, max(placement.item.attractsTarget ? 1 : 0, placement.threatCut))
+		var spot = new TargetSpot(landingCell, [me.id, placement.entityId], this.beamEntitiesAfterMove(placement.fromCell, -1))
+		placement.spot = spot
+		for (var usableAction in this.usableActions[enemyIndex]) {
+			var item = usableAction.item
+			if (item.isDisplacement || (item.killsOwnSummons && this.hitsMySummons(item, landingCell))) continue
+			var fireCells = spot.fireCells(item, reachableCells, me.longestLaserRange, usableAction.dealsHit())
+			if (mapIsEmpty(fireCells)) continue
+			placement.addItemAfterMove(item, enemyIndex)
+			this.addActionsFrom(usableAction, fireCells, spot, -1, 0, placement)
+		}
+	}
+
+	/** Register `placement` and the action of its move. */
+	addMove(placement, displacementValue) {
+		placement.route = new MoveRoute(placement.previous == null ? this.route : placement.previous.route, placement)
+		push(this.placements, placement)
+		var item = placement.item
+		var move
+		if (placement.enemyIndex != -1) {
+			move = this.newAction(item, placement.enemyIndex, this.describeUse(item, placement.enemyIndex))
+				.firedFrom(placement.route.moveGroupIndex, placement.fromCell, placement.landingCell, placement)
+			if (displacementValue > 0) move.addDisplacementValue(displacementValue)
+		} else {
+			// An ally: nothing happens to the enemies
+			move = new Action(item, 0, new UseOutcome(), [0, 0], 0, 0, 0, 0, 0).firedFrom(placement.route.moveGroupIndex, -1, -1, placement)
+			if (displacementValue > 0) move.addDisplacementValue(displacementValue)
+			move.aimCellByFireCell = [:]
+			for (var cell : var reachable in placement.fireCells) move.aimCellByFireCell[cell] = placement.aimCell()
+		}
+		move.setMove()
+		push(this.possibleActions, move)
+	}
+
+	/**
+	 * Swaps (inversion) worth simulating: with each enemy leek where it stands or where a kept push or
+	 * attract leaves it, then with the bulbs, theirs and mine, when a kill is within my reach.
+	 */
+	placeSwaps(swapItem, spots) {
+		var operationsLimit = getMaxOperations() * Brain.SWAPPING_OPERATIONS_SHARE
+		var previousPlacements = []
+		for (var placement in this.placements) if (!placement.isBlockingBulb && placement.item.cost + swapItem.cost <= this.me.tp) push(previousPlacements, placement)
+		for (var enemyIndex = 0; enemyIndex < count(this.enemies); enemyIndex++) {
+			var enemy = this.enemies[enemyIndex]
+			if (!this.canSwapWithLeek(enemy) || getOperations() > operationsLimit) continue
+			for (var placement in this.bestSwapsWithLeek(swapItem, enemyIndex, spots[enemyIndex], null, Brain.PLACEMENTS_PER_TARGET)) this.addSwap(placement)
+			for (var previous in previousPlacements) {
+				if (previous.enemyIndex != enemyIndex || getOperations() > operationsLimit) continue
+				for (var placement in this.bestSwapsWithLeek(swapItem, enemyIndex, previous.spot, previous, 1)) this.addSwap(placement)
+			}
+		}
+		if (getOperations() <= operationsLimit) for (var placement in this.bestSwapsForKill(swapItem, spots)) this.addSwap(placement)
+		for (var leekId : var leekCell in this.alliedLeekCells) {
+			if (getOperations() > operationsLimit) break
+			for (var placement in this.bestSwapsWithAlly(swapItem, leekId, leekCell)) this.addSwap(placement)
+		}
+	}
+
+	/** The item that swaps me with its target, if I can use it now, or null. */
+	readySwapItem() {
+		var me = this.me
+		if (me.isDense) return null
+		for (var item in me.items) if (item.permutes && item.isReady() && item.cost <= me.tp) return item
+		return null
+	}
+
+	/** A turret or a chest keeps its place, so does a dense entity. */
+	static canBeSwapped(entityId) {
+		if (mapContainsKey(Fighter.IMMOVABLE_TYPES, getType(entityId))) return false
+		var states = getStates(entityId)
+		if (states != null) for (var state in states) if (state == Item.STATE_DENSE) return false
+		return true
+	}
+
+	/**
+	 * V's rule: I swap with an allied leek to heal it, or to attack an enemy leek with an item that
+	 * hits it from no cell I reach otherwise. The best swaps by heal, damage I can then deal and danger
+	 * added for the leek now: only an order, its real danger is judged in each Tactic (simulateTurn).
+	 */
+	bestSwapsWithAlly(swapItem, leekId, leekCell) {
+		var me = this.me
+		var leek = this.fighter(leekId)
+		leek.refreshSnapshot()
+		var heal = leek.isUnhealable ? 0 : min(leek.totalLife - leek.life, swapItem.healOnAlly * me.healMultiplier)
+		var itemsOutOfReach = [:]        // enemy index -> bits (Item.index)
+		for (var attack in this.attacksOutOfReach) {
+			if (!attack.dealsHit()) continue
+			var index = attack.enemyIndex
+			itemsOutOfReach[index] = (mapContainsKey(itemsOutOfReach, index) ? itemsOutOfReach[index] : 0) | (1 << attack.item.index)
+		}
+		if (heal <= 0 && mapIsEmpty(itemsOutOfReach)) return []
+		var damageByMpLeft = [:]         // -1: the swap neither heals nor opens an attack
+		var candidates = []
+		for (var fireCell : var mpLeft in this.swapCells(swapItem, new TargetSpot(leekCell, null, this.beamEntityByCell), null)) {
+			if (!mapContainsKey(damageByMpLeft, mpLeft)) {
+				var mostDamage = heal > 0 ? 0 : -1
+				for (var enemyIndex = 0; enemyIndex < count(this.enemies); enemyIndex++) {
+					var enemy = this.enemies[enemyIndex]
+					if (enemy.isSummoned) continue
+					var myThreat = this.myThreatFrom(enemy, leekCell, mpLeft, me.tp - swapItem.cost, leekId)
+					if (heal <= 0 && (!mapContainsKey(itemsOutOfReach, enemyIndex) || (myThreat.usableItemsMaskAgainst(enemy.cell) & itemsOutOfReach[enemyIndex]) == 0)) continue
+					mostDamage = max(mostDamage, myThreat.comboAgainstMeAt(enemy.cell).damage)
+				}
+				damageByMpLeft[mpLeft] = mostDamage
+			}
+			if (damageByMpLeft[mpLeft] == -1) continue
+			var placement = Placement.swapWith(swapItem, leekId, -1, leekCell, fireCell, null)
+			placement.allyLeek = leek
+			placement.allyHeal = max(0, heal)
+			placement.rankingValue = damageByMpLeft[mpLeft]
+			push(candidates, placement)
+		}
+		candidates = Brain.bestRanked(candidates, Brain.SWAP_CANDIDATES)
+		if (count(candidates) == 0) return []
+		this.setAllyCells(leek, leekCell, candidates)
+		for (var enemyIndex = 0; enemyIndex < count(this.enemies); enemyIndex++) {
+			var comboByCell = this.combosOnAlly(leek, enemyIndex, this.enemies[enemyIndex].cell, 0, false)
+			for (var placement in candidates) {
+				placement.rankingValue -= (comboByCell[placement.landingCell].damage - comboByCell[leekCell].damage) * this.threatCalibration
+			}
+		}
+		candidates = Brain.bestRanked(candidates, Brain.PLACEMENTS_PER_TARGET)
+		this.setAllyCells(leek, leekCell, candidates)
+		return candidates
+	}
+
+	/** The cells combosOnAlly looks at: where the allied leek stands and where the swaps `placements` leave it. */
+	setAllyCells(leek, leekCell, placements) {
+		var cells = [leekCell]
+		for (var placement in placements) push(cells, placement.landingCell)
+		this.allyCellsToJudge[leek.id] = cells
+	}
+
+	/** Cell -> best Combo of the enemy `enemyIndex`, as threatFor describes it, on the allied leek there (cached for the turn). */
+	combosOnAlly(leek, enemyIndex, enemyCell, mpRemoved, isAmputated) {
+		var cacheKey = Brain.threatKey(leek.id, enemyIndex, enemyCell, mpRemoved, isAmputated)
+		if (mapContainsKey(this.combosOnAllyByKey, cacheKey)) return this.combosOnAllyByKey[cacheKey]
+		var enemy = this.enemies[enemyIndex]
+		var threat = new Threat(enemy, leek, enemyCell, max(0, enemy.mp - mpRemoved), enemy.tp, true, !isAmputated, this.me.id, -1)
+		var comboByCell = [:]
+		for (var cell in this.allyCellsToJudge[leek.id]) comboByCell[cell] = threat.comboAgainstMeAt(cell)
+		Tactics.rankOffensiveItems(enemy, this.me)        // its items' per-use fields are about me again
+		this.combosOnAllyByKey[cacheKey] = comboByCell
+		return comboByCell
+	}
+
+	/** The swaps with the bulbs and plants of my team after which the enemies can deal me the least on a cell within my MP. */
+	bestEscapes(swapItem) {
+		var candidates = []
+		for (var summonId : var summonCell in this.alliedSummonCellById) {
+			// I always arrive on its cell: only the MP left change with my fire cell
+			var bestFireCell = -1
+			var mostMpLeft = -1
+			for (var fireCell : var mpLeft in this.swapCells(swapItem, new TargetSpot(summonCell, null, this.beamEntityByCell), null)) {
+				if (mpLeft <= mostMpLeft) continue
+				bestFireCell = fireCell
+				mostMpLeft = mpLeft
+			}
+			if (bestFireCell == -1) continue
+			var leastDamage = -1
+			for (var cell in CellSet.toList(CellSet.reachableWithin(summonCell, mostMpLeft, -1))) {
+				if (cell == bestFireCell) continue       // the bulb is there
+				var damage = 0
+				for (var enemyIndex = 0; enemyIndex < count(this.enemies); enemyIndex++) {
+					damage += this.threatFor(enemyIndex, this.enemies[enemyIndex].cell, 0, false, summonId, summonCell).comboAgainstMeAt(cell).damage
+				}
+				if (leastDamage == -1 || damage < leastDamage) leastDamage = damage
+				if (leastDamage == 0) break
+			}
+			var placement = Placement.swapWith(swapItem, summonId, -1, summonCell, bestFireCell, null)
+			placement.isEscape = true
+			placement.rankingValue = -leastDamage
+			push(candidates, placement)
+		}
+		return Brain.bestRanked(candidates, Brain.PLACEMENTS_PER_TARGET)
+	}
+
+	/** A turret or a chest keeps its place, and V's rules need an attack on the leek: useless on an invincible one. */
+	canSwapWithLeek(enemy) { return !enemy.isSummoned && !enemy.isImmovable && !enemy.isDense && !enemy.isInvincible }
+
+	/** Cells I can fire `swapItem` from at a target on `spot`, after the move of `previous`: cell -> MP left there. */
+	swapCells(swapItem, spot, previous) {
+		var route = previous == null ? this.route : previous.route
+		var groupMask = previous == null ? 0 : route.movesMask
+		var mpLeftByCell = [:]
+		for (var jumpUsed = 0; jumpUsed <= (route.jumpChip == null ? 0 : 1); jumpUsed++) {
+			for (var cell : var entry in route.cellsReachableAfter(groupMask, jumpUsed)) {
+				var mpLeft = this.me.mp - entry.mpSpent
+				if (!mapContainsKey(mpLeftByCell, cell) || mpLeftByCell[cell] < mpLeft) mpLeftByCell[cell] = mpLeft
+			}
+		}
+		return spot.fireCells(swapItem, mpLeftByCell, 0, false)
+	}
+
+	/** What my items can do to `enemy` from `myCell` with `mpLeft` MP and `tpLeft` TP: me as its Threat. `idGone`: who will have left its cell. */
+	myThreatFrom(enemy, myCell, mpLeft, tpLeft, idGone) {
+		var myThreat = new Threat(this.me, enemy, myCell, mpLeft, tpLeft, false, !this.me.isAmputated)
+		push(myThreat.entitiesIgnoredByLineOfSight, idGone)
+		return myThreat
+	}
+
+	/**
+	 * The `maxCount` best swaps with the enemy leek `enemyIndex` standing on `spot`: the most damage I
+	 * can deal it from its cell, then also the least damage it can deal me there from my fire cell.
+	 */
+	bestSwapsWithLeek(swapItem, enemyIndex, spot, previous, maxCount) {
+		var me = this.me
+		var enemy = this.enemies[enemyIndex]
+		var tpLeft = me.tp - swapItem.cost - (previous == null ? 0 : previous.item.cost)
+		var myThreatByMpLeft = [:]
+		var candidates = []
+		for (var fireCell : var mpLeft in this.swapCells(swapItem, spot, previous)) {
+			if (!mapContainsKey(myThreatByMpLeft, mpLeft)) myThreatByMpLeft[mpLeft] = this.myThreatFrom(enemy, spot.cell, mpLeft, tpLeft, enemy.id)
+			var placement = Placement.swapWith(swapItem, enemy.id, enemyIndex, spot.cell, fireCell, previous)
+			placement.rankingValue = myThreatByMpLeft[mpLeft].comboAgainstMeAt(fireCell).damage
+			push(candidates, placement)
+		}
+		candidates = Brain.bestRanked(candidates, Brain.SWAP_CANDIDATES)
+		var threatNow = this.threatOfEnemy[enemyIndex].comboAgainstMeAt(me.cell).damage
+		for (var placement in candidates) {
+			placement.threatCut = (threatNow - this.threatFor(enemyIndex, placement.landingCell, 0, false).comboAgainstMeAt(spot.cell).damage) * this.threatCalibration
+			placement.rankingValue += placement.threatCut
+		}
+		return Brain.bestRanked(candidates, maxCount)
+	}
+
+	/** The `maxCount` placements with the highest ranking value, the best first. */
+	static bestRanked(placements, maxCount) {
+		var ranked = arraySort(placements, function(placementA, placementB) { return placementB.rankingValue - placementA.rankingValue })
+		var best = []
+		for (var position = 0; position < min(maxCount, count(ranked)); position++) push(best, ranked[position])
+		return best
+	}
+
+	/**
+	 * V's rule: I swap with a bulb, theirs or mine, only to kill an enemy leek. The swaps from which my
+	 * items come close to its life; the simulation then tells whether it dies.
+	 */
+	bestSwapsForKill(swapItem, spots) {
+		var me = this.me
+		var tpLeft = me.tp - swapItem.cost
+		var candidates = []
+		for (var leekIndex = 0; leekIndex < count(this.enemies); leekIndex++) {
+			var leek = this.enemies[leekIndex]
+			if (leek.isSummoned || Tactics.bestCombo(Tactics.rankOffensiveItems(me, leek), me, leek, tpLeft).damage * Brain.SWAP_KILL_MARGIN < leek.life) continue
+			for (var enemyIndex = 0; enemyIndex < count(this.enemies); enemyIndex++) {
+				var bulb = this.enemies[enemyIndex]
+				if (bulb.entityType == ENTITY_BULB && !bulb.isDense) this.addSwapsForKill(candidates, swapItem, leek, bulb.id, enemyIndex, spots[enemyIndex])
+			}
+			for (var bulbId : var bulbCell in this.alliedBulbCells) {
+				this.addSwapsForKill(candidates, swapItem, leek, bulbId, -1, new TargetSpot(bulbCell, null, this.beamEntityByCell))
+			}
+		}
+		return Brain.bestRanked(candidates, Brain.PLACEMENTS_PER_TARGET)
+	}
+
+	/** Add to `candidates` the swaps with the bulb on `bulbSpot` from which my items come close to killing `leek`. */
+	addSwapsForKill(candidates, swapItem, leek, bulbId, enemyIndex, bulbSpot) {
+		var me = this.me
+		var myThreatByMpLeft = [:]
+		for (var fireCell : var mpLeft in this.swapCells(swapItem, bulbSpot, null)) {
+			if (!mapContainsKey(myThreatByMpLeft, mpLeft)) myThreatByMpLeft[mpLeft] = this.myThreatFrom(leek, bulbSpot.cell, mpLeft, me.tp - swapItem.cost, bulbId)
+			var damage = myThreatByMpLeft[mpLeft].comboAgainstMeAt(leek.cell).damage
+			if (damage * Brain.SWAP_KILL_MARGIN < leek.life) continue
+			var placement = Placement.swapWith(swapItem, bulbId, enemyIndex, bulbSpot.cell, fireCell, null)
+			placement.rankingValue = damage - leek.life + mpLeft
+			push(candidates, placement)
+		}
+	}
+
+	/** Plan with the swap `placement`: its action, then my attacks on every enemy leek from the cells I reach after it. */
+	addSwap(placement) {
+		var me = this.me
+		this.addMove(placement, max(0, placement.threatCut + placement.allyHeal))
+		var route = placement.route
+		var cellsAfterSwap = [:]
+		for (var jumpUsed = 0; jumpUsed <= (route.jumpChip == null ? 0 : 1); jumpUsed++) {
+			for (var cell : var entry in route.cellsReachableAfter(route.movesMask, jumpUsed)) cellsAfterSwap[cell] = true
+		}
+		var idsGone = [me.id, placement.entityId]
+		for (var enemyIndex = 0; enemyIndex < count(this.enemies); enemyIndex++) {
+			var enemy = this.enemies[enemyIndex]
+			if (enemy.isSummoned) continue
+			var isSwapped = enemyIndex == placement.enemyIndex
+			var targetCell = isSwapped ? placement.landingCell : enemy.cell
+			var spot = new TargetSpot(targetCell, idsGone, this.beamEntitiesAfterMove(placement.startCell(), isSwapped ? -1 : placement.landingCell))
+			for (var usableAction in this.usableActions[enemyIndex]) {
+				var item = usableAction.item
+				if (item.isDisplacement || (item.killsOwnSummons && (placement.enemyIndex == -1 || this.hitsMySummons(item, targetCell)))) continue
+				var fireCells = spot.fireCells(item, cellsAfterSwap, me.longestLaserRange, usableAction.dealsHit())
+				if (!isSwapped && !item.isLaser && item.needsLineOfSight) fireCells = placement.visibleAfter(fireCells, targetCell)
+				if (mapIsEmpty(fireCells)) continue
+				placement.addItemAfterMove(item, enemyIndex)
+				this.addActionsFrom(usableAction, fireCells, spot, -1, 0, placement)
+			}
+		}
+	}
+
+	/**
+	 * V's rule: a bulb, theirs or mine, is moved only when it prevents me from attacking an enemy
+	 * leek: it hides the leek or blocks my way, and an item that hits the leek from no cell I can
+	 * reach does once the bulb is gone.
+	 */
+	placeBlockingBulbs(movingItems, reachableCells) {
+		for (var enemyIndex = 0; enemyIndex < count(this.enemies); enemyIndex++) {
+			var enemy = this.enemies[enemyIndex]
+			if (enemy.isSummoned && !enemy.isImmovable) this.placeBlockingBulb(enemy.id, enemyIndex, enemy.cell, movingItems, reachableCells)
+		}
+		for (var bulbId : var bulbCell in this.alliedBulbCells) this.placeBlockingBulb(bulbId, -1, bulbCell, movingItems, reachableCells)
+	}
+
+	placeBlockingBulb(bulbId, enemyIndex, bulbCell, movingItems, reachableCells) {
+		var me = this.me
+		// The cells I reach once it is gone, and the attacks possible from there
+		var cellsWithoutBulb = CellSet.toMap(CellSet.reachableWithin(me.cell, me.mp, bulbCell))
+		for (var cell : var reachable in reachableCells) cellsWithoutBulb[cell] = true
+		var idsGone = [me.id, bulbId]
+		var spotByEnemy = [:]
+		var openedAttacks = []           // [usable action, its fire cells without the bulb]
+		for (var usableAction in this.attacksOutOfReach) {
+			var target = usableAction.enemyIndex
+			if (!mapContainsKey(spotByEnemy, target)) spotByEnemy[target] = new TargetSpot(this.enemies[target].cell, idsGone, this.beamEntitiesAfterMove(bulbCell, -1))
+			var fireCells = spotByEnemy[target].fireCells(usableAction.item, cellsWithoutBulb, me.longestLaserRange, usableAction.dealsHit())
+			if (!mapIsEmpty(fireCells)) push(openedAttacks, [usableAction, fireCells])
+		}
+		if (count(openedAttacks) == 0) return null
+		// The moves that leave these attacks possible, the most valuable ones first
+		var bulbSpot = new TargetSpot(bulbCell, null, this.beamEntityByCell)
+		var candidates = []
+		for (var item in movingItems) {
+			if (enemyIndex != -1 && !item.isAllowedOn(this.enemies[enemyIndex])) continue
+			for (var placement in Placement.allOf(item, bulbId, enemyIndex, true, bulbSpot, reachableCells)) {
+				for (var openedAttack in openedAttacks) {
+					if (!mapIsEmpty(this.fireCellsLeft(placement, openedAttack))) placement.rankingValue += openedAttack[0].firstUseValue
+				}
+				if (placement.rankingValue > 0) push(candidates, placement)
+			}
+		}
+		candidates = arraySort(candidates, function(placementA, placementB) { return placementB.rankingValue - placementA.rankingValue })
+		for (var position = 0; position < min(count(candidates), Brain.PLACEMENTS_PER_TARGET); position++) {
+			var placement = candidates[position]
+			this.addMove(placement, 0)
+			for (var openedAttack in openedAttacks) {
+				var usableAction = openedAttack[0]
+				var fireCells = this.fireCellsLeft(placement, openedAttack)
+				if (!mapIsEmpty(fireCells)) this.addActionsFrom(usableAction, fireCells, spotByEnemy[usableAction.enemyIndex], -1, 0, placement)
+			}
+		}
+	}
+
+	/** The fire cells of `openedAttack` ([usable action, fire cells without the bulb]) that the bulb moved by `placement` leaves. */
+	fireCellsLeft(placement, openedAttack) {
+		var item = openedAttack[0].item
+		var targetCell = this.enemies[openedAttack[0].enemyIndex].cell
+		if (!item.isLaser) return item.needsLineOfSight ? placement.visibleAfter(openedAttack[1], targetCell) : openedAttack[1]
+		// The beam may meet the bulb where it lands
+		var spot = new TargetSpot(targetCell, null, this.beamEntitiesAfterMove(placement.fromCell, placement.landingCell))
+		return spot.fireCells(item, openedAttack[1], this.me.longestLaserRange, openedAttack[0].dealsHit())
+	}
+
+	/** The keys of `map` grouped by the `bits` of their value: these bits -> key -> value. */
+	static groupByBits(map, bits) {
+		var groups = [:]
+		for (var key : var value in map) {
+			var group = value & bits
+			if (!mapContainsKey(groups, group)) groups[group] = [:]
+			groups[group][key] = value
+		}
+		return groups
+	}
+
+	/**
+	 * Life steal (wisdom) of the laser `item` on the entities of the mask `othersHit`, with my
+	 * current stats: number of uses -> life stolen from them all, each giving at most its life.
+	 */
+	lifeStolenFromOthers(item, othersHit) {
+		if (othersHit == 0) return null
+		var me = this.me
+		var rawDirectDamage = item.damage * me.strengthMultiplier
+		var lifeStolen = [0]
+		for (var uses = 1; uses <= item.maxUsesPerTurn; uses++) {
+			var damage = 0
+			for (var entity in this.beamEntities) {
+				if ((othersHit & entity.bit) != 0) damage += entity.directDamageTaken(rawDirectDamage, uses)
+			}
+			push(lifeStolen, damage * me.wisdom / 1000)
+		}
+		return lifeStolen
+	}
+
+	/** Whether a summon of my team stands in the area of `item` aimed at `aimedCell`. */
+	hitsMySummons(item, aimedCell) { return item.reachesAnyOf(this.alliedSummonCells, aimedCell) }
+
+	/**
+	 * One use of `item` on enemy `enemyIndex`, with my current stats: fills Brain.outcome and returns
+	 * [vulnerability gain, TP removed, MP removed, instant gains, lasting gains, share of its effects removed].
+	 */
+	describeUse(item, enemyIndex) {
+		var me = this.me
+		var enemy = this.enemies[enemyIndex]
+		var outcome = Brain.outcome
+		var missingLife = enemy.totalLife - enemy.life
+		var isDebuffOnEnemy = item.debuffPercent > 0 && item.canTargetEnemies
+		item.evaluateUse(me, enemy, outcome)
+		var effectsReducedShare = isDebuffOnEnemy ? this.debuffOnEnemyOutcome(item, enemy, outcome) : 0
+		var tpRemoved = enemy.tp > 0 ? min(outcome.tpShackle, enemy.tp) : 0
+		var mpRemoved = min(outcome.mpShackle, enemy.mp)
+		// A shackle is worth, at most, the share of its damage the enemy loses with its TP;
+		// fewer MP shrink its reach (half its damage per MP share, ranking only)
+		var preventedDamage = tpRemoved > 0 ? this.enemyDamagePerTurnOnMe[enemyIndex] * tpRemoved / enemy.tp : 0
+		if (mpRemoved > 0) preventedDamage += this.enemyDamagePerTurnOnMe[enemyIndex] * mpRemoved / max(1, enemy.mp) / 2
+		// Stat shackles: the share of its damage and life steal the enemy loses (ranking only)
+		if (outcome.strengthShackle != 0 || outcome.agilityShackle != 0 || outcome.wisdomShackle != 0) {
+			preventedDamage += this.enemyDamagePerTurnOnMe[enemyIndex]
+				* (1 - Brain.enemyDirectDamageFactor(enemy, outcome.strengthShackle) * Brain.enemyCriticalFactor(enemy, outcome.agilityShackle))
+				+ this.enemyDamagePerTurnOnMe[enemyIndex] * min(enemy.wisdom, outcome.wisdomShackle) / 1000
+		}
+		// Shields it gives me: about two hits taken, and a share of the enemy's damage
+		if (item.hasSelfEffects) {
+			preventedDamage += outcome.selfAbsoluteShield * 2 + this.enemyDamagePerTurnOnMe[enemyIndex] * outcome.selfRelativeShield / 100
+		}
+		var vulnerabilityGain = enemy.vulnerabilityGainFrom(item, outcome)
+		// A vulnerability is worth, at most, my turn's damage with the enemy's shields lowered
+		var vulnerabilityValue = this.myDamagePerTurnOnEnemy[enemyIndex] * vulnerabilityGain[0] / 100
+			+ vulnerabilityGain[1] * Brain.MAX_HITS_PER_TURN
+		var hitDamage = outcome.directDamage + outcome.lifeDamage
+		// Nova damage capped by the missing life, its own hit included (it comes first)
+		var nova = min(outcome.novaDamage, missingLife + hitDamage)
+		var instantGains = item.stolenLife(outcome.directDamage, nova) + outcome.selfHeal
+		var lastingGains = preventedDamage
+		if (enemy.isSummoned) {
+			// Its life is worth the damage its death would spare me, shared over its life points
+			var valuePerLife = this.enemyDamagePerTurnOnMe[enemyIndex] / max(1, enemy.life)
+			instantGains += min(hitDamage, enemy.life) * valuePerLife
+			lastingGains += (min(outcome.poisonDamage, enemy.life) + vulnerabilityValue) * valuePerLife
+		} else {
+			instantGains += hitDamage + nova
+			lastingGains += outcome.poisonDamage + vulnerabilityValue
+		}
+		// States and debuff (ranking only: the simulation measures them)
+		if (effectsReducedShare > 0) lastingGains += effectsReducedShare * (enemy.healOverTimeNextTurn - enemy.poisonTick)
+		if (item.putsState(Item.STATE_AMPUTATED)) lastingGains += this.enemyDamagePerTurnOnMe[enemyIndex] / 2
+		if (item.putsState(Item.STATE_UNHEALABLE)) {
+			lastingGains += enemy.healOverTimeNextTurn + this.enemyDamagePerTurnOnMe[enemyIndex] * enemy.wisdom / 1000
+		}
+		return [vulnerabilityGain, tpRemoved, mpRemoved, instantGains, lastingGains, effectsReducedShare]
+	}
+
+	/**
+	 * Gains per target with an instant gain (vampirization: a heal on me per target), V's rule:
+	 * only planned with 2 targets or more in the area. One action per target count, fired from the
+	 * cells that can aim at a cell with at least that many targets (the most targets from each
+	 * cell). TP and MP gains per target are cast before planning, from my cell
+	 * (castTpBuffsPayingForThemselves, castMpBuffIfWorthIt).
+	 */
+	collectPerTargetActions(reachableCells) {
+		var me = this.me
+		var outcome = Brain.outcome
+		for (var item in me.perTargetItems) {
+			if (!item.hasSelfEffects || !item.isReady() || item.cost > me.tp) continue
+			var aims = this.perTargetAims(item)
+			if (count(aims) == 0) continue
+			var bestAimByCell = [:]          // fire cell -> its aim with the most targets
+			var targetCounts = [:]
+			for (var cell : var reachable in reachableCells) {
+				for (var aim in aims) {
+					if (item.canHit(cell, aim[1])) {
+						bestAimByCell[cell] = aim
+						targetCounts[aim[0]] = true
+						break
+					}
+				}
+			}
+			// The item has no effect on its targets: the action's enemy (the first one) only gives it a place in the plan
+			item.evaluateUse(me, this.enemies[0], outcome)
+			var healPerTarget = outcome.selfHeal
+			var absoluteShieldPerTarget = outcome.selfAbsoluteShield
+			var relativeShieldPerTarget = outcome.selfRelativeShield
+			for (var targetCount : var present in targetCounts) {
+				outcome.selfHeal = healPerTarget * targetCount
+				outcome.selfAbsoluteShield = absoluteShieldPerTarget * targetCount
+				outcome.selfRelativeShield = relativeShieldPerTarget * targetCount
+				var lifeGain = min(outcome.selfHeal, me.totalLife - me.life)
+				var shieldValue = outcome.selfAbsoluteShield * 2 + this.enemyDamagePerTurnOnMe[0] * outcome.selfRelativeShield / 100
+				if (lifeGain + shieldValue <= 0) continue
+				var fireCells = [:]
+				var aimCellByFireCell = [:]
+				for (var cell : var aim in bestAimByCell) {
+					if (aim[0] < targetCount) continue
+					fireCells[cell] = true
+					aimCellByFireCell[cell] = aim[1]
+				}
+				var groupIndex = this.route.addFireCellGroup(fireCells, 0, false, false, Route.ONLY_BEFORE_MOVE)
+				var action = new Action(item, 0, outcome, [0, 0], 0, 0, 0, lifeGain, shieldValue).firedFrom(groupIndex, -1, -1, null)
+				action.aimCellByFireCell = aimCellByFireCell
+				push(this.possibleActions, action)
+			}
+		}
+	}
+
+	/**
+	 * Cells to aim gain per target `item` at with 2 targets or more in its area: [target count,
+	 * cell] pairs, the most targets first (cached for the turn). Its targets are the enemies its
+	 * target flags allow (summons or not); I never am one (the game skips the caster).
+	 */
+	perTargetAims(item) {
+		if (mapContainsKey(this.perTargetAimsByItem, item.index)) return this.perTargetAimsByItem[item.index]
+		var flags = item.perTargetFlags
+		var targetCells = []
+		if ((flags & EFFECT_TARGET_ENEMIES) != 0) {
+			for (var enemy in this.enemies) {
+				if (enemy.isAlive() && (flags & (enemy.isSummoned ? EFFECT_TARGET_SUMMONS : EFFECT_TARGET_NON_SUMMONS)) != 0) push(targetCells, enemy.cell)
+			}
+		}
+		var aims = []
+		if (count(targetCells) >= 2) {
+			var targetCountByCell = [:]
+			var cellByCoordinates = Grid.CELL_BY_COORDINATES
+			var isObstacle = Grid.IS_OBSTACLE
+			for (var targetCell in targetCells) {
+				var x = Grid.CELL_X[targetCell]
+				var y = Grid.CELL_Y[targetCell]
+				// The area masks are symmetric: a target is in the area of every cell of its own area
+				for (var offset in Item.areaOffsetsOf(item.areaType)) {
+					var key = Grid.coordinatesKey(x + offset[0], y + offset[1])
+					if (!mapContainsKey(cellByCoordinates, key)) continue
+					var aimCell = cellByCoordinates[key]
+					if (!isObstacle[aimCell]) targetCountByCell[aimCell] = mapContainsKey(targetCountByCell, aimCell) ? targetCountByCell[aimCell] + 1 : 1
+				}
+			}
+			for (var aimCell : var targetCount in targetCountByCell) if (targetCount >= 2) push(aims, [targetCount, aimCell])
+			aims = arraySort(aims, function(aimA, aimB) { return aimB[0] - aimA[0] })
+		}
+		this.perTargetAimsByItem[item.index] = aims
+		return aims
+	}
+
+	/**
+	 * [target count, cell to aim at] of a self gain cast from my cell: [1, -1] for a buff cast on
+	 * myself, the aim with the most targets for a gain per target (2 or more), null if none.
+	 */
+	targetsFromMyCell(item) {
+		var me = this.me
+		if (!item.gainsPerTarget) return item.isFiredAtEnemy || !item.canHit(me.cell, me.cell) ? null : [1, -1]
+		for (var aim in this.perTargetAims(item)) if (item.canHit(me.cell, aim[1])) return aim
+		return null
+	}
+
+	/** Cast `item` on myself, or on `aimCell` unless it is -1 (gain per target). */
+	castOnMeOrCell(item, aimCell) {
+		var me = this.me
+		return aimCell == -1 ? me.useItemOn(item, me.id) : me.useItemOnCell(item, aimCell)
+	}
+
+	/**
+	 * A debuff (liberation) cast on `enemy` reduces every reducible effect on it by its share:
+	 * written into `outcome` as the shields it loses (vulnerability, its own vulnerabilities given
+	 * back count against), the stats its buffs lose and its shackles give back, and the TP and MP
+	 * likewise. Returns the share, which also removes part of its poisons and heals over time.
+	 */
+	debuffOnEnemyOutcome(item, enemy, outcome) {
+		var share = min(1, item.debuffPercent * this.me.criticalMultiplier / 100)
+		if (!enemy.isInvincible) {       // its shields do not matter then
+			outcome.relativeVulnerability = share * (enemy.reducibleRelativeShield - enemy.reducibleRelativeVulnerability)
+			outcome.absoluteVulnerability = share * (enemy.reducibleAbsoluteShield - enemy.reducibleAbsoluteVulnerability)
+		}
+		outcome.strengthShackle = share * (enemy.buffedStats[Stat.STRENGTH] - enemy.shackledStats[Stat.STRENGTH])
+		outcome.agilityShackle = share * (enemy.buffedStats[Stat.AGILITY] - enemy.shackledStats[Stat.AGILITY])
+		outcome.wisdomShackle = share * (enemy.buffedStats[Stat.WISDOM] - enemy.shackledStats[Stat.WISDOM])
+		outcome.tpShackle = share * (enemy.buffedStats[Stat.TP] - enemy.shackledStats[Stat.TP])
+		outcome.mpShackle = max(0, round(share * (enemy.buffedStats[Stat.MP] - enemy.shackledStats[Stat.MP])))
+		return share
+	}
+
+	/**
+	 * Simulate an action set routed with or without the jump, up to the start of my next turn
+	 * (see Brain): the enemies' life after my hits and their poison tick, their answer on each
+	 * group of `endCells`, then every set of `selfCasts` that `tpLeft` pays on each of them:
+	 * the best situation gives the end cell and what I cast on myself.
+	 *
+	 * Vulnerability actions are fired first (executeTurn does it when it can): each lowers the
+	 * enemy's shields for the hits after it, its own first hit included only for a later use.
+	 * Nova damage is capped by the enemy's max life - life at the moment of its hit.
+	 *
+	 * Returns null when a laser goes through one of my summons and its target survives (poison tick included).
+	 */
+	simulateTurn(actionSet, actions, jumpUsed, endCells, tpLeft, selfCasts) {
+		var me = this.me
+		var enemies = this.enemies
+		var enemyCount = count(enemies)
+		var directDealt = []
+		var lifeDamageDealt = []
+		var rawHitsDealt = []            // before shields: damage return
+		var newPoison = []
+		var tpRemoved = []
+		var relativeShieldNow = []       // the enemies' shields as my vulnerabilities lower them
+		var absoluteShieldNow = []
+		var recastItemIds = []           // per enemy: map item id -> true for the non-stackable items cast again
+		fill(directDealt, 0, enemyCount)
+		fill(lifeDamageDealt, 0, enemyCount)
+		fill(rawHitsDealt, 0, enemyCount)
+		fill(newPoison, 0, enemyCount)
+		fill(tpRemoved, 0, enemyCount)
+		var novaDealt = []               // max life taken by my nova damage
+		fill(novaDealt, 0, enemyCount)
+		var mpRemoved = []
+		fill(mpRemoved, 0, enemyCount)
+		var strengthRemoved = []         // stats my shackles take from each enemy
+		var agilityRemoved = []
+		var wisdomRemoved = []
+		var anyStatRemoved = false
+		var amputated = []               // states, debuffs (only filled when an action has them)
+		var unhealable = []
+		var effectsReducedShare = []
+		var anySpecialEffect = false
+		var landingCell = []             // where my displacement leaves each enemy, -1 if not moved
+		fill(landingCell, -1, enemyCount)
+		var placement = actionSet.combination.placement
+		if (placement != null && placement.enemyIndex != -1) landingCell[placement.enemyIndex] = placement.landingCell
+		for (var enemy in enemies) {
+			push(recastItemIds, [:])
+			push(relativeShieldNow, enemy.relativeShield)
+			push(absoluteShieldNow, enemy.absoluteShield)
+		}
+		var mySelfDamage = 0
+		var mySelfVulnerability = 0
+		var mySelfAbsoluteShield = 0     // shields my items give me
+		var mySelfRelativeShield = 0
+		var newlyInfected = 0            // Covid: mask of the enemies I infect, and its damage per turn
+		var infectionTick = 0
+		var enemiesToKill = []           // indexes of the enemies a laser hits through one of my summons
+		var myStolenLife = 0             // steal life effects and raw heals on me
+		// Vulnerability actions first (pass 0), then the others (pass 1)
+		for (var pass = 0; pass < 2; pass++) {
+			for (var actionUse in actionSet.actionUses) {
+				var action = actions[actionUse[0]]
+				if (action.hasVulnerability != (pass == 0)) continue
+				var uses = actionUse[1]
+				var enemyIndex = action.enemyIndex
+				var enemy = enemies[enemyIndex]
+				var item = action.item
+				var effectUses = action.effectUses(uses)
+				var direct = action.directDamage
+				var lifeDamage = action.lifeDamage
+				if (relativeShieldNow[enemyIndex] != enemy.relativeShield || absoluteShieldNow[enemyIndex] != enemy.absoluteShield) {
+					direct = Item.shielded(action.rawDirectDamage, relativeShieldNow[enemyIndex], absoluteShieldNow[enemyIndex])
+					lifeDamage = Item.shielded(action.rawLifeDamage, relativeShieldNow[enemyIndex], absoluteShieldNow[enemyIndex])
+				}
+				if (!action.hasVulnerability && action.novaDamage <= 0) {
+					directDealt[enemyIndex] += uses * direct
+					lifeDamageDealt[enemyIndex] += uses * lifeDamage
+					if (item.stealsLifeFrom == EFFECT_DAMAGE) myStolenLife += uses * direct
+				} else {
+					// Hit by hit: a counted use lowers the shields after its hit; its nova damage
+					// comes after its hit, capped by the max life (eroded) - life at that moment
+					for (var use = 0; use < uses; use++) {
+						directDealt[enemyIndex] += direct
+						lifeDamageDealt[enemyIndex] += lifeDamage
+						if (item.stealsLifeFrom == EFFECT_DAMAGE) myStolenLife += direct
+						var hitsSoFar = directDealt[enemyIndex] + lifeDamageDealt[enemyIndex]
+						// A killed enemy takes no nova damage (and gives no steal life)
+						if (action.novaDamage > 0 && hitsSoFar < enemy.life) {
+							var nova = min(action.novaDamage, max(0, enemy.totalLife - hitsSoFar * me.damageErosion
+								- novaDealt[enemyIndex] - (enemy.life - hitsSoFar)))
+							novaDealt[enemyIndex] += nova
+							if (item.stealsLifeFrom == EFFECT_NOVA_DAMAGE) myStolenLife += nova
+						}
+						if (use < effectUses && action.hasVulnerability) {
+							relativeShieldNow[enemyIndex] -= action.relativeVulnerabilityGain
+							absoluteShieldNow[enemyIndex] -= action.absoluteVulnerabilityGain
+							direct = Item.shielded(action.rawDirectDamage, relativeShieldNow[enemyIndex], absoluteShieldNow[enemyIndex])
+							lifeDamage = Item.shielded(action.rawLifeDamage, relativeShieldNow[enemyIndex], absoluteShieldNow[enemyIndex])
+						}
+					}
+				}
+				rawHitsDealt[enemyIndex] += uses * (action.rawDirectDamage + action.rawLifeDamage)
+				newPoison[enemyIndex] += effectUses * action.poisonDamage
+				tpRemoved[enemyIndex] += effectUses * action.tpRemoved
+				mpRemoved[enemyIndex] += effectUses * action.mpRemoved
+				if (action.landingCell != -1 && !action.isMove) landingCell[enemyIndex] = action.landingCell
+				mySelfDamage += uses * action.selfDamage
+				mySelfVulnerability += effectUses * action.selfRelativeVulnerability
+				if (item.hasSelfEffects) {
+					myStolenLife += uses * action.selfHeal
+					mySelfAbsoluteShield += effectUses * action.selfAbsoluteShield
+					mySelfRelativeShield += effectUses * action.selfRelativeShield
+				}
+				if (action.otherEntitiesHit != 0) {
+					myStolenLife += action.lifeStolenFromOthers[uses]
+					if (action.crossesMySummon) push(enemiesToKill, enemyIndex)
+				}
+				if (action.hasStatRemoval) {
+					if (!anyStatRemoved) {
+						fill(strengthRemoved, 0, enemyCount)
+						fill(agilityRemoved, 0, enemyCount)
+						fill(wisdomRemoved, 0, enemyCount)
+						anyStatRemoved = true
+					}
+					strengthRemoved[enemyIndex] += effectUses * action.strengthRemoved
+					agilityRemoved[enemyIndex] += effectUses * action.agilityRemoved
+					wisdomRemoved[enemyIndex] += effectUses * action.wisdomRemoved
+				}
+				if (action.hasSpecialEffects) {
+					if (!anySpecialEffect) {
+						fill(amputated, false, enemyCount)
+						fill(unhealable, false, enemyCount)
+						fill(effectsReducedShare, 0, enemyCount)
+						anySpecialEffect = true
+					}
+					if (action.amputates) amputated[enemyIndex] = true
+					if (action.makesUnhealable) unhealable[enemyIndex] = true
+					if (action.effectsReducedShare > 0) effectsReducedShare[enemyIndex] = min(1, effectsReducedShare[enemyIndex] + effectUses * action.effectsReducedShare)
+				}
+				if (action.infectsTarget) {
+					newlyInfected |= 1 << enemyIndex
+					infectionTick = action.poisonDamage
+				}
+				if (!item.isStackable) recastItemIds[enemyIndex][item.id] = true
+			}
+		}
+		// The enemies after my hits and the poison ticking at the start of their turn
+		var enemyLifeAfter = []
+		var enemyTotalLifeAfter = []     // max life after the erosion of my hits and my nova damage
+		var result = new AttackResult()
+		var mostDamage = 0
+		var areAllAlive = true
+		var myLifeSteal = 0              // wisdom
+		var damageReturned = 0
+		var healsCounted = 0             // mask of the enemies that only survive their poison tick thanks to their heals over time: these are in their life already
+		var poisonSurvived = null        // for them: enemy index -> this tick
+		var predictedHitDamage = 0
+		var predictedMaxLifeDamage = 0   // erosion of my hits and nova damage
+		for (var enemyIndex = 0; enemyIndex < enemyCount; enemyIndex++) {
+			var enemy = enemies[enemyIndex]
+			var hitsDealt = directDealt[enemyIndex] + lifeDamageDealt[enemyIndex]
+			if (hitsDealt > enemy.life) hitsDealt = enemy.life
+			if (tpRemoved[enemyIndex] > enemy.tp) tpRemoved[enemyIndex] = enemy.tp
+			if (mpRemoved[enemyIndex] > enemy.mp) mpRemoved[enemyIndex] = enemy.mp
+			myLifeSteal += min(directDealt[enemyIndex], enemy.life) * me.wisdom / 1000
+			damageReturned += rawHitsDealt[enemyIndex] * enemy.damageReturnPercent / 100
+			predictedHitDamage += hitsDealt
+			var poisonTick = enemy.poisonNextTurn(recastItemIds[enemyIndex])
+			if (anySpecialEffect) poisonTick *= 1 - effectsReducedShare[enemyIndex]   // my debuff fired first
+			poisonTick += newPoison[enemyIndex]
+			var lifeAfter = enemy.life - hitsDealt - poisonTick
+			var totalLifeAfter = enemy.totalLife - hitsDealt * me.damageErosion - novaDealt[enemyIndex]
+			if (lifeAfter <= 0 && enemy.life > hitsDealt && enemy.healOverTimeNextTurn > 0 && !enemy.isUnhealable && !(anySpecialEffect && unhealable[enemyIndex])) {
+				// Its heals over time tick too, in the order they were cast, before my new poisons
+				var lifeAfterTicks = enemy.lifeAfterTicks(enemy.life - hitsDealt, totalLifeAfter, recastItemIds[enemyIndex],
+					anySpecialEffect ? 1 - effectsReducedShare[enemyIndex] : 1, newPoison[enemyIndex])
+				if (lifeAfterTicks > 0) {
+					lifeAfter = lifeAfterTicks
+					healsCounted |= 1 << enemyIndex
+					if (poisonSurvived == null) poisonSurvived = [:]
+					poisonSurvived[enemyIndex] = poisonTick
+				}
+			}
+			push(enemyLifeAfter, lifeAfter)
+			if (lifeAfter <= 0) areAllAlive = false
+			push(enemyTotalLifeAfter, totalLifeAfter)
+			if (!enemy.isSummoned) result.maxLifeRemoved += novaDealt[enemyIndex]
+			predictedMaxLifeDamage += hitsDealt * me.damageErosion + novaDealt[enemyIndex]
+			if (hitsDealt + poisonTick > mostDamage) {
+				mostDamage = hitsDealt + poisonTick
+				result.mainTargetIndex = enemyIndex
+			}
+		}
+		// V's rule: a laser goes through one of my summons only in a Tactic that kills its target
+		for (var enemyIndex in enemiesToKill) if (enemyLifeAfter[enemyIndex] > 0) return null
+		if (placement != null && placement.isSwap) {
+			var swappedIndex = placement.enemyIndex
+			var isKilledByMyBulb = swappedIndex != -1 && !enemies[swappedIndex].isSummoned && enemyLifeAfter[swappedIndex] > 0
+				&& this.isKilledByMyBulbAt(swappedIndex, placement.landingCell, enemies[swappedIndex].life - directDealt[swappedIndex] - lifeDamageDealt[swappedIndex])
+			if (actionSet.combination.needsKill && !this.respectsKillRule(actionSet, actions, enemyLifeAfter, isKilledByMyBulb)) return null
+			if (isKilledByMyBulb) {
+				enemyLifeAfter[swappedIndex] = 0
+				areAllAlive = false
+			}
+		}
+		// Erosion of the poison ticking at the start of their turn
+		for (var enemyIndex = 0; enemyIndex < enemyCount; enemyIndex++) {
+			var poisonTaken = (healsCounted & (1 << enemyIndex)) != 0 ? poisonSurvived[enemyIndex]
+				: enemies[enemyIndex].life - directDealt[enemyIndex] - lifeDamageDealt[enemyIndex] - max(0, enemyLifeAfter[enemyIndex])
+			enemyTotalLifeAfter[enemyIndex] -= poisonTaken * me.poisonErosion
+		}
+		// The summons of a dead enemy die with it
+		if (!areAllAlive) {
+			for (var enemyIndex = 0; enemyIndex < enemyCount; enemyIndex++) {
+				var summonerIndex = enemies[enemyIndex].summonerIndex
+				if (summonerIndex != -1 && enemyLifeAfter[summonerIndex] <= 0) enemyLifeAfter[enemyIndex] = 0
+			}
+		}
+		// Their answer on the safest end cell (an enemy killed by then does not act), from where my
+		// displacements leave them and with the MP my shackles leave them
+		var threats = []
+		// An ally I swapped with no longer hides its old cell
+		var goneAllyId = placement != null && placement.isSwap && placement.enemyIndex == -1 ? placement.entityId : -1
+		var goneCell = goneAllyId == -1 ? -1 : placement.fromCell
+		var predictedMpRemoved = 0
+		var predictedLandingCells = [:]
+		var threatsKey = 0               // the Threats of the enemies still alive
+		for (var enemyIndex = 0; enemyIndex < enemyCount; enemyIndex++) {
+			var enemy = enemies[enemyIndex]
+			var isAmputated = anySpecialEffect && amputated[enemyIndex]
+			if (landingCell[enemyIndex] == -1 && mpRemoved[enemyIndex] == 0 && !isAmputated && goneAllyId == -1) push(threats, this.threatOfEnemy[enemyIndex])
+			else {
+				push(threats, this.threatFor(enemyIndex, landingCell[enemyIndex] == -1 ? enemy.cell : landingCell[enemyIndex], mpRemoved[enemyIndex], isAmputated, goneAllyId, goneCell))
+				predictedMpRemoved += mpRemoved[enemyIndex]
+				if (landingCell[enemyIndex] != -1) predictedLandingCells[enemy.id] = landingCell[enemyIndex]
+			}
+			threatsKey = threatsKey * 1000003 + (enemyLifeAfter[enemyIndex] > 0 ? threats[enemyIndex].id : 0)
+		}
+		// Share of each enemy's combo its TP left allows (TP shackles), x its critical hits lost
+		// (agility shackles); the share of its direct damage its strength left allows
+		var shareOf = []
+		var directDamageFactorOf = []
+		for (var enemyIndex = 0; enemyIndex < enemyCount; enemyIndex++) {
+			var enemy = enemies[enemyIndex]
+			var share = enemy.tp > 0 ? 1 - tpRemoved[enemyIndex] / enemy.tp : 1
+			if (anyStatRemoved) {
+				share *= Brain.enemyCriticalFactor(enemy, agilityRemoved[enemyIndex])
+				push(directDamageFactorOf, Brain.enemyDirectDamageFactor(enemy, strengthRemoved[enemyIndex]))
+			}
+			push(shareOf, share)
+		}
+		// The life an allied leek I swap with has after their turn, compared with leaving it where it is
+		if (placement != null && placement.allyLeek != null) {
+			var ally = placement.allyLeek
+			var dangerAfterSwap = 0
+			var dangerWithoutSwap = 0
+			for (var enemyIndex = 0; enemyIndex < enemyCount; enemyIndex++) {
+				if (enemyLifeAfter[enemyIndex] <= 0) continue
+				var comboByCell = this.combosOnAlly(ally, enemyIndex, landingCell[enemyIndex] == -1 ? enemies[enemyIndex].cell : landingCell[enemyIndex],
+					mpRemoved[enemyIndex], anySpecialEffect && amputated[enemyIndex])
+				var share = shareOf[enemyIndex] * this.threatCalibration
+				dangerAfterSwap += comboByCell[placement.landingCell].damage * share
+				dangerWithoutSwap += comboByCell[placement.fromCell].damage * share
+			}
+			result.allyLifeGained = min(placement.allyHeal, max(0, ally.life + placement.allyHeal - dangerAfterSwap) - max(0, ally.life - dangerWithoutSwap))
+		}
+		// Covid: who can infect me before my next turn, and the enemies I can infect, null when nobody carries it
+		var spread = this.contagion.spreadAfter(threats, enemyLifeAfter, newlyInfected, infectionTick, this.canCureMyself)
+		if (spread != null) threatsKey = threatsKey * 1000003 + spread.key
+		// Their answer on each group of end cells: it depends on where we all stand, not on my boost
+		var cellGroups
+		var routeKey = actionSet.combination.fireCellGroupMask * 2 + jumpUsed
+		var knownCellGroups = actionSet.combination.route.endCellGroupsByKey
+		if (!mapContainsKey(knownCellGroups, routeKey)) knownCellGroups[routeKey] = [:]
+		var cellGroupsByThreats = knownCellGroups[routeKey]
+		if (mapContainsKey(cellGroupsByThreats, threatsKey)) cellGroups = cellGroupsByThreats[threatsKey]
+		else {
+			cellGroups = this.groupEndCells(endCells, threats, enemyLifeAfter, spread)
+			cellGroupsByThreats[threatsKey] = cellGroups
+		}
+		var calibration = this.threatCalibration
+		var answerCases = spread == null ? cellGroups : spread.answerCases(cellGroups, this.canCureMyself)
+		for (var answerCase in answerCases) {
+			var cellGroup = spread == null ? answerCase : answerCase[0]
+			var answer = new EnemyAnswer()
+			answer.cellGroup = cellGroup
+			var killedByContagion = 0        // mask of the enemies my Covid kills before they act
+			var contagion = null
+			if (spread != null) {
+				contagion = spread.outcomeOf(cellGroup, answerCase[1])
+				answer.contagion = contagion
+				if (contagion.infectedEnemies != 0) {
+					// The enemies I infect: the tick comes after their heals over time, and kills before they act
+					for (var enemyIndex = 0; enemyIndex < enemyCount; enemyIndex++) {
+						if ((cellGroup.infectedEnemies & (1 << enemyIndex)) == 0) continue
+						var healBeforeTick = (healsCounted & (1 << enemyIndex)) != 0 || (anySpecialEffect && unhealable[enemyIndex]) ? 0 : enemies[enemyIndex].healOverTimeNextTurn
+						if (anySpecialEffect) healBeforeTick *= 1 - effectsReducedShare[enemyIndex]
+						if (min(enemyTotalLifeAfter[enemyIndex], enemyLifeAfter[enemyIndex] + healBeforeTick) <= spread.tickFromMe) killedByContagion |= 1 << enemyIndex
+					}
+					if (killedByContagion != 0) for (var enemyIndex = 0; enemyIndex < enemyCount; enemyIndex++) {
+						var summonerIndex = enemies[enemyIndex].summonerIndex
+						if (summonerIndex != -1 && (killedByContagion & (1 << summonerIndex)) != 0) killedByContagion |= 1 << enemyIndex
+					}
+					contagion.killedEnemies = killedByContagion
+				}
+			}
+			var isTurretDead = false         // its team loses at once
+			for (var enemyIndex = 0; enemyIndex < enemyCount; enemyIndex++) {
+				var combo = killedByContagion != 0 && (killedByContagion & (1 << enemyIndex)) != 0 ? null : cellGroup.comboByEnemy[enemyIndex]
+				var enemy = enemies[enemyIndex]
+				if (combo == null) {
+					if (enemy.entityType == ENTITY_TURRET) isTurretDead = true
+					continue
+				}
+				if (spread != null && contagion.tick > 0 && combo.infectsTarget()) contagion.tick = 0      // its own Covid is in the combo: one tick, not two
+				var share = shareOf[enemyIndex] * calibration
+				var directShare = anyStatRemoved ? share * directDamageFactorOf[enemyIndex] : share
+				answer.directDamage += combo.directDamage * directShare
+				answer.otherDamage += (combo.damage - combo.directDamage) * share
+				answer.rawDirectDamage += combo.rawDirectDamage * directShare
+				answer.hits += count(combo.itemsInFiringOrder)
+				answer.directErosion += combo.directDamage * directShare * enemy.damageErosion
+				answer.otherErosion += ((combo.damage - combo.directDamage - combo.poisonDamage) * enemy.damageErosion
+					+ combo.poisonDamage * enemy.poisonErosion) * share
+				answer.novaDamage += combo.novaDamage * share
+				if (enemy.isSummoned) continue
+				// The enemy at the start of my next turn
+				var enemyWisdom = anyStatRemoved ? max(0, enemy.wisdom - wisdomRemoved[enemyIndex]) : enemy.wisdom
+				var enemyLifeGained = combo.directDamage * directShare * enemyWisdom / 1000 + combo.attackerLifeChange * share
+				var enemyHealOverTime = healsCounted != 0 && (healsCounted & (1 << enemyIndex)) != 0 ? 0 : enemy.healOverTimeNextTurn
+				if (anySpecialEffect) {
+					if (unhealable[enemyIndex]) {        // no heal at all, life steal included
+						enemyLifeGained = min(0, combo.attackerLifeChange * share)
+						enemyHealOverTime = 0
+					} else if (effectsReducedShare[enemyIndex] > 0) {
+						// My debuff only prevents the heal that had room under the max life my nova damage leaves
+						var healRoom = max(0, enemyTotalLifeAfter[enemyIndex] - enemyLifeAfter[enemyIndex])
+						enemyHealOverTime -= max(0, min(healRoom, enemyHealOverTime + enemyLifeGained)
+							- min(healRoom, enemyHealOverTime * (1 - effectsReducedShare[enemyIndex]) + enemyLifeGained))
+					}
+				}
+				// My damage return hits it back on its raw direct damage
+				var enemyLifeWhenActing = enemyLifeAfter[enemyIndex] + enemyHealOverTime
+				if (spread != null && (contagion.infectedEnemies & (1 << enemyIndex)) != 0) {
+					enemyLifeWhenActing = min(enemyTotalLifeAfter[enemyIndex], enemyLifeWhenActing) - contagion.tickOnInfected
+				}
+				var enemyLife = min(enemyTotalLifeAfter[enemyIndex], enemyLifeWhenActing + enemyLifeGained)
+					- combo.rawDirectDamage * directShare * me.damageReturnPercent / 100
+				if (enemyLife > 0) {
+					answer.enemiesLife += enemyLife
+					if (enemy.isNeededToWin) answer.lifeLeftToWin += enemyLife
+				}
+			}
+			if (isTurretDead) answer.lifeLeftToWin = 0
+			push(result.answers, answer)
+		}
+		if (!this.isStandoff) result.answers = Brain.leastDamagingAnswers(result.answers, spread != null)
+		for (var actionUse in actionSet.actionUses) result.cooldownTurns += actions[actionUse[0]].item.cooldownTurns()
+		result.attackTp = actionSet.tpCost
+		result.enemyLives = enemyLifeAfter
+		result.bulbTargetLives = enemyLifeAfter
+		if (!mapIsEmpty(predictedLandingCells)) {
+			result.bulbTargetLives = []
+			for (var enemyIndex = 0; enemyIndex < enemyCount; enemyIndex++) push(result.bulbTargetLives, landingCell[enemyIndex] == -1 ? enemyLifeAfter[enemyIndex] : 0)
+		}
+		result.mySelfDamage = mySelfDamage
+		result.damageReturned = damageReturned
+		result.lifeGained = myLifeSteal + myStolenLife
+		// The relative shield my items take from me (vulnerability) or give me changes what they deal
+		result.myRelativeShieldChange = mySelfRelativeShield - mySelfVulnerability
+		result.myAbsoluteShieldGain = mySelfAbsoluteShield
+		// Every set of self casts filling the TP left, on every answer: the best situation
+		var turn = new Turn()
+		var lifeStealRoom = me.totalLife + this.boostMaxLife() - me.life
+		for (var answer in result.answers) {
+			if (answer.cellGroup.bestCell == -1) this.chooseCellOf(answer.cellGroup, enemyLifeAfter, landingCell)
+			for (var selfCast in selfCasts) {
+				if (selfCast.tpCost > tpLeft || selfCast.tpLimit <= tpLeft) continue
+				if (spread != null && !answer.contagion.allows(selfCast)) continue
+				// Max life items after the attacks, or before them when my life steal overflows: the situation decides
+				var orders = result.lifeGained > lifeStealRoom && selfCast.maxLife > this.boostMaxLife() ? 2 : 1
+				for (var order = 0; order < orders; order++) {
+					var situation = this.situationAfter(result, answer, selfCast, order == 1)
+					if (situation == null) continue
+					if (turn.situation != null) {
+						if (situation.isWorthEngaging != turn.situation.isWorthEngaging) {
+							if (!situation.isWorthEngaging) continue
+						} else if (situation.isWorthEngaging && answer.cellGroup.nextTurnDamage != turn.answer.cellGroup.nextTurnDamage) {
+							if (answer.cellGroup.nextTurnDamage < turn.answer.cellGroup.nextTurnDamage) continue
+						} else if (!situation.isBetterThan(turn.situation)) continue
+					}
+					turn.situation = situation
+					turn.answer = answer
+					turn.selfCast = selfCast
+					turn.maxLifeFirst = order == 1
+				}
+			}
+		}
+		if (turn.situation == null) {    // the list of self casts was cut: none
+			turn.answer = result.answers[0]
+			turn.selfCast = selfCasts[0]
+			turn.situation = this.situationAfter(result, turn.answer, turn.selfCast, false)
+		}
+		turn.actionSet = actionSet
+		turn.actions = actions
+		turn.jumpUsed = jumpUsed
+		turn.boostChoice = this.currentBoost
+		turn.attackResult = result
+		turn.endCell = turn.answer.cellGroup.bestCell
+		turn.mainTarget = result.mainTargetIndex == -1 ? null : enemies[result.mainTargetIndex]
+		turn.predictedHitDamage = predictedHitDamage
+		turn.predictedMaxLifeDamage = predictedMaxLifeDamage
+		turn.predictedMyLifeChange = min(result.lifeGained, me.totalLife - me.life + (turn.maxLifeFirst ? turn.selfCast.maxLife : 0)) - mySelfDamage - damageReturned
+		turn.predictedMpRemoved = predictedMpRemoved
+		if (placement != null) predictedLandingCells[placement.entityId] = placement.landingCell    // a bulb of mine too
+		turn.predictedLandingCells = predictedLandingCells
+		return turn
+	}
+
+	/**
+	 * `endCells` grouped by the combos the living enemies would land on me there, and by who infects
+	 * whom there (`spread`: ContagionSpread, or null). Past the operations limit of the planning,
+	 * the cells not looked at yet are ignored: with a long jump against a very long range, one cell
+	 * costs up to 20 000 operations.
+	 */
+	groupEndCells(endCells, threats, enemyLifeAfter, spread) {
+		var groupByKey = [:]
+		var groups = []
+		var enemyCount = count(threats)
+		var operationsLimit = this.planningOperationsLimit
+		for (var cell : var entry in endCells) {
+			if (getOperations() > operationsLimit && count(groups) > 0) break
+			var key = 0
+			var comboByEnemy = []
+			for (var enemyIndex = 0; enemyIndex < enemyCount; enemyIndex++) {
+				var combo = enemyLifeAfter[enemyIndex] > 0 ? threats[enemyIndex].comboAgainstMeAt(cell) : null
+				push(comboByEnemy, combo)
+				key = key * 10007 + (combo == null ? 0 : combo.id)
+			}
+			if (spread != null) key = (key * 10007 + spread.carriersReaching(cell)) * 10007 + spread.enemiesInfectedFrom(cell)
+			if (!mapContainsKey(groupByKey, key)) {
+				groupByKey[key] = new EndCellGroup(comboByEnemy)
+				if (spread != null) spread.describeGroup(groupByKey[key], cell)
+				push(groups, groupByKey[key])
+			}
+			groupByKey[key].entryByCell[cell] = entry
+		}
+		return groups
+	}
+
+	/** `answers` without the ones that hurt me at least as much as another in every way (`hasContagion`: Covid included). */
+	static leastDamagingAnswers(answers, hasContagion) {
+		var kept = []
+		for (var index = 0; index < count(answers); index++) {
+			var answer = answers[index]
+			var isUseful = true
+			for (var otherIndex = 0; otherIndex < count(answers) && isUseful; otherIndex++) {
+				var other = answers[otherIndex]
+				if (otherIndex == index || other.directDamage > answer.directDamage || other.otherDamage > answer.otherDamage
+					|| other.novaDamage > answer.novaDamage || other.hits > answer.hits
+					|| (hasContagion && !other.contagion.isAtLeastAsGoodAs(answer.contagion))) continue
+				isUseful = other.directDamage == answer.directDamage && other.otherDamage == answer.otherDamage
+					&& other.novaDamage == answer.novaDamage && other.hits == answer.hits
+					&& (!hasContagion || other.contagion.tick == answer.contagion.tick)      // the same: both stay
+			}
+			if (isUseful) push(kept, answer)
+		}
+		return kept
+	}
+
+	/**
+	 * Cell of `cellGroup` I end on: the most damage I can deal next turn (my reach), then the fewest
+	 * MP left to walk to a shot (later turns), then the fewest MP spent. `landingCell`: per enemy,
+	 * the cell my Tactic moved it to, -1 if none.
+	 */
+	chooseCellOf(cellGroup, enemyLifeAfter, landingCell) {
+		var reaches = []                 // mine on every enemy still alive, the summoned ones left out
+		for (var enemyIndex = 0; enemyIndex < count(enemyLifeAfter); enemyIndex++) {
+			if (enemyLifeAfter[enemyIndex] > 0 && !this.enemies[enemyIndex].isSummoned) push(reaches, this.myReach(enemyIndex, landingCell[enemyIndex]))
+		}
+		var mostDamage = -1
+		var bestCells = []
+		for (var cell : var entry in cellGroup.entryByCell) {
+			var damage = 0
+			for (var reach in reaches) damage += this.myNextTurnDamageFrom(cell, reach)
+			if (damage < mostDamage) continue
+			if (damage > mostDamage) {
+				mostDamage = damage
+				bestCells = []
+			}
+			push(bestCells, cell)
+		}
+		cellGroup.nextTurnDamage = mostDamage
+		cellGroup.bestCell = bestCells[0]
+		if (count(bestCells) == 1) return null
+		var bestMpToFire = Reach.UNREACHABLE + 1
+		var bestMpSpent = 0
+		for (var cell in bestCells) {
+			var mpToFire = Reach.UNREACHABLE
+			for (var reach in reaches) mpToFire = min(mpToFire, reach.mpToFire(cell))
+			var mpSpent = cellGroup.entryByCell[cell].mpSpent
+			if (mpToFire > bestMpToFire || (mpToFire == bestMpToFire && mpSpent >= bestMpSpent)) continue
+			cellGroup.bestCell = cell
+			bestMpToFire = mpToFire
+			bestMpSpent = mpSpent
+		}
+	}
+
+	/**
+	 * The Situation at the start of my next turn after the attacks of `result`, `selfCast` and the
+	 * enemies' `answer`, with my stats raised by the current boost. Shields lower the direct damage
+	 * of the answer, so they gain exactly the damage they prevent; the poison on me counts for one
+	 * tick. The lives are exact: nova damage only lowers max life, which limits heals. The
+	 * later turns of my shields and boosts only split equal lives (readiness).
+	 * Whether I can die is judged on the enemies' full damage: the calibration also learns from the
+	 * turns they do not attack, so it is too low on the turns they do.
+	 * `maxLifeFirst`: the max life items of `selfCast` go before the attacks, so that my life steal
+	 * is capped by the raised max life; otherwise it is capped by my max life of the moment.
+	 * Returns null when a once-per-fight heal would be partly wasted while I survive without it.
+	 */
+	situationAfter(result, answer, selfCast, maxLifeFirst) {
+		var me = this.me
+		var boost = this.currentBoost
+		var situation = new Situation()
+		var relativeShieldRoom = max(1, 100 - me.relativeShield)
+		var directDamage = answer.directDamage
+		// Instant gains are capped during my turn
+		var lifeAfterAttacks = me.life + result.lifeGained
+		if (!maxLifeFirst) lifeAfterAttacks = min(lifeAfterAttacks, me.totalLife + this.boostMaxLife())
+		var lifeWithHeals = lifeAfterAttacks + selfCast.instantHeal
+		// The bulb I summon plays right after me: its shields, heals and attacks come before their answer
+		var bulbTurn = null
+		if (selfCast.summonItem != null) {
+			var isHurt = min(me.totalLife + selfCast.maxLife, lifeWithHeals) - result.mySelfDamage - result.damageReturned < me.totalLife + selfCast.maxLife
+			bulbTurn = this.forecastOf(selfCast.summonItem).turnFrom(answer.cellGroup.bestCell, isHurt, result.bulbTargetLives)
+			if (bulbTurn == null) return null            // no free cell for it
+		}
+		var relativeShield = result.myRelativeShieldChange + selfCast.relativeShield + (bulbTurn == null ? 0 : bulbTurn.relativeShield)
+		if (relativeShield != 0) directDamage *= max(0, 1 - relativeShield / relativeShieldRoom)
+		var absoluteShielded = (result.myAbsoluteShieldGain + selfCast.absoluteShield + (bulbTurn == null ? 0 : bulbTurn.absoluteShield)) * answer.hits
+		var otherDamage = answer.otherDamage
+		var fullDamage = max(0, directDamage * this.fullDamageFactor - absoluteShielded) + otherDamage * this.fullDamageFactor
+		directDamage = max(0, directDamage - absoluteShielded)
+		if (bulbTurn != null && bulbTurn.enemyDamagePreventedShare > 0) {
+			directDamage *= 1 - bulbTurn.enemyDamagePreventedShare
+			otherDamage *= 1 - bulbTurn.enemyDamagePreventedShare
+			fullDamage *= 1 - bulbTurn.enemyDamagePreventedShare
+		}
+		var lifeLost = directDamage + otherDamage
+		// Heals over time tick after their attack, under my max life then
+		var totalLife = me.totalLife + selfCast.maxLife - (result.mySelfDamage + result.damageReturned) * me.damageErosion - answer.otherErosion
+		if (directDamage > 0) totalLife -= answer.directErosion * directDamage / answer.directDamage
+		if (bulbTurn != null) totalLife += bulbTurn.maxLife
+		var poisonTick = selfCast.curesPoison ? 0 : me.poisonTick
+		// An antidote comes too early for the Covid a carrier gives me at the end of its turn
+		if (answer.contagion != null) poisonTick += answer.contagion.tickOnMe(selfCast)
+		var lifeBeforeAnswer = min(totalLife, lifeWithHeals) - result.mySelfDamage - result.damageReturned
+		if (bulbTurn != null) lifeBeforeAnswer = min(totalLife, lifeBeforeAnswer + bulbTurn.heal)
+		var lifeAfterAnswer = lifeBeforeAnswer - lifeLost
+		// Their nova damage lowers my max life, down to my life at most: the heals after it have less room
+		var novaDamage = min(answer.novaDamage, max(0, totalLife - max(0, lifeAfterAnswer)))
+		var myLife = min(totalLife - novaDamage, lifeAfterAnswer + selfCast.healOverTime + me.healOverTimeNextTurn + (bulbTurn == null ? 0 : bulbTurn.healOverTime)) - poisonTick
+		// Heals over time only tick at the start of my next turn: they cannot save me from the answer
+		var myLifeAtFullDamage = min(myLife + lifeLost, lifeBeforeAnswer) - fullDamage
+		if (selfCast.oncePerFightHeal > 0 && lifeWithHeals > me.totalLife + selfCast.maxLife && myLifeAtFullDamage > selfCast.oncePerFightHeal) return null
+		var enemiesLife = answer.enemiesLife
+		var lifeLeftToWin = answer.lifeLeftToWin
+		if (bulbTurn != null) {
+			enemiesLife -= this.bulbDamage(bulbTurn, result, answer, false)
+			lifeLeftToWin -= this.bulbDamage(bulbTurn, result, answer, true)
+		}
+		if (lifeLeftToWin <= 0) situation.lifeRatio = Brain.OUTRIGHT + myLife        // all killed: win
+		else if (myLife <= 0) situation.lifeRatio = -Brain.OUTRIGHT - enemiesLife    // I die: lose
+		else {
+			situation.lifeRatio = max(1, max(1, myLife) + result.allyLifeGained) / max(1, enemiesLife)
+			if (myLifeAtFullDamage <= 0) situation.lifeRatio -= Brain.OUTRIGHT      // I die if they spend it all on me: only better than a sure death
+		}
+		// Equal lives: what I hold for later. Shields and boosts against the enemies' usual turn
+		// and the max life taken by nova damage (the rest of the total damage), mine and theirs
+		var readiness = answer.cellGroup.nextTurnDamage + selfCast.maxLife + result.maxLifeRemoved - novaDamage
+		readiness += this.enemiesDamagePerTurn * (selfCast.relativeShield + selfCast.relativeShieldLater) / 100
+			+ (selfCast.absoluteShield + selfCast.absoluteShieldLater) * Brain.MAX_HITS_PER_TURN
+		if (bulbTurn != null) {
+			readiness += bulbTurn.maxLife + bulbTurn.novaDamage + this.forecastOf(selfCast.summonItem).laterTurnValue()
+				+ this.enemiesDamagePerTurn * (bulbTurn.relativeShield + bulbTurn.relativeShieldLater) / 100
+				+ (bulbTurn.absoluteShield + bulbTurn.absoluteShieldLater) * Brain.MAX_HITS_PER_TURN
+			if (bulbTurn.boost.turns > 0) readiness += this.bulbBoostGain(bulbTurn.boost) * bulbTurn.boost.turns
+		}
+		if (boost.turnsLeftAfter > 0) readiness += this.boostOffenceGain(boost, this.mostDangerousEnemyIndex()) * boost.turnsLeftAfter
+		situation.readiness = readiness
+		situation.cooldownTurns = result.cooldownTurns + selfCast.cooldownTurns + boost.cooldownTurns
+		situation.attackTp = result.attackTp
+		situation.lifeLost = lifeLost
+		var unshieldedDamage = answer.directDamage + answer.otherDamage
+		situation.shieldedShare = unshieldedDamage > 0 ? lifeLost / unshieldedDamage : 1
+		situation.isWorthEngaging = this.isStandoff && answer.cellGroup.nextTurnDamage > 0 && lifeLost <= answer.cellGroup.nextTurnDamage && myLifeAtFullDamage > 0
+		return situation
+	}
+
+	/**
+	 * Life the enemies that are not summoned (`onlyNeededToWin`: those I must kill to win) lose to the
+	 * first turn of my bulb: its damage, and the damage return it gives me on their answer.
+	 */
+	bulbDamage(bulbTurn, result, answer, onlyNeededToWin) {
+		var damage = answer.rawDirectDamage * bulbTurn.damageReturnPercent / 100
+		for (var enemyIndex = 0; enemyIndex < count(result.enemyLives); enemyIndex++) {
+			var enemy = this.enemies[enemyIndex]
+			if (result.enemyLives[enemyIndex] <= 0 || enemy.isSummoned || (onlyNeededToWin && !enemy.isNeededToWin)
+				|| (answer.contagion != null && (answer.contagion.killedEnemies & (1 << enemyIndex)) != 0)) continue
+			damage += min(bulbTurn.damageByEnemy[enemyIndex], result.enemyLives[enemyIndex])
+		}
+		return damage
+	}
+
+	/** Max life given by the buffs of the current boost, always cast before the attacks. */
+	boostMaxLife() {
+		var ownCast = this.currentBoost.ownCast
+		return ownCast == null ? 0 : ownCast.maxLife
+	}
+
+	/** What the stats of `boost` (the current one) add to one full turn of mine on enemy `enemyIndex`. */
+	boostOffenceGain(boost, enemyIndex) {
+		if (mapContainsKey(boost.offenceGainByEnemy, enemyIndex)) return boost.offenceGainByEnemy[enemyIndex]
+		var me = this.me
+		var enemy = this.enemies[enemyIndex]
+		var tp = me.tp
+		if (!mapContainsKey(this.offencePerTurn, enemyIndex)) {
+			me.addStats(boost.gains, -1)
+			this.offenceWithoutBoost(enemyIndex)
+			me.addStats(boost.gains, 1)
+		}
+		var gain = max(0, this.offenceValue(enemy, me.tpAtTurnStart + boost.tpGained) - this.offencePerTurn[enemyIndex])
+		me.tp = tp
+		boost.offenceGainByEnemy[enemyIndex] = gain
+		return gain
+	}
+
+	/** What one full turn of mine on enemy `enemyIndex` is worth, my stats being without any boost tried (cached). */
+	offenceWithoutBoost(enemyIndex) {
+		if (!mapContainsKey(this.offencePerTurn, enemyIndex)) this.offencePerTurn[enemyIndex] = this.offenceValue(this.enemies[enemyIndex], this.me.tpAtTurnStart)
+		return this.offencePerTurn[enemyIndex]
+	}
+
+	/** Leave out of `turn` the self casts whose absence leads to a situation as good: they stay ready. */
+	dropUselessSelfCasts(turn) {
+		var index = count(turn.selfCast.items) - 1
+		while (index >= 0) {
+			var lighter = new SelfCast()
+			if (turn.boostChoice.ownCast != null) lighter = lighter.plus(turn.boostChoice.ownCast)
+			var items = turn.selfCast.items
+			for (var kept = 0; kept < count(items); kept++) if (kept != index) lighter = lighter.plus(SelfCast.of(items[kept], this.me))
+			if (turn.answer.contagion != null && !turn.answer.contagion.allows(lighter)) {     // this answer needs the antidote
+				index--
+				continue
+			}
+			// Max life first may fill my life without the heal left out
+			for (var maxLifeFirst in turn.maxLifeFirst ? [true] : [false, true]) {
+				var situation = this.situationAfter(turn.attackResult, turn.answer, lighter, maxLifeFirst)
+				if (situation == null || turn.situation.isBetterThan(situation)) continue
+				turn.selfCast = lighter
+				turn.situation = situation
+				turn.maxLifeFirst = maxLifeFirst
+				break
+			}
+			index--
+		}
+	}
+
+	/**
+	 * My Reach on enemy `enemyIndex` next turn (walking with my MP), on the cell my Tactic moved it
+	 * to (`landingCell`, -1: not moved). Built once per planning.
+	 */
+	myReach(enemyIndex, landingCell) {
+		var enemy = this.enemies[enemyIndex]
+		var enemyCell = landingCell == -1 ? enemy.cell : landingCell
+		var key = enemyIndex * 1024 + enemyCell
+		if (!mapContainsKey(this.myReachOnEnemy, key)) this.myReachOnEnemy[key] = new Reach(this.me, enemy, this.me.mpAtTurnStart, enemyCell)
+		return this.myReachOnEnemy[key]
+	}
+
+	/**
+	 * My damage next turn on the enemy of `reach` (my Reach on it) when I start from `cell`, walking
+	 * with my MP (range, shape and line of sight from the cells I can walk to).
+	 */
+	myNextTurnDamageFrom(cell, reach) {
+		var boost = this.currentBoost
+		if (boost == null || boost.isEmpty() || reach.isComboKnownFrom(cell)) return reach.comboFrom(cell).damage
+		// The combos of the reach are those of my stats without the boost being tried
+		this.me.addStats(boost.gains, -1)
+		var damage = reach.comboFrom(cell).damage
+		this.me.addStats(boost.gains, 1)
+		return damage
+	}
+
+	/** Share of `enemy`'s direct damage left once `strengthRemoved` strength is taken (game: strength counts from 0). */
+	static enemyDirectDamageFactor(enemy, strengthRemoved) {
+		return (1 + max(0, enemy.strength - strengthRemoved) / 100) / (1 + max(0, enemy.strength) / 100)
+	}
+
+	/** Share of `enemy`'s expected damage left once `agilityRemoved` agility is taken (fewer critical hits). */
+	static enemyCriticalFactor(enemy, agilityRemoved) {
+		return (1 + Fighter.CRITICAL_BONUS * Fighter.criticalChance(enemy.agility - agilityRemoved))
+			/ (1 + Fighter.CRITICAL_BONUS * Fighter.criticalChance(enemy.agility))
+	}
+
+	/**
+	 * Cast an MP buff on myself when the best turn planned with its MP (and without its TP) beats
+	 * `turn`. Returns true if one was cast (MP buffs count at once).
+	 */
+	castMpBuffIfWorthIt(turn) {
+		var me = this.me
+		// One planning with the buff, maybe one more after casting it: only if the operations left allow
+		if (getOperations() * Brain.PLANNINGS_FOR_MP_BUFF > getMaxOperations()) return false
+		var item = null                  // the ready MP buff giving the most MP (the cheapest on a tie)
+		var mpGained = 0
+		var aimCell = -1                 // gain per target: cell it is aimed at
+		for (var items in [me.mpBuffItems, me.perTargetItems]) {
+			for (var candidate in items) {
+				if (!candidate.isReady() || candidate.cost > me.tp) continue
+				var targets = this.targetsFromMyCell(candidate)
+				if (targets == null) continue
+				var candidateMp = candidate.gainsPerTarget ? candidate.mpGainedOnTargets(me, targets[0]) : candidate.mpGained(me)
+				if (candidateMp > 0 && (item == null || candidateMp > mpGained || (candidateMp == mpGained && candidate.cost < item.cost))) {
+					item = candidate
+					mpGained = candidateMp
+					aimCell = targets[1]
+				}
+			}
+		}
+		if (item != null) {
+			var mp = me.mp
+			var tp = me.tp
+			// planBestTurn() replaces the plan state `turn` refers to: keep it to restore it
+			var myReachOnEnemy = this.myReachOnEnemy
+			var planningRecord = this.planningRecord
+			me.mp = mp + mpGained
+			me.tp = tp - item.cost
+			var buffedTurn = this.planBestTurn()
+			me.mp = mp
+			me.tp = tp
+			if (buffedTurn.isBetterThan(turn) && this.castOnMeOrCell(item, aimCell) >= 0) {
+				me.refreshSnapshot()
+				return true
+			}
+			this.myReachOnEnemy = myReachOnEnemy
+			this.planningRecord = planningRecord
+		}
+		return false
+	}
+
+	/**
+	 * A ready TP buff whose TP for sure this turn (lowest roll, no critical hit) covers its cost
+	 * is cast before planning: the turn is planned with its TP. A non-stackable one replaces its
+	 * own active effect: only the TP it adds to that effect counts. A TP gain per target
+	 * (covetousness) counts the targets in its area from my cell, 2 or more.
+	 */
+	castTpBuffsPayingForThemselves() {
+		var me = this.me
+		var activeTpBuffs = null          // item id -> TP its active TP buffs give
+		for (var items in [me.buffItems, me.perTargetItems]) {
+			for (var item in items) {
+				if ((item.relativeTpBuffMin <= 0 && item.rawTpBuffMin <= 0) || !item.isReady() || item.cost > me.tp) continue
+				var targets = this.targetsFromMyCell(item)
+				if (targets == null) continue
+				var tpForSure = item.guaranteedTpGain(me, targets[0])
+				if (!item.isStackable) {
+					if (activeTpBuffs == null) activeTpBuffs = this.activeTpBuffsOnMe()
+					if (mapContainsKey(activeTpBuffs, item.id)) tpForSure -= activeTpBuffs[item.id]
+				}
+				if (tpForSure >= item.cost && this.castOnMeOrCell(item, targets[1]) >= 0) me.refreshSnapshot()
+			}
+		}
+	}
+
+	/** Item id -> TP the TP buffs of that item active on me give. */
+	activeTpBuffsOnMe() {
+		var buffs = [:]
+		for (var effect in getEffects(this.me.id)) {
+			if (effect[0] != EFFECT_BUFF_TP && effect[0] != EFFECT_RAW_BUFF_TP) continue
+			var itemId = effect[5]
+			buffs[itemId] = (mapContainsKey(buffs, itemId) ? buffs[itemId] : 0) + effect[1]
+		}
+		return buffs
+	}
+
+	/**
+	 * With TP left at the very end of the turn, equip the weapon I will fire first next turn, so
+	 * that the next turn does not pay the swap: the weapon of my best combo from `endCell` (where I
+	 * stand) on the
+	 * enemy I deal the most to (my reach), or with no enemy in reach, of my best combo on the most
+	 * dangerous one.
+	 */
+	equipNextTurnWeapon(endCell) {
+		var me = this.me
+		if (me.tp < 1 || me.isAmputated) return null
+		var tpLeft = me.tp
+		me.tp = getTotalTP(me.id)         // the combos are those of a full turn
+		var bestCombo = null
+		for (var enemyIndex = 0; enemyIndex < count(this.enemies); enemyIndex++) {
+			if (this.enemies[enemyIndex].isSummoned || !this.enemies[enemyIndex].isAlive()) continue
+			var combo = this.myReach(enemyIndex, -1).comboFrom(endCell)
+			if (combo.damage > 0 && (bestCombo == null || combo.damage > bestCombo.damage)) bestCombo = combo
+		}
+		if (bestCombo == null) bestCombo = Tactics.comboPerTurn(me, this.mostDangerousEnemy())
+		me.tp = tpLeft
+		for (var item in bestCombo.itemsInFiringOrder) {
+			if (!item.isWeapon) continue
+			if (item.id != me.equippedWeaponId) {
+				setWeapon(item.id)
+				me.equippedWeaponId = item.id
+				me.tp = max(0, getTP(me.id))
+			}
+			return null
+		}
+	}
+
+	/** What my best combo on `target` with `tp` TP is worth: its damage, my life changes, my life steal (wisdom). */
+	offenceValue(target, tp) {
+		if (target == null) return 0
+		var me = this.me
+		me.tp = tp
+		var combo = Tactics.comboPerTurn(me, target)
+		return combo.value() + combo.directDamage * me.wisdom / 1000
+	}
+
+	/**
+	 * Summon a bulb with `item` where its forecast first turn is worth the most, on the safest of
+	 * these cells (least damage the enemies' reach lands there). It then plays BulbBrain.
+	 */
+	castSummon(item) {
+		var me = this.me
+		var enemyLives = []
+		var hasEnemyMoved = false
+		for (var enemy in this.enemies) {
+			push(enemyLives, enemy.isAlive() ? enemy.life : 0)
+			if (enemy.life > 0 && enemy.cell != getCell(enemy.id)) hasEnemyMoved = true
+		}
+		if (hasEnemyMoved) this.refreshFightState()      // its forecast must know their cells
+		me.life = getLife(me.id)
+		var forecast = this.forecastOf(item).turnFrom(me.cell, me.life < getTotalLife(me.id), enemyLives)
+		if (forecast == null) return USE_FAILED
+		var bestCell = -1
+		var bestDamage = 0
+		for (var cell in forecast.summonCells) {
+			if (getCellContent(cell) != CELL_EMPTY) continue
+			var damage = this.incomingDamageAt(cell)
+			if (bestCell != -1 && damage >= bestDamage) continue
+			bestCell = cell
+			bestDamage = damage
+			if (damage == 0) break
+		}
+		if (bestCell == -1) return USE_FAILED
+		var result = summon(item.id, bestCell, function() { BulbBrain.play() })
+		if (result > 0) {
+			if (item.cooldown != 0) item.readyThisTurn = false
+			if (Brain.ESTIMATE_LOG) BulbBrain.forecastTurn = forecast
+		}
+		me.tp = max(0, getTP(me.id))
+		return result
+	}
+
+	/** The BulbForecast of the bulb `item` summons, ready for this turn. */
+	forecastOf(item) {
+		if (mapContainsKey(this.forecastByItem, item.index)) return this.forecastByItem[item.index]
+		if (!mapContainsKey(this.bulbForecasts, item.index)) this.bulbForecasts[item.index] = new BulbForecast(item, this.me)
+		var forecast = this.bulbForecasts[item.index]
+		forecast.startTurn(this.enemies)
+		this.forecastByItem[item.index] = forecast
+		return forecast
+	}
+
+	/** What the buffs `boost` a bulb casts on me add to one full turn of mine on the most dangerous enemy. */
+	bulbBoostGain(boost) {
+		if (boost.offenceGain >= 0) return boost.offenceGain
+		var me = this.me
+		var enemyIndex = this.mostDangerousEnemyIndex()
+		var tp = me.tp
+		me.addStats(this.currentBoost.gains, -1)
+		var offence = this.offenceWithoutBoost(enemyIndex)
+		me.addStats(boost.gains, 1)
+		boost.offenceGain = max(0, this.offenceValue(this.enemies[enemyIndex], me.tpAtTurnStart + round(boost.gains[Stat.TP])) - offence)
+		me.addStats(boost.gains, -1)
+		me.addStats(this.currentBoost.gains, 1)
+		me.tp = tp
+		return boost.offenceGain
+	}
+
+	hasEnemyAlive() {
+		for (var enemy in this.enemies) if (enemy.isAlive()) return true
+		return false
+	}
+
+	/** The enemy that is not summoned dealing me the most damage per turn. */
+	mostDangerousEnemy() { return this.enemies[this.mostDangerousEnemyIndex()] }
+
+	mostDangerousEnemyIndex() {
+		var mostDangerous = 0
+		var mostDamage = -1
+		for (var enemyIndex = 0; enemyIndex < count(this.enemies); enemyIndex++) {
+			if (!this.enemies[enemyIndex].isSummoned && this.enemyDamagePerTurnOnMe[enemyIndex] > mostDamage) {
+				mostDamage = this.enemyDamagePerTurnOnMe[enemyIndex]
+				mostDangerous = enemyIndex
+			}
+		}
+		return mostDangerous
+	}
+
+	/** Bring back a dead ally (non-summons first) when a resurrection chip is ready and affordable. */
+	castResurrectionIfPossible() {
+		var me = this.me
+		for (var item in me.items) {
+			if (!item.resurrects || !item.isReady() || item.cost > me.tp) continue
+			var deadAllyId = -1
+			for (var allyId in getDeadAllies()) {
+				if (deadAllyId == -1 || (isSummon(deadAllyId) && !isSummon(allyId))) deadAllyId = allyId
+			}
+			if (deadAllyId == -1) return false
+			for (var cell in Grid.freeCellsWithinRange(me.cell, item.minRange, item.maxRange)) {
+				if (getCellContent(cell) == CELL_EMPTY && resurrect(deadAllyId, cell) > 0) {
+					me.tp = max(0, getTP(me.id))
+					return true
+				}
+			}
+		}
+		return false
+	}
+
+	/**
+	 * Remove my shackles when what it gives back is worth more than its TP. Values, for one turn:
+	 * TP back x my damage per TP, strength back x its share of my damage. Returns true if cast.
+	 */
+	castCleansingIfWorthIt() {
+		var me = this.me
+		var myDamage = 0
+		for (var enemyIndex = 0; enemyIndex < count(this.enemies); enemyIndex++) myDamage = max(myDamage, this.myDamagePerTurnOnEnemy[enemyIndex])
+		var damagePerTp = myDamage / max(1, me.tp)
+		var strengthShare = myDamage / max(1, 100 + max(0, me.strength))
+		for (var item in me.cleansingItems) {
+			if (!item.removesShackles || !item.isReady() || item.cost > me.tp || !item.canHit(me.cell, me.cell)) continue
+			var value = me.shackledStats[Stat.TP] * damagePerTp + me.shackledStats[Stat.STRENGTH] * strengthShare
+			if (value > item.cost * damagePerTp && me.useItemOn(item, me.id) >= 0) {
+				me.refreshSnapshot()
+				return true
+			}
+		}
+		return false
+	}
+
+	/**
+	 * Liberation (a debuff) on myself or an ally only to save it: when the poisons ticking at the
+	 * start of its next turn (minus its heals over time) would kill it, the debuff's share removed
+	 * lets it live, and nothing else could (for me: an antidote or a heal covering it, cast by the
+	 * self-care of the plan). Active effects only. Returns true if cast.
+	 */
+	castLiberationToSave() {
+		var me = this.me
+		var cast = false
+		for (var item in me.cleansingItems) {
+			if (item.debuffPercent <= 0) continue
+			for (var entityId in getAliveAllies()) {
+				if (!item.isReady() || item.cost > me.tp) return cast
+				var entity = entityId == me.id ? me : this.fighter(entityId)
+				if (!item.isAllowedOn(entity)) continue
+				if (entity != me) entity.refreshSnapshot()
+				var harm = entity.poisonTick - (entity.isUnhealable ? 0 : entity.healOverTimeNextTurn)
+				var share = min(1, item.debuffPercent / 100)     // critical hits not counted: it must save for sure
+				if (harm < entity.life || harm * (1 - share) >= entity.life || !item.canHit(me.cell, entity.cell)) continue
+				if (entity == me && this.canSaveMyselfOtherwise(harm - me.life + 1)) continue
+				if (me.useItemOn(item, entityId) >= 0) {
+					if (entity == me) me.refreshSnapshot()
+					cast = true
+				}
+			}
+		}
+		return cast
+	}
+
+	/** Whether a ready support item of mine cures my poison or heals at least `lifeNeeded`. */
+	canSaveMyselfOtherwise(lifeNeeded) {
+		var me = this.me
+		for (var item in me.supportItems) {
+			if (!item.isReady() || item.cost > me.tp) continue
+			if (item.curesPoison || (!me.isUnhealable && item.heal * me.healMultiplier + item.rawHeal >= lifeNeeded)) return true
+		}
+		return false
+	}
+
+	/** Walk (and jump) along the route of the chosen set, firing each group on its cell. */
+	executeTurn(turn) {
+		var me = this.me
+		var lastWalk = turn.actionSet.combination.endCells(turn.jumpUsed)[turn.endCell]
+		var firingOrder = this.firingOrder(turn)
+		this.fightLog.markTurn(turn, firingOrder, lastWalk)
+		// The buffs of the Tactic first: they raise everything after them
+		for (var buff in turn.boostChoice.buffs) me.useItemOn(buff, me.id)
+		if (turn.maxLifeFirst) for (var item in turn.selfCast.items) if (item.raisesMaxLife()) me.useItemOn(item, me.id)
+		var estimateBefore = Brain.ESTIMATE_LOG ? this.estimateSnapshot() : null
+		for (var firing in firingOrder) {
+			var step = firing[0]
+			this.walkThenJump(step.jumpFromCell, step.jumpToCell)
+			me.moveTo(step.fireCell)
+			for (var uses in firing[1]) this.fireUses(uses)
+		}
+		if (estimateBefore != null) this.logEstimate(turn, estimateBefore)
+		var summonItem = null
+		for (var item in turn.selfCast.items) {
+			if (me.tp < item.cost || (turn.maxLifeFirst && item.raisesMaxLife())) continue
+			if (item.summonTemplate > 0) summonItem = item       // after the last move: a bulb could block the way
+			else me.useItemOn(item, me.id)
+		}
+		this.walkThenJump(lastWalk.jumpFromCell, lastWalk.jumpToCell)
+		if (summonItem == null) {        // its TP is kept
+			this.castLeftoverSelfItems()
+		}
+		var isAnyDead = false
+		for (var enemy in this.enemies) if (!enemy.isAlive()) isAnyDead = true
+		if (!isAnyDead) me.moveTo(turn.endCell)
+		else if (me.mp > 0) {
+			// A kill changed the threat: the safest cell left, ignoring the dead enemies
+			var spread = this.spreadAfterAttacks()
+			var safestCell = null
+			var safestDamage = 0
+			for (var cell in Grid.cellsReachableWithin(me.cell, me.mp)) {
+				var damage = this.incomingDamageAt(cell) + (spread == null ? 0 : this.contagionBalanceAt(cell, spread))
+				if (safestCell == null || damage < safestDamage) {     // breadth-first order: the fewest MP on a tie
+					safestCell = cell
+					safestDamage = damage
+				}
+			}
+			me.moveTo(safestCell)
+		}
+		if (summonItem != null && me.tp >= summonItem.cost && this.hasEnemyAlive()) {
+			this.castSummon(summonItem)
+		}
+		this.fightLog.markRealEndingCell(turn.endCell, me.cell)
+		this.equipNextTurnWeapon(me.cell)
+		this.lifeAtEndOfLastTurn = getLife(me.id)
+		this.damagePredictedAtEndOfLastTurn = this.incomingDamageAt(me.cell) * turn.situation.shieldedShare / this.threatCalibration
+	}
+
+	/** The ContagionSpread of the entities as they are after my attacks, null when nobody carries Covid. */
+	spreadAfterAttacks() {
+		var isCovidInFight = this.contagion.isAnyoneInfected || this.me.ownsCovid
+		if (!isCovidInFight) return null
+		this.me.readActiveEffects()
+		var enemyLives = []
+		for (var enemy in this.enemies) {
+			push(enemyLives, enemy.life)
+			if (enemy.life > 0) enemy.readActiveEffects()
+		}
+		return new Contagion(this.me, this.enemies).spreadAfter(this.threatOfEnemy, enemyLives, 0, 0, false)
+	}
+
+	/** Covid tick I may take if I end on `cell`, less the ticks on the enemies I infect from there (summoned ones left out). */
+	contagionBalanceAt(cell, spread) {
+		var balance = spread.tickOnMe(spread.carriersReaching(cell))
+		var infectedEnemies = spread.enemiesInfectedFrom(cell)
+		for (var enemyIndex = 0; enemyIndex < count(this.enemies) && infectedEnemies != 0; enemyIndex++) {
+			if ((infectedEnemies & (1 << enemyIndex)) != 0 && !this.enemies[enemyIndex].isSummoned) balance -= spread.tickFromMe
+		}
+		return balance
+	}
+
+	/**
+	 * What `turn` fires, in order: [FiringStep, uses fired from its cell], each use being
+	 * [Action, number of uses]. Route fires each enemy's
+	 * vulnerabilities before its other actions (as simulated), so the steps keep their order, with
+	 * one exception: a later step with the weapon in hand that can be fired from the cell of a
+	 * step goes before its weapon swap, unless a vulnerability on its enemy is still to come (this one included).
+	 */
+	firingOrder(turn) {
+		var order = []
+		var route = turn.actionSet.combination.route
+		var groupMask = turn.actionSet.combination.fireCellGroupMask
+		if (groupMask == 0) return order
+		var usesByGroup = [:]            // fire-cell group -> uses
+		for (var actionUse in turn.actionSet.actionUses) {
+			var action = turn.actions[actionUse[0]]
+			usesByGroup[action.fireCellGroupIndex] = [action, actionUse[1]]
+		}
+		var lastWalk = route.cellsReachableAfter(groupMask, turn.jumpUsed)[turn.endCell]
+		var steps = route.firingSteps(groupMask, lastWalk.jumpFromCell != -1 ? 0 : turn.jumpUsed, lastWalk.previousFireCell)
+		var stepCount = count(steps)
+		var stepFired = []
+		fill(stepFired, false, stepCount)
+		var weaponIdInHand = this.me.equippedWeaponId
+		var firedMask = 0
+		for (var stepIndex = 0; stepIndex < stepCount; stepIndex++) {
+			if (stepFired[stepIndex]) continue
+			var step = steps[stepIndex]
+			var stepUses = usesByGroup[step.groupIndex]
+			var stepAction = stepUses[0]
+			var usesFromCell = []
+			if (stepAction.item.isWeapon && stepAction.item.id != weaponIdInHand) {
+				for (var laterIndex = stepIndex + 1; laterIndex < stepCount; laterIndex++) {
+					if (stepFired[laterIndex]) continue
+					var laterGroup = steps[laterIndex].groupIndex
+					var laterAction = usesByGroup[laterGroup][0]
+					if (laterAction.item.id == weaponIdInHand && laterAction.item.isWeapon && !laterAction.item.isDisplacement
+						&& !laterAction.hasVulnerability && !(stepAction.hasVulnerability && stepAction.enemyIndex == laterAction.enemyIndex)
+						&& steps[laterIndex].jumpFromCell == -1 && mapContainsKey(route.fireCellsOf(laterGroup, firedMask), step.fireCell)
+						&& route.canFireAfter(laterGroup, firedMask)
+						&& !this.hasVulnerabilityStepLeft(steps, stepFired, usesByGroup, stepIndex, laterIndex, laterAction.enemyIndex)) {
+						push(usesFromCell, usesByGroup[laterGroup])
+						stepFired[laterIndex] = true
+						firedMask = firedMask | (1 << laterGroup)
+					}
+				}
+				weaponIdInHand = stepAction.item.id
+			}
+			push(usesFromCell, stepUses)
+			firedMask = firedMask | (1 << step.groupIndex)
+			push(order, [step, usesFromCell])
+		}
+		return order
+	}
+
+	/**
+	 * Weapon swaps of `turn` its action set does not pay for: the set counts one swap per weapon
+	 * that is not in hand, but coming back to a weapon (after a vulnerability fired first, or from
+	 * another cell) costs one more. 0 at once when the set cannot come back to a weapon.
+	 */
+	unpaidWeaponSwaps(turn) {
+		var me = this.me
+		var weaponUses = 0               // actions fired with a weapon
+		var weaponIds = [:]
+		for (var actionUse in turn.actionSet.actionUses) {
+			var item = turn.actions[actionUse[0]].item
+			if (!item.isWeapon) continue
+			weaponUses++
+			weaponIds[item.id] = true
+		}
+		var paidSwaps = mapSize(weaponIds)
+		if (paidSwaps < 2) return 0
+		if (mapContainsKey(weaponIds, me.equippedWeaponId)) paidSwaps--
+		else if (weaponUses == paidSwaps) return 0
+		var swaps = 0
+		var weaponIdInHand = me.equippedWeaponId
+		for (var firing in this.firingOrder(turn)) {
+			for (var uses in firing[1]) {
+				var item = uses[0].item
+				if (!item.isWeapon || item.id == weaponIdInHand) continue
+				weaponIdInHand = item.id
+				swaps++
+			}
+		}
+		return swaps - paidSwaps
+	}
+
+	/** Whether a step between `fromIndex` and `beforeIndex` (both excluded), not fired yet, lowers the shields of enemy `enemyIndex`. */
+	hasVulnerabilityStepLeft(steps, stepFired, usesByGroup, fromIndex, beforeIndex, enemyIndex) {
+		for (var index = fromIndex + 1; index < beforeIndex; index++) {
+			var action = usesByGroup[steps[index].groupIndex][0]
+			if (!stepFired[index] && action.hasVulnerability && action.enemyIndex == enemyIndex) return true
+		}
+		return false
+	}
+
+	/**
+	 * Fire [Action, number of uses] from my cell (stops when the enemy dies or my TP runs out). An
+	 * action without effect on its enemy is aimed at the cell planned for my cell.
+	 */
+	fireUses(uses) {
+		var me = this.me
+		var action = uses[0]
+		var item = action.item
+		var enemy = this.enemies[action.enemyIndex]
+		var aimCellByFireCell = action.aimCellByFireCell
+		for (var use = 0; use < uses[1]; use++) {
+			if (aimCellByFireCell != null) {
+				if (me.tp < item.cost || !mapContainsKey(aimCellByFireCell, me.cell)) break
+				me.useItemOnCell(item, aimCellByFireCell[me.cell])
+				continue
+			}
+			if (!enemy.isAlive() || me.tp < item.cost + me.weaponSwapCost(item)) break
+			if (action.isMove) me.useItemOnCell(item, action.placement.aimCell())
+			else if (item.isLaser) me.useItemOnCell(item, item.laserAimCell(me.cell, enemy.cell))
+			else me.useItemOn(item, enemy.id)
+		}
+		if (action.isMove && action.placement.isSwap) me.cell = getCell(me.id)
+		if (action.isMove) this.followMove(action.placement.entityId, action.placement.enemyIndex, action.placement.fromCell)
+		else if (item.isDisplacement) this.followMove(enemy.id, action.enemyIndex, enemy.cell)
+	}
+
+	/** The entity that stood on `fromCell` may have moved: the blocked cells and its threat follow it. */
+	followMove(entityId, enemyIndex, fromCell) {
+		var cell = getCell(entityId)
+		if (cell == null || cell == fromCell) return null
+		var blockedCells = [cell]
+		for (var blockedCell in Grid.blockedCells) if (blockedCell != fromCell) push(blockedCells, blockedCell)
+		Grid.setBlockedCells(blockedCells)
+		this.forecastByItem = [:]
+		if (enemyIndex == -1) return null
+		this.enemies[enemyIndex].cell = cell
+		this.threatOfEnemy[enemyIndex] = this.threatFor(enemyIndex, cell, 0, false)
+	}
+
+	/**
+	 * With the TP nothing better used (fallback): cast on myself the ready buffs, shields and
+	 * heals whose effect lasts at least their cooldown (always active if cast as soon as ready),
+	 * and max life items (vitality, nova vitality: max life is never wasted). Buffs first (they
+	 * may boost the others), then the costliest first. A max life item waits for the buff of
+	 * its stat (see prepareSelfCare).
+	 */
+	castLeftoverSelfItems() {
+		var me = this.me
+		var candidates = []
+		for (var item in me.items) {
+			if (item.isFiredAtEnemy) continue
+			var isMaxLife = item.raisesMaxLife() && !item.oncePerFight
+			if (isMaxLife || (item.isKeptUp() && (item.isBuff() || item.isMpBuff() || item.isSupport()))) push(candidates, item)
+		}
+		// Buffs before the items they may boost, then the costliest first
+		candidates = arraySort(candidates, function(itemA, itemB) {
+			return itemA.buffedStatMask != 0 && itemB.buffedStatMask == 0 ? -1 : (itemA.buffedStatMask == 0 && itemB.buffedStatMask != 0 ? 1 : itemB.cost - itemA.cost)
+		})
+		for (var item in candidates) {
+			if (!item.isReady() || me.tp < item.cost || !item.canHit(me.cell, me.cell) || mapContainsKey(this.vitalityBlocked, item.index)) continue
+			// Max life waits for the buff scaling it, unless that buff can go first now (or went first this turn)
+			var boost = mapContainsKey(this.vitalityBoost, item.index) ? this.vitalityBoost[item.index] : null
+			if (boost != null && boost.isReady()) {
+				if (me.tp < item.cost + boost.cost || me.useItemOn(boost, me.id) < 0) continue
+			}
+			me.useItemOn(item, me.id)
+		}
+	}
+
+	/** Brain.ESTIMATE_LOG: [my life, then life and max life of each enemy] before my actions. */
+	estimateSnapshot() {
+		var snapshot = [getLife(this.me.id)]
+		for (var enemy in this.enemies) {
+			push(snapshot, getLife(enemy.id))
+			push(snapshot, getTotalLife(enemy.id))
+			push(snapshot, getTotalMP(enemy.id))
+		}
+		return snapshot
+	}
+
+	/**
+	 * Brain.ESTIMATE_LOG: one debug line per turn, predicted then real, for the enemies' life lost
+	 * to my hits, their max life lost (nova and erosion) and my life change, before heals and shields.
+	 */
+	logEstimate(turn, before) {
+		var realHitDamage = 0
+		var realMaxLifeDamage = 0
+		var realMpRemoved = 0
+		for (var enemyIndex = 0; enemyIndex < count(this.enemies); enemyIndex++) {
+			var enemyId = this.enemies[enemyIndex].id
+			var summonerIndex = this.enemies[enemyIndex].summonerIndex
+			if (summonerIndex != -1 && !this.enemies[summonerIndex].isAlive()) continue      // died with its summoner, not from my hits
+			var totalLifeNow = getTotalLife(enemyId)
+			realMaxLifeDamage += before[2 + 3 * enemyIndex] - totalLifeNow
+			realHitDamage += before[1 + 3 * enemyIndex] - (getLife(enemyId) == null ? 0 : getLife(enemyId))
+			realMpRemoved += before[3 + 3 * enemyIndex] - getTotalMP(enemyId)
+		}
+		var landingsPredicted = 0
+		var landingsRight = 0
+		for (var entityId : var landing in turn.predictedLandingCells) {
+			landingsPredicted++
+			if (inArray(Grid.blockedCells, landing)) landingsRight++       // followMove: right even if the entity died since
+		}
+		debug("ESTIMATE hits " + round(turn.predictedHitDamage) + " " + realHitDamage
+			+ " maxlife " + round(turn.predictedMaxLifeDamage) + " " + realMaxLifeDamage
+			+ " mylife " + round(turn.predictedMyLifeChange) + " " + (getLife(this.me.id) - before[0])
+			+ " mpremoved " + turn.predictedMpRemoved + " " + realMpRemoved
+			+ " landings " + landingsPredicted + " " + landingsRight
+			+ " threat " + round(this.threatCalibration * 100) + " ops " + getOperations())
+	}
+
+	/** Walk to `jumpFromCell` and jump onto `jumpToCell` (nothing when `jumpFromCell` is -1). */
+	walkThenJump(jumpFromCell, jumpToCell) {
+		var me = this.me
+		if (jumpFromCell == -1 || !me.jumpChip.isReady() || me.tp < me.jumpChip.cost) return null
+		me.moveTo(jumpFromCell)
+		me.jumpTo(me.jumpChip, jumpToCell)
+	}
+}

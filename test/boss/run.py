@@ -4,7 +4,8 @@ Usage: python3 test/boss/run.py <generator folder> [fights] [kit] [first fight]
 Fight 1 is the real layout of fight 56959772 (4 leeks, 8 Fennels), the others place the Graal and the
 crystals at random (fight 0: real layout, crystals already aligned). kit: "real" (default), "grapple" (everyone has the grapple) or "both" (grapple
 and boxing glove). Prints per fight: turn of the alignment, crystals destroyed by us, winner.
-Needs Java 25 in the PATH; KEEP=<folder> keeps the fights, AI=<folder> plays another copy of ai/.
+Needs Java 25 in the PATH; KEEP=<folder> keeps the fights, AI=<folder> plays another copy of ai/,
+FARTHEST=<cells> is how far from the Graal the random crystals start at most.
 """
 import glob, json, os, random, shutil, subprocess, sys
 from collections import Counter
@@ -15,7 +16,9 @@ fights = int(sys.argv[2]) if len(sys.argv) > 2 else 5
 kit = sys.argv[3] if len(sys.argv) > 3 else "real"
 first = int(sys.argv[4]) if len(sys.argv) > 4 else 1
 GRAPPLE, GLOVE = 162, 163
+GRAAL = 4
 PUZZLE_SKINS = (4, 5, 6, 7, 8)     # Graal and crystals
+FARTHEST_CRYSTAL = int(os.environ.get("FARTHEST", 13))   # from the Graal: 13 in the only real fight seen, FARTHEST=99 for any distance
 ALIGNED_CELLS = {5: 119, 6: 85, 7: 120, 8: 84}
 work = f"{gen}/.boss-{os.getpid()}"
 ai = os.path.basename(work)
@@ -46,12 +49,22 @@ def scenario(number):
     return s
 
 
+def distance(cell_a, cell_b):
+    def coordinates(cell):
+        y = cell // 35 - cell % 35 % 18
+        return (cell - 17 * y) // 18, y
+    (xa, ya), (xb, yb) = coordinates(cell_a), coordinates(cell_b)
+    return abs(xa - xb) + abs(ya - yb)
+
+
 def place_puzzle(s, rng):
-    """Graal and crystals on random cells among "puzzle_cells": free, with four free neighbours."""
-    cells = rng.sample(s["puzzle_cells"], len(PUZZLE_SKINS))
+    """Graal on a random cell among "puzzle_cells" (free, with four free neighbours), crystals on others as far as in the real fight at most."""
+    graal = rng.choice(s["puzzle_cells"])
+    cells = rng.sample([c for c in s["puzzle_cells"] if 0 < distance(c, graal) <= FARTHEST_CRYSTAL], 4)
     for e in s["entities"][1]:
-        if s["mob_skins"][str(e["id"])] in PUZZLE_SKINS:
-            e["cell"] = cells.pop()
+        skin = s["mob_skins"][str(e["id"])]
+        if skin in PUZZLE_SKINS:
+            e["cell"] = graal if skin == GRAAL else cells.pop()
 
 
 lines = ""

@@ -14,6 +14,7 @@ A LeekScript v4 AI for [Leek Wars](https://leekwars.com), written from scratch (
 | `Tactics` | Best TP split over a set of items on one target (`Combo`), for me and for the enemies. |
 | `Threat` | What one enemy can deal me next turn depending on the cell I end on (its reachable cells and its items' launch zones are `CellSet`s), and what I can deal from each cell (`Reach`, `ItemsInReach`, with `CellSet`s too). |
 | `Contagion` | How the Covid chip spreads: who is infected (now, or by the Tactic), the cells where they can infect me before my next turn, and the enemies I infect from my end cell. |
+| `GraalPuzzle` | Fennel King, while the Graal lives: uses of grapple, glove or inversion left for each crystal, and my best sequence of moves this turn. |
 | `Route` | Fewest MP to fire a set of actions in any order, walking and jumping (subset dynamic programming over fire-cell groups). |
 | `Placement` | Moving an entity with a push or an attract before attacking (`Placement`): an enemy leek, or a bulb that blocks an attack on one; or swapping places with an enemy leek, with any bulb when it allows a kill, with an allied leek to heal it or to attack an enemy leek out of reach otherwise, or with a bulb or plant of its team when nothing else saves it from a possible death (inversion); where its target stands then (`TargetSpot`) and the routes with attacks after the move (`MoveRoute`). |
 | `Laser` | Cells a laser hits an enemy from through the entities in between, and who else its beam hits (never an allied leek or turret; through our own bulb only to kill). |
@@ -25,7 +26,7 @@ A LeekScript v4 AI for [Leek Wars](https://leekwars.com), written from scratch (
 ## Install in Leek Wars
 
 Create one AI per file in the same editor folder, named exactly like the file (each file includes what it uses, so every one compiles on its own)
-(`Main`, `Grid`, `CellSet`, `Item`, `Fighter`, `Tactics`, `Threat`, `Contagion`, `Route`, `Placement`, `Laser`, `Bulb`, `Boost`, `FightLog`, `Brain`), LeekScript version 4, and give `Main` to the leek.
+(`Main`, `Grid`, `CellSet`, `Item`, `Fighter`, `Tactics`, `Threat`, `Contagion`, `Route`, `Placement`, `Laser`, `Bulb`, `Boost`, `FightLog`, `GraalPuzzle`, `Brain`), LeekScript version 4, and give `Main` to the leek.
 
 ## Local testing
 
@@ -73,8 +74,12 @@ at 400 000 of the 500 000 characters the game allows per fight and farmer. Bulbs
 Fennel King: while the Graal lives, the Fennels are invincible and a destroyed crystal kills my whole team. Until then the
 Graal and its crystals are not enemies to fight (`Fighter.fightersAmong`) and nothing may hit a crystal: no item aimed at it,
 no area around another target, no laser beam, no Covid, for me and my bulbs (`Item.protectedCells`). Damage on an invincible
-enemy counts for nothing, shackles still do. Once the Graal is gone, the crystals are enemies like the others. Aligning the
-crystals is not coded yet.
+enemy counts for nothing, shackles still do. Once the Graal is gone, the crystals are enemies like the others. 
+
+`GraalPuzzle` aligns the crystals. No crystal per leek: each leek plays the moves that leave the fewest uses of a grapple, a
+glove or an inversion for the team, and ends its turn close to its next move (teleport or jump if it helps).
+Known limits, in the local imitation: a Graal in a corner can be closed in by a crystal aligned too early, and a crystal far
+away in a narrow corridor can wait for one inversion after another. The team then holds, until the draw at turn 64.
 
 ## Effect types handled
 
