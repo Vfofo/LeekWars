@@ -222,6 +222,7 @@ class Combination {
 /** End cells where the enemies would answer with the same combos. */
 class EndCellGroup {
 	comboByEnemy             // null for a dead enemy
+	graalCombo = null        // of the Graal (Brain.graalThreat)
 	entryByCell = [:]        // cell -> RouteEntry
 	bestCell = -1            // chosen when first needed (Brain.chooseCellOf)
 	nextTurnDamage = 0       // damage I can deal next turn from bestCell, without my boosts
@@ -262,6 +263,18 @@ class EnemyAnswer {
 	enemiesLife = 0          // life of the enemies that are not summoned at the start of my next turn, under the max life my nova damage leaves
 	lifeLeftToWin = 0        // the part of it that must be taken to win: 0 = win
 	contagion = null         // ContagionOutcome, null when nobody carries Covid
+
+	/** `combo` of `enemy` lands on me: `share` of it, `directShare` of its direct damage. */
+	addCombo(combo, enemy, share, directShare) {
+		this.directDamage += combo.directDamage * directShare
+		this.otherDamage += (combo.damage - combo.directDamage) * share
+		this.rawDirectDamage += combo.rawDirectDamage * directShare
+		this.hits += count(combo.itemsInFiringOrder)
+		this.directErosion += combo.directDamage * directShare * enemy.damageErosion
+		this.otherErosion += ((combo.damage - combo.directDamage - combo.poisonDamage) * enemy.damageErosion
+			+ combo.poisonDamage * enemy.poisonErosion) * share
+		this.novaDamage += combo.novaDamage * share
+	}
 }
 
 /** What a Tactic leads to, at the start of my next turn: Tactics are compared on this only. */
@@ -348,6 +361,7 @@ class Brain {
 	beamEntities                     // BeamEntity of everyone but me, when I have a laser
 	beamEntityByCell                 // the same by cell
 	threatOfEnemy                    // Threat per enemy, same order as enemies
+	graalThreat = null               // Threat of the Graal, null without one or once its crystals are aligned (it dies before it acts)
 	planningOperationsLimit          // operations past which planning stops simulating Tactics
 	contagion                        // Contagion: who carries Covid
 	canCureMyself                    // an antidote is among my self casts to try while I am infected
@@ -385,6 +399,7 @@ class Brain {
 	// Fennel King fight (see GraalPuzzle)
 	graalPuzzle = null                   // once a Graal is seen
 	isGraalAlive = false
+	isGraalDying = false                 // its crystals are aligned
 	isHoldingCell = false                // the puzzle has chosen my end cell: the planning does not move me
 
 	fightLog                             // FightLog: text logs and cell marks
@@ -415,6 +430,7 @@ class Brain {
 		var me = this.me
 		me.refreshSnapshot()
 		this.updateThreatCalibration()
+		this.isGraalDying = false
 		this.refreshFightState()
 		if (count(this.enemies) == 0) return null
 		this.fightLog.logEntities(this.enemies)
@@ -446,7 +462,11 @@ class Brain {
 		puzzle.refresh(this.everyEnemy)
 		this.isGraalAlive = true
 		this.fightLog.logPuzzle("before my moves", puzzle)
-		if (puzzle.isSolved()) return null
+		if (puzzle.isSolved()) {
+			this.isGraalDying = true
+			this.graalThreat = null
+			return null
+		}
 		puzzle.lookForAnotherWayWhenStuck()
 		var ending = puzzle.bestEnding(me.mp, me.tp)
 		var mpBuff = null
@@ -467,7 +487,11 @@ class Brain {
 		this.refreshFightState()
 		puzzle.refresh(this.everyEnemy)
 		this.fightLog.logPuzzle("after my moves", puzzle)
-		if (puzzle.isSolved()) return null
+		if (puzzle.isSolved()) {
+			this.isGraalDying = true
+			this.graalThreat = null
+			return null
+		}
 		this.isHoldingCell = true
 		me.mp = 0
 	}
@@ -544,6 +568,8 @@ class Brain {
 		this.measureDamagePerTurn()
 		this.threatOfEnemy = []
 		this.threatCache = [:]
+		this.graalThreat = null
+		if (!this.isGraalDying) for (var enemy in this.everyEnemy) if (enemy.isGraal) this.graalThreat = new Threat(enemy, me, enemy.cell, enemy.mp, enemy.tp, false, true)
 		this.allyCellsToJudge = [:]
 		for (var enemyIndex = 0; enemyIndex < count(this.enemies); enemyIndex++) {
 			push(this.threatOfEnemy, this.threatFor(enemyIndex, this.enemies[enemyIndex].cell, 0, false))
@@ -595,9 +621,9 @@ class Brain {
 		return this.fighterById[entityId]
 	}
 
-	/** Calibrated damage the enemies still alive (life last read) land on me at `cell`. */
-	incomingDamageAt(cell) {
-		var damage = 0
+	/** Calibrated damage the enemies still alive (life last read) land on me at `cell`. `isGraalGone`: the Graal will not act. */
+	incomingDamageAt(cell, isGraalGone = false) {
+		var damage = this.graalThreat == null || isGraalGone ? 0 : this.graalThreat.comboAgainstMeAt(cell).damage
 		for (var enemyIndex = 0; enemyIndex < count(this.threatOfEnemy); enemyIndex++) {
 			if (this.enemies[enemyIndex].life > 0) damage += this.threatOfEnemy[enemyIndex].comboAgainstMeAt(cell).damage
 		}
@@ -2164,14 +2190,7 @@ class Brain {
 				if (spread != null && contagion.tick > 0 && combo.infectsTarget()) contagion.tick = 0      // its own Covid is in the combo: one tick, not two
 				var share = shareOf[enemyIndex] * calibration
 				var directShare = anyStatRemoved ? share * directDamageFactorOf[enemyIndex] : share
-				answer.directDamage += combo.directDamage * directShare
-				answer.otherDamage += (combo.damage - combo.directDamage) * share
-				answer.rawDirectDamage += combo.rawDirectDamage * directShare
-				answer.hits += count(combo.itemsInFiringOrder)
-				answer.directErosion += combo.directDamage * directShare * enemy.damageErosion
-				answer.otherErosion += ((combo.damage - combo.directDamage - combo.poisonDamage) * enemy.damageErosion
-					+ combo.poisonDamage * enemy.poisonErosion) * share
-				answer.novaDamage += combo.novaDamage * share
+				answer.addCombo(combo, enemy, share, directShare)
 				if (enemy.isSummoned) continue
 				// The enemy at the start of my next turn
 				var enemyWisdom = anyStatRemoved ? max(0, enemy.wisdom - wisdomRemoved[enemyIndex]) : enemy.wisdom
@@ -2201,6 +2220,7 @@ class Brain {
 				}
 			}
 			if (isTurretDead) answer.lifeLeftToWin = 0
+			if (cellGroup.graalCombo != null) answer.addCombo(cellGroup.graalCombo, this.graalThreat.enemy, calibration, calibration)
 			push(result.answers, answer)
 		}
 		if (!this.isStandoff) result.answers = Brain.leastDamagingAnswers(result.answers, spread != null)
@@ -2287,8 +2307,11 @@ class Brain {
 				key = key * 10007 + (combo == null ? 0 : combo.id)
 			}
 			if (spread != null) key = (key * 10007 + spread.carriersReaching(cell)) * 10007 + spread.enemiesInfectedFrom(cell)
+			var graalCombo = this.graalThreat == null ? null : this.graalThreat.comboAgainstMeAt(cell)
+			if (graalCombo != null) key = key * 10007 + graalCombo.id
 			if (!mapContainsKey(groupByKey, key)) {
 				groupByKey[key] = new EndCellGroup(comboByEnemy)
+				groupByKey[key].graalCombo = graalCombo
 				if (spread != null) spread.describeGroup(groupByKey[key], cell)
 				push(groups, groupByKey[key])
 			}

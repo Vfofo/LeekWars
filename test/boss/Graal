@@ -34,4 +34,16 @@ for (var type : var side in SIDES) {
 	}
 }
 debug("GRAAL aligned " + alignedCount)
-if (alignedCount == 4) useChip(CHIP_KILL, getEntity())
+if (alignedCount == 4) {
+	useChip(CHIP_KILL, getEntity())
+	return null
+}
+// Fight 56960170: a fire ball on the leeks in range. Never next to a crystal: what it does to one is not known
+var closestTarget = null
+for (var enemy in getAliveEnemies()) {
+	if (!canUseChip(CHIP_FIRE_BALL, enemy) || (closestTarget != null && getDistance(getCell(), getCell(enemy)) >= getDistance(getCell(), getCell(closestTarget)))) continue
+	var isNextToCrystal = false
+	for (var crystalCell : var type in crystalByCell) if (getCellDistance(getCell(enemy), crystalCell) <= 2) isNextToCrystal = true
+	if (!isNextToCrystal) closestTarget = enemy
+}
+if (closestTarget != null) useChip(CHIP_FIRE_BALL, closestTarget)
