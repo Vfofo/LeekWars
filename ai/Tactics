@@ -60,7 +60,7 @@ class Tactics {
 			item.novaDamagePerUse = nova
 			item.selfLifeChangePerUse = item.stolenLife(outcome.directDamage, nova) + outcome.selfHeal - outcome.selfDamage
 			var valuePerUse = item.damagePerUse + item.selfLifeChangePerUse
-			if (valuePerUse <= 0 && !item.hasVulnerability()) continue
+			if (valuePerUse <= 0 && (target.isInvincible || !item.hasVulnerability())) continue
 			item.damagePerTp = valuePerUse / item.cost
 			var position = count(rankedItems)
 			push(rankedItems, item)

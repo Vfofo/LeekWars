@@ -38,11 +38,15 @@ class Fighter {
 	// they die with their summoner. Plants and turrets can never be moved by an item
 	static SUMMONED_TYPES = [ENTITY_BULB: true, ENTITY_PLANT: true]
 	static IMMOVABLE_TYPES = [ENTITY_PLANT: true, ENTITY_TURRET: true]
+	static CRYSTAL_TYPES = [MOB_RED_CRYSTAL: true, MOB_GREEN_CRYSTAL: true, MOB_BLUE_CRYSTAL: true, MOB_YELLOW_CRYSTAL: true]
 
 	id
 	entityType                   // ENTITY_*, read once
 	isSummoned                   // a bulb or a plant: its life does not count in the Situation (V's rule)
 	isImmovable
+	mobType = -1                 // MOB_* of a mob (boss fights)
+	isGraal = false              // Fennel King fight: see fightersAmong
+	isCrystal = false
 	summonerId = -1              // of a summoned entity
 	summonerIndex = -1           // of a summoned enemy: its summoner's index in Brain.enemies
 	isNeededToWin                // the fight cannot be won while it lives
@@ -90,6 +94,7 @@ class Fighter {
 	isUnhealable = false         // states (getStates)
 	isDense = false              // cannot be teleported nor swapped
 	isAmputated = false          // cannot use its weapon
+	isInvincible = false         // loses no life, whatever hits it (the Fennels while the Graal lives)
 	// Multipliers of its effects (game formulas; expected critical hits included in all but science)
 	criticalMultiplier           // raw effects: 1 + 0.3 x critical chance (see criticalChance)
 	powerMultiplier              // life damage: power
@@ -112,6 +117,11 @@ class Fighter {
 	constructor(id, items = null, entityType = null) {
 		this.id = id
 		this.entityType = entityType == null ? getType(id) : entityType
+		if (this.entityType == ENTITY_MOB) {
+			this.mobType = getMobType(id)
+			this.isGraal = this.mobType == MOB_GRAAL
+			this.isCrystal = mapContainsKey(Fighter.CRYSTAL_TYPES, this.mobType)
+		}
 		this.isSummoned = mapContainsKey(Fighter.SUMMONED_TYPES, this.entityType)
 		this.isImmovable = mapContainsKey(Fighter.IMMOVABLE_TYPES, this.entityType)
 		this.isNeededToWin = !this.isSummoned && (this.entityType != ENTITY_CHEST || getFightType() == FIGHT_TYPE_CHEST_HUNT)
@@ -253,12 +263,40 @@ class Fighter {
 		this.isUnhealable = false
 		this.isAmputated = false
 		this.isDense = false
+		this.isInvincible = false
 		var states = getStates(this.id)
 		if (states != null) for (var state in states) {
 			if (state == Item.STATE_UNHEALABLE) this.isUnhealable = true
 			else if (state == Item.STATE_AMPUTATED) this.isAmputated = true
 			else if (state == Item.STATE_DENSE) this.isDense = true
+			else if (state == Item.STATE_INVINCIBLE) this.isInvincible = true
 		}
+		if (this.isInvincible) this.stopPoisons()
+	}
+
+	/** Its poisons take nothing from an invincible entity. */
+	stopPoisons() {
+		this.poisonTick = 0
+		for (var tickingEffect in this.tickingEffects) if (tickingEffect[1] < 0) tickingEffect[1] = 0
+	}
+
+	/**
+	 * Those of `enemies` to fight, for me or my bulbs. Fennel King fight: while the Graal lives, the
+	 * Graal and its crystals are left out, and the crystals' cells are protected: a crystal dies from
+	 * any hit, and the Graal then kills my whole team. Once the Graal is gone, they are enemies like
+	 * the others.
+	 */
+	static fightersAmong(enemies) {
+		if (count(Item.protectedCells) > 0) Item.protectedCells = []
+		var isGraalAlive = false
+		for (var enemy in enemies) if (enemy.isGraal) isGraalAlive = true
+		if (!isGraalAlive) return enemies
+		var fighters = []
+		for (var enemy in enemies) {
+			if (enemy.isCrystal) push(Item.protectedCells, enemy.cell)
+			else if (!enemy.isGraal) push(fighters, enemy)
+		}
+		return fighters
 	}
 
 	addReducibleEffect(kind, stat, value) {

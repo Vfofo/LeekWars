@@ -1,0 +1,37 @@
+/**
+ * Test imitation of the Graal of the Fennel King fight (rules read on fight 56959772 and in the
+ * site's encyclopedia). Used only by test/boss/run.py.
+ */
+global SIDES = [MOB_RED_CRYSTAL: [0, 1], MOB_GREEN_CRYSTAL: [0, -1], MOB_BLUE_CRYSTAL: [1, 0], MOB_YELLOW_CRYSTAL: [-1, 0]]
+global isObstacle = null
+if (isObstacle == null) {
+	isObstacle = [:]
+	for (var cell in getObstacles()) isObstacle[cell] = true
+}
+if (getTurn() == 1) {
+	useChip(CHIP_DIVINE_PROTECTION, getEntity())
+	return null
+}
+var crystalByCell = [:]
+for (var ally in getAliveAllies()) if (mapContainsKey(SIDES, getMobType(ally))) crystalByCell[getCell(ally)] = getMobType(ally)
+if (mapSize(crystalByCell) < 4) {
+	useChip(CHIP_APOCALYPSE, getEntity())
+	return null
+}
+var alignedCount = 0
+for (var type : var side in SIDES) {
+	var x = getCellX(getCell()) + side[0]
+	var y = getCellY(getCell()) + side[1]
+	var cell = getCellFromXY(x, y)
+	while (cell != null && !mapContainsKey(isObstacle, cell)) {
+		if (mapContainsKey(crystalByCell, cell) && crystalByCell[cell] == type) {
+			alignedCount++
+			break
+		}
+		x += side[0]
+		y += side[1]
+		cell = getCellFromXY(x, y)
+	}
+}
+debug("GRAAL aligned " + alignedCount)
+if (alignedCount == 4) useChip(CHIP_KILL, getEntity())

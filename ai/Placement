@@ -50,6 +50,7 @@ class TargetSpot {
 	 * entities hit (true when it is not a laser). See LaserLines.fireCells for the shots through my summons.
 	 */
 	fireCells(item, reachableCells, longestLaserRange, mayCrossMySummons) {
+		if (item.isForbiddenAt(this.cell)) return [:]
 		if (item.isLaser) {
 			if (this.laserLines == null) this.laserLines = new LaserLines(this.cell, longestLaserRange, this.beamEntityByCell)
 			return this.laserLines.fireCells(item, reachableCells, mayCrossMySummons)

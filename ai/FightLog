@@ -120,6 +120,11 @@ class FightLog {
 
 	// ---- Text logs ----
 
+	/** Fennel King fight: the moves left per crystal. */
+	logPuzzle(moment, puzzle) {
+		if (this.isOn()) this.write("GRAAL cell " + puzzle.graal.cell + ", moves left " + moment + ": " + puzzle.describe(), FightLog.SELECTED_TACTIC_COLOR)
+	}
+
 	/** One line per entity: me, my allies, the enemies. */
 	logEntities(enemies) {
 		if (!this.isOn()) return null

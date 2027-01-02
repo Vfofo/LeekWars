@@ -13,6 +13,7 @@ include("Threat")
 include("Route")
 include("Placement")
 include("Laser")
+include("GraalPuzzle")
 include("Bulb")
 include("Brain")
 
