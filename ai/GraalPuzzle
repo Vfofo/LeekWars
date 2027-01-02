@@ -489,7 +489,7 @@ class GraalPuzzle {
 			var isNextToCrystal = false
 			for (var crystalCell in state.crystalCells) if (Grid.distance(cell, crystalCell) <= GraalPuzzle.CRYSTAL_MARGIN) isNextToCrystal = true
 			if (ending.cell != -1 && isNextToCrystal && !ending.isNextToCrystal) continue
-			var damage = this.brain.incomingDamageAt(cell)
+			var damage = this.brain.incomingDamageAt(cell, state.usesLeft == 0)
 			if (ending.cell != -1 && isNextToCrystal == ending.isNextToCrystal && damage >= ending.damage) continue
 			ending.cell = cell
 			ending.jumpFromCell = candidates[position][3]

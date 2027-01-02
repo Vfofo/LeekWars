@@ -76,10 +76,18 @@ Graal and its crystals are not enemies to fight (`Fighter.fightersAmong`) and no
 no area around another target, no laser beam, no Covid, for me and my bulbs (`Item.protectedCells`). Damage on an invincible
 enemy counts for nothing, shackles still do. Once the Graal is gone, the crystals are enemies like the others. 
 
+The Graal casts fire balls until its crystals are aligned: `Brain.graalThreat` adds its damage to the damage map.
+
 `GraalPuzzle` aligns the crystals. No crystal per leek: each leek plays the moves that leave the fewest uses of a grapple, a
 glove or an inversion for the team, and ends its turn close to its next move (teleport or jump if it helps).
 Known limits, in the local imitation: a Graal in a corner can be closed in by a crystal aligned too early, and a crystal far
 away in a narrow corridor can wait for one inversion after another. The team then holds, until the draw at turn 64.
+
+## Kills
+
+A set of attacks that can kill an enemy is always simulated, even when a more damaging one costs no more (`Brain.enemiesKilledBy`),
+unless the operations limit is reached first. Each enemy killed also counts for the damage it could have dealt next turn to the
+allied leek it hurts the most where that leek stands (`Brain.damageOnAlliesOf`, computed only when a Tactic kills).
 
 ## Effect types handled
 
